@@ -28,9 +28,9 @@ D self-check-template --artifact-id DIR-<revision> --authorization-id <FLOW授�
 
 ## 三、内嵌 `5.0` 最小完整 JSON 模板（无需另翻 schema 或模块文档）
 
-- **`--header`（`director_rules` 必填 8 键）**：
-  `{"director_rules": {"aspect_and_exhibition": "竖屏9:16构图安全区说明", "narrative_viewpoint": "叙事视点", "camera_principle": "机位与运动原则", "focal_length_basis": "定性焦段原则", "editing_rhythm": "剪辑与转场节奏", "light_color_intent": "光色基调", "sound_principle": "同期声与音乐原则", "technical_constraint_status": "候选导演设计"}}`
-- **`put-scene` 单场 JSON（对白只需填 `dialogue_id`、`presentation: "SYNC"|"OS"|"VO"`、`delivery`，工具自动回填原文与说话人）**：
+- **`--header`（`director_rules` 必填 8 键，`technical_constraint_status` 填枚举 `"unknown_director_intent_only"`）**：
+  `{"director_rules": {"aspect_and_exhibition": "竖屏9:16构图安全区说明", "narrative_viewpoint": "叙事视点", "camera_principle": "机位与运动原则", "focal_length_basis": "定性焦段原则", "editing_rhythm": "剪辑与转场节奏", "light_color_intent": "光色基调", "sound_principle": "同期声与音乐原则", "technical_constraint_status": "unknown_director_intent_only"}}`
+- **`put-scene` 单场 JSON（对白只需填 `dialogue_id`、`presentation: "SYNC"|"OS"|"VO"`、`delivery`，自动回填原文与说话人；无必现约束的普通镜省略 `required_visuals` 键，勿传空数组 `[]`）**：
   ```json
   {
     "scene_id": "S01", "source_paragraph_ids": ["STP-01"],

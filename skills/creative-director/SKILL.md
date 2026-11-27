@@ -21,10 +21,10 @@ description: 从需求、素材、口播或既有脚本形成可确认的短视�
    `.venv/bin/python scripts/init_desktop_project.py --path "<项目路径>"`
 2. **登记开工决定与流程/生图授权**：
    `.venv/bin/python scripts/stage_context_cli.py kickoff --project "<项目路径>" --answers-json /tmp/kickoff.json --authorization-id FLOW-R01 --authorize-skill storyboard-planner --authorize-skill storyboard-director --authorize-skill voiceover-to-video-script`
-   （`kickoff.json` 顶层包含 `decision_ref`、`creation`、`product`、`canvas`、`image_generation`。）
+   （`kickoff.json` 必填结构：`{"decision_ref": "<依据>", "creation": {"workflow": "creative", "creative_scope": "...", "target_duration_seconds": 50, "target_duration_note": "45-55s"}, "product": {"mode": "reference_pack", "product_id": "<商品ID>", "product_usage": "real_use", "promotion_copy": "<固定口播或省略>", "promotion_decision_ref": "<依据>"}, "canvas": {"platform": "redframe", "model": "Seedance 2.5", "aspect_ratio": "9:16", "resolution": "480p", "target_url": "...", "target_project_id": "..."}, "image_generation": {"provider": "redframe", "model": "Seedream 5.0 Pro", "fee_scope": "existing_quota", "reference_upload_authorized": true, "scope": "required_assets_and_supplements", "authorization_ref": "<依据>"}}`。）
 3. **渐进式生成 v2.0 叙事包**（`02_编导/叙事包/<revision>_叙事包.json`，包含稳定 `STP-*`、`DLG-*`、`AST-*`）：
    - 建空包：`PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py init --project "<项目路径>" --revision R01 --objective "<本版目标>"`
-   - 分批写故事与对白（正文内发言须独立占行 `角色名（DLG-01）：“台词”`）：
+   - 分批写故事与对白（正文内发言须独立占行 `角色名（DLG-01）：“台词”`；`dialogues` 每项含 `dialogue_id: "DLG-01"`, `speaker_id: "CHR-01"`, `text: "..."`, `status: "draft"`）：
      `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py put-paragraph --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --input /tmp/stp01.json`
    - 批量写资产需求（人类角色传 `character_output_kind: "人物单图"|"人物1x4"` 与 `board_output_id` 自动补齐 `entity_id` 与 `wardrobe_states`）：
      `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py put-assets --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --input /tmp/assets.json`

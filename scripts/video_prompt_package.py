@@ -556,6 +556,17 @@ def cmd_init(args: argparse.Namespace) -> int:
     cap_json = _load_json(cap_path)
     canvas = ctx["kickoff"].get("canvas") or {}
     out_path = project / args.output
+    init_roots: set[str] = set()
+    dlg_ev = (ctx["narrative"].get("dialogue_evidence") or {}).get("path")
+    if isinstance(dlg_ev, str) and (project / dlg_ev).is_file():
+        try:
+            ev_doc = _load_json(project / dlg_ev)
+            for sf in ev_doc.get("source_files") or []:
+                sp = Path(str((sf or {}).get("path") or ""))
+                if sp.is_absolute() and sp.exists() and not sp.resolve().is_relative_to(project.resolve()):
+                    init_roots.add(str(sp.resolve().parent))
+        except Exception:
+            pass
     pkg = {
         "schema_version": "2.0",
         "kind": "video.prompt",
@@ -588,7 +599,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "checked_at": str(cap_json.get("captured_at") or cap_json.get("checkedAt") or cap_json.get("checked_at") or "2026-11-26T23:38:56+08:00"),
             },
         },
-        "input_roots": [],
+        "input_roots": sorted(init_roots),
         "generation_segments": [],
     }
     from_pkg = getattr(args, "from_package", None)
