@@ -119,11 +119,23 @@ def _json_segments(text: str) -> list[tuple[str, str, str]]:
              source_strings(row)) for index, row in enumerate(rows, 1)]
 
 
+_FRAMING_FILLER_RE = re.compile(
+    r"固定|使用|采用|切换|改为|镜头|景别|焦段|倾向|全景|中景|近景|特写|大特写|远景|中近景|中远景|以及|与|和|的"
+)
+
+
 def _has_optical_purpose(body: str) -> bool:
     if PURPOSE_LABEL_RE.search(body):
         return True
-    return any(FOCAL_RE.search(sentence) and PURPOSE_RE.search(sentence)
-               for sentence in re.split(r"[。！？；;\n]+", body))
+    for sentence in re.split(r"[。！？；;\n]+", body):
+        if not FOCAL_RE.search(sentence):
+            continue
+        if PURPOSE_RE.search(sentence):
+            return True
+        remainder = _FRAMING_FILLER_RE.sub("", FOCAL_RE.sub("", sentence))
+        if len(re.findall(r"[\u4e00-\u9fff]", remainder)) >= 4:
+            return True
+    return False
 
 
 def _focal_measurements(body: str) -> list[re.Match]:

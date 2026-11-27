@@ -37,7 +37,7 @@ _STAGE_REMINDERS: dict[str, list[str]] = {
     ],
     "voiceover-to-video-script": [
         "零跳转直做：原创 v2.0 线只按 SKILL.md 顶部五步快速路径 + product_docs 执行，严禁预读 video-method.md（46KB）等旧版长手册",
-        "每回合最多写 1–2 个生成段；required_visuals 原句单独占行，定性焦段词同句写明光学目的；write-creative 自动完成等缩略图、查重叠与三张验收截图",
+        "每回合最多写 1–2 个生成段；按 SKILL.md 三段式骨架将 @图片k 自然融入连续动作流，参考 segment-source 返回的 asset_profiles 写清拼板/瑕疵约束；write-creative 自动完成等缩略图、查重叠与三张验收截图",
     ],
 }
 

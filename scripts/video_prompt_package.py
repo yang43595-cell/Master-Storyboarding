@@ -528,6 +528,52 @@ def _build_planned_seg(idx: int, scene_id: str, shots: list[dict[str, Any]], sup
     }
 
 
+def _build_asset_profiles(ctx: dict[str, Any], shot_ids: list[str]) -> list[dict[str, Any]]:
+    """Carry upstream asset layout, usage, and visual caveats into segment-source."""
+    shots = [ctx["shot_by_id"][sid] for sid in shot_ids if sid in ctx["shot_by_id"]]
+    wanted_asts = sorted({a for sh in shots for a in (sh.get("source_asset_requirement_ids") or [])})
+    profiles: list[dict[str, Any]] = []
+    ready = ctx.get("ready_assets") or {}
+    bindings = [cands[0] for a in wanted_asts if (cands := ready.get(a))]
+    resolved = resolve_final_images(ctx["project"], bindings) if bindings else {}
+    for ast_id in wanted_asts:
+        cands = ready.get(ast_id) or []
+        if not cands:
+            continue
+        binding = next((c for c in cands if "1x4" in c or "三视图" in c), cands[0])
+        info = resolved.get(binding) or {}
+        rel_path = str(info.get("path") or "")
+        is_board = any(tok in f"{binding} {rel_path}".lower() for tok in ("1x4", "三视图", "四宫格"))
+        prof: dict[str, Any] = {
+            "ref": ast_id,
+            "binding": binding,
+            "layout": "1x4_board" if is_board else "single",
+        }
+        if is_board:
+            prof["usage_note"] = "多格拼板：左侧定面部五官，右侧多格定对应服装与状态，提示词须说明勿把拼板白底/分割线带入画面"
+        profiles.append(prof)
+    shot_set = set(shot_ids)
+    seen_supps: set[str] = set()
+    for entry in (ctx.get("supplements") or {}).values():
+        aid = str(entry.get("artifact_id") or entry.get("id") or "")
+        if not aid or aid in seen_supps:
+            continue
+        qe = entry.get("quality_evidence") or {}
+        if not (shot_set & set(qe.get("source_shot_ids") or [])):
+            continue
+        seen_supps.add(aid)
+        prof = {
+            "ref": aid,
+            "layout": "supplement",
+            "source_shot_ids": qe.get("source_shot_ids") or [],
+            "uses": qe.get("uses") or [],
+        }
+        if qe.get("observation"):
+            prof["observation"] = qe["observation"]
+        profiles.append(prof)
+    return profiles
+
+
 def cmd_segment_source(args: argparse.Namespace) -> int:
     ctx = _context(Path(args.project).resolve())
     shot_ids = [s.strip() for s in args.shots.split(",") if s.strip()]
@@ -538,6 +584,7 @@ def cmd_segment_source(args: argparse.Namespace) -> int:
     print(json.dumps({
         "shot_ids": shot_ids,
         "suggested_duration_seconds": max(4, min(30, round(sum(_shot_seconds(s, 0.0) for s in shots)))),
+        "asset_profiles": _build_asset_profiles(ctx, shot_ids),
         "shots": shots,
     }, ensure_ascii=False, indent=2))
     return 0

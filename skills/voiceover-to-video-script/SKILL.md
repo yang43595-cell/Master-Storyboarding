@@ -21,7 +21,15 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
    `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py init --project "<项目>" --revision R07 --output 06_视频/R07_视频提示词.json --capability-evidence 06_视频/红帧Seedance25原生模型能力取证.json`
 3. **按段取源并逐段落盘**（每回合最多写 1–2 个生成段 JSON）：
    - 取本段源镜与对白：`PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py segment-source --project "<项目>" --shots S01-001,S01-002`
-   - **正文四条铁律**（`put-segment` 当场自动校验）：① 导演包 `required_visuals[].prompt_clause` 原句必须**一字不差单独占一行**；② 出现定性焦段词（广角/标准焦段/中长焦）必须在同句写出画面光学目的（保持/突出/压缩/看清/纵深/层次等），**严禁写 `35mm` 等精确毫米数**；③ 用 `@图片k`/`@视频k` 写明各自角色身份、空间、动作参考职责（排除参考视频原人物面孔服饰字幕），100% 覆盖本段原词对白及指定赠品口播；④ 引用的补图 `SUP-*` 适用镜号必须覆盖本段对应镜号。
+   - **正文结构与四条底线**（`put-segment` 自动校验）：① 用 `### 素材职责` → `### 公共条件` → `### 连续视听正文` 三段式直出（不写 `[镜头1]` 等分镜标签）；② 把导演包 `required_visuals[].prompt_clause` 与 `（@图片k）`/`（@视频k）` 自然融进同一句连续动作流（不重复抄两遍）；③ 出现定性焦段词（广角/标准焦段/中长焦）在同句写明画面效果/目的，**严禁写 `35mm` 等精确毫米数**；④ 结合 `segment-source` 返回的 `asset_profiles` 写清拼板取用与去水印/去白底约束，100% 覆盖本段原词对白及指定赠品口播。
+     ```text
+     ### 素材职责
+     @图片1 为角色拼板（左格定五官，右格定服装，不继承白底与分割线）；@图片2 为产品包装。
+     ### 公共条件
+     日间室内客厅，自然光；全程只保留人物原声与环境动作声，无背景音乐与叠加字幕。
+     ### 连续视听正文
+     中景，标准焦段保持人物与桌面自然比例。林小满（@图片1）拿起面霜（@图片2）展示瓶身，自然说：“…”，随后低头旋开瓶盖切入特写。
+     ```
    - 写入单段（`materials` 传 `[{"ref": "AST-CH-01", "role": "character"}, {"ref": "SUP-S03-MASK-R01"}, {"ref": "PROD:ACTION-01"}]` 自动解析路径/哈希/动作键/连续性）：
      `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py put-segment --project "<项目>" --package 06_视频/R07_视频提示词.json --input /tmp/seg01.json`
 4. **全包校验、登记候选并一键自查采用**：

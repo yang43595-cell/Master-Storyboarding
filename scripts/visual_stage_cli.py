@@ -93,7 +93,17 @@ def cmd_outline(args: argparse.Namespace) -> int:
             "assets": [
                 {
                     "asset_id": a,
+                    "category": ctx["asset_categories"].get(a, ""),
                     "ref_id": ctx["chosen_by_ast"].get(a),
+                    "layout": (
+                        "1x4_board"
+                        if any(tok in str(ctx["chosen_by_ast"].get(a) or "").lower() for tok in ("1x4", "三视图", "四宫格"))
+                        else "single"
+                    ),
+                    "needs_visual_check": bool(
+                        any(sh.get("required_visuals") for sh in shots if a in (sh.get("source_asset_requirement_ids") or []))
+                        or any(tok in str(ctx["chosen_by_ast"].get(a) or "").lower() for tok in ("1x4", "三视图", "四宫格"))
+                    ),
                     "path": (
                         Path(ctx["resolved_map"][ctx["chosen_by_ast"][a]]["path"]).resolve().relative_to(ctx["project"]).as_posix()
                         if ctx["chosen_by_ast"].get(a) in ctx["resolved_map"] else None

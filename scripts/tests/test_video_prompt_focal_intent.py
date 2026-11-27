@@ -131,6 +131,16 @@ def test_actual_submission_txt_can_be_checked(tmp_path: Path) -> None:
     assert inspect_document(prompt) == (1, [])
 
 
+@pytest.mark.parametrize("body", [
+    "广角带出整张餐桌和人物全身关系。",
+    "中长焦虚化杂乱背景，聚焦她手里的瓶身。",
+])
+def test_accepts_natural_optical_purpose_beyond_fixed_verb_list(tmp_path: Path, body: str) -> None:
+    prompt = tmp_path / "submitted.txt"
+    prompt.write_text(body, encoding="utf-8")
+    assert inspect_document(prompt) == (1, [])
+
+
 @pytest.mark.parametrize('body', [
     '二维圆形向右平移后停住。',
     '固定中景，人物自然交流。',

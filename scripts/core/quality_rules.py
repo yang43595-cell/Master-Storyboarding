@@ -22,6 +22,14 @@ DRAFT_ASPECTS = ('action_chain', 'persistent_objects', 'state_boundaries',
                  'framing', 'timing', 'reference_conflicts', 'packaging_identity')
 PACKAGING_ASPECTS = ('shape_proportions', 'opening_structure', 'color_marks', 'product_version')
 _PROMPT_TIMECODE = re.compile(r'^\s*\d+(?:\.\d+)?\s*[-–—至]\s*\d+(?:\.\d+)?\s*秒\s*[:：]\s*')
+_REF_TAG_RE = re.compile(r'(?:[（(]\s*)?@(?:图片|视频)\d+(?:\s*[）)])?')
+_SHOT_PREFIX_RE = re.compile(r'^\s*(?:\[|【)\s*(?:镜头|镜|Shot)\s*\d+[^\]】]*(?:\]|】)\s*[:：]?\s*', re.IGNORECASE)
+
+
+def _normalize_visual_clause(text):
+    cleaned = _PROMPT_TIMECODE.sub('', _SHOT_PREFIX_RE.sub('', text.strip()))
+    cleaned = _REF_TAG_RE.sub('', cleaned)
+    return re.sub(r'\s+', '', cleaned).strip('。；;，,、')
 
 
 def fingerprint(value):
@@ -407,8 +415,17 @@ def validate_required_visuals(rows, requirements, *, shot_order=(), project=None
         ids = source_shot_ids(row)
         lines = submitted_prompt_body(row).splitlines() if any(key in requirements for key in ids) else []
         body_lines = set(lines) | {_PROMPT_TIMECODE.sub('', line) for line in lines}
+        normalized_clauses = set()
+        for line in lines:
+            norm_line = _normalize_visual_clause(line)
+            if norm_line:
+                normalized_clauses.add(norm_line)
+            for part in re.split(r'[。；;]', line):
+                norm_part = _normalize_visual_clause(part)
+                if norm_part:
+                    normalized_clauses.add(norm_part)
         for index, shot_id in enumerate(ids):
-            by_shot.setdefault(shot_id, []).append((row, index, len(ids), body_lines))
+            by_shot.setdefault(shot_id, []).append((row, index, len(ids), body_lines, normalized_clauses))
     scoped = set(by_shot)
     positions = [index for index, shot_id in enumerate(shot_order) if shot_id in scoped]
     if positions:
@@ -419,7 +436,12 @@ def validate_required_visuals(rows, requirements, *, shot_order=(), project=None
         carriers = by_shot.get(shot_id, [])
         for item in items:
             clause = item['prompt_clause']
-            matches = [(row, index, count) for row, index, count, lines in carriers if clause in lines]
+            norm_clause = _normalize_visual_clause(clause)
+            matches = [
+                (row, index, count)
+                for row, index, count, lines, norm_set in carriers
+                if clause in lines or (norm_clause and norm_clause in norm_set)
+            ]
             if not matches:
                 raise ValueError(f'required_visuals: {shot_id} 正文缺少必保画面：{clause}')
             minimum = item.get('min_seconds')

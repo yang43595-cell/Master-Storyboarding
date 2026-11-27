@@ -644,6 +644,19 @@ def test_required_director_beat_stays_in_scoped_prompt_and_has_shot_time(tmp_pat
         validate_generation_boundaries(payload, board, tmp_path)
 
 
+def test_required_visuals_accepts_inline_reference_tags_without_duplicating_line(tmp_path):
+    _, board = fixture(tmp_path)
+    clause = '林小满拿起面霜展示瓶身。'
+    board['scenes'][0]['shots'][1]['required_visuals'] = [{'prompt_clause': clause}]
+    row = dict(
+        segment_id='G1',
+        source_shot_ids=['S1', 'S2', 'S3'],
+        prompt='她走进客厅。\n林小满（@图片1）拿起面霜（@图片2）展示瓶身。随后低头看表。\n她转身离开。',
+        shot_durations=[1, 3, 2],
+    )
+    validate_generation_boundaries({'generation_segments': [row]}, board, tmp_path)
+
+
 @pytest.mark.parametrize(('total', 'parameter', 'parts', 'error'), [
     (2, 2, [3, 1], '片段总长 2 秒，逐镜合计 4 秒'),
     (4, 4, [3, 1], None),
