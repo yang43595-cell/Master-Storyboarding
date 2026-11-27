@@ -39,6 +39,8 @@ from .redframe_draft_ui import (
     _video_data,
     _wire_image_slots,
     open_workspace,
+    verify_and_capture_layout,
+    wait_for_images_loaded,
 )
 from .redframe_workspace import _image_output_path
 
@@ -282,7 +284,7 @@ def _group_asset_rows(images: dict[str, dict[str, Any]], asset_id_map: dict[str,
     return rows
 
 
-def write_creative(project: Path, *, host_browser) -> dict[str, Any]:
+def write_creative(project: Path, *, host_browser, capture_dir: Path | None = None) -> dict[str, Any]:
     project = project.resolve()
     with draft_delivery_lock(project), ExitStack() as session:
         packet, canvas, entry = creative_packet(project)
@@ -519,9 +521,6 @@ def write_creative(project: Path, *, host_browser) -> dict[str, Any]:
                 "prompt": prompt,
                 "position": obs_nodes[ident]["position"],
             })
-        _fit(ui)
-        _check_layout(page, state["nodes"].values())
-
         frozen = {
             "mode": "creative_linked_v2",
             "revision": entry["revision"],
@@ -548,6 +547,20 @@ def write_creative(project: Path, *, host_browser) -> dict[str, Any]:
             "drafts": rows,
         }
         observed_sha = sha256_json(observed_doc)
+        rb_dir = DELIVERY_RECEIPT.parent / "草稿回读" / f"creative-{frozen_sha[:16]}"
+        shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_dir / "screenshots")
+        label_map = (
+            {v: k for k, v in state["assets"].items()}
+            | {v: k for k, v in state["nodes"].items()}
+        )
+        wait_for_images_loaded(page, set(state["assets"].values()))
+        layout_report = verify_and_capture_layout(
+            page,
+            asset_ids={state["assets"][k] for k in new_images} or set(state["assets"].values()),
+            draft_ids=set(state["nodes"].values()),
+            label_map=label_map,
+            capture_dir=shot_dir,
+        )
         formal_report = {
             "ok": True,
             "mode": "creative_linked_v2",
@@ -556,8 +569,8 @@ def write_creative(project: Path, *, host_browser) -> dict[str, Any]:
             "draft_count": len(rows),
             "frozen_sha256": frozen_sha,
             "observed_sha256": observed_sha,
+            "layout_verification": layout_report,
         }
-        rb_dir = DELIVERY_RECEIPT.parent / "草稿回读" / f"creative-{frozen_sha[:16]}"
         for fname, doc in (("frozen", frozen), ("observed", observed_doc), ("formal_readback", formal_report)):
             write_json(project / rb_dir / f"{fname}.json", doc)
 
@@ -571,11 +584,55 @@ def write_creative(project: Path, *, host_browser) -> dict[str, Any]:
                 "plan_sha256": frozen_sha,
                 "readback_path": rb_dir.as_posix(),
             }
-        state.update(phase="after_refresh", rows=rows, readback_path=rb_dir.as_posix())
+        state.update(phase="after_refresh", rows=rows, readback_path=rb_dir.as_posix(), screenshots=layout_report["screenshots"])
         save()
         return {
             "ok": True,
             "draft_count": len(rows),
             "readback_path": rb_dir.as_posix(),
             "receipt_path": DELIVERY_RECEIPT.as_posix(),
+            "min_gap_px": layout_report["min_gap_px"],
+            "screenshots": layout_report["screenshots"],
         }
+
+
+def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | None = None) -> dict[str, Any]:
+    project = project.resolve()
+    packet, canvas, _ = creative_packet(project)
+    url, project_id = canvas["target_url"], canvas["target_project_id"]
+    receipt = load_draft_receipt(project)
+    state_key = f"creative_{packet['revision']}_{packet['prompt_sha256'][:8]}"
+    state = receipt.get(state_key)
+    if not isinstance(state, dict) or not state.get("nodes"):
+        candidates = [
+            v for k, v in receipt.items()
+            if k.startswith(f"creative_{packet['revision']}_") and isinstance(v, dict) and v.get("nodes")
+        ]
+        state = candidates[-1] if candidates else None
+    if not isinstance(state, dict) or not state.get("nodes"):
+        raise ValueError(f"未找到修订 {packet['revision']} 已写入画布的草稿回执，请先运行 write-creative")
+    rb_rel = state.get("readback_path") or (DELIVERY_RECEIPT.parent / "草稿回读" / f"verify-{packet['revision']}").as_posix()
+    shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_rel / "screenshots")
+    label_map = (
+        {v: k for k, v in (state.get("assets") or {}).items()}
+        | {v: k for k, v in (state.get("nodes") or {}).items()}
+    )
+    with open_workspace(host_browser, url, project_id) as workspace:
+        before = workspace.read_canvas()
+        page = workspace.page
+        layout_report = verify_and_capture_layout(
+            page,
+            asset_ids=set((state.get("assets") or {}).values()),
+            draft_ids=set((state.get("nodes") or {}).values()),
+            label_map=label_map,
+            capture_dir=shot_dir,
+        )
+        after = workspace.read_canvas()
+        if before.get("nodes") != after.get("nodes") or before.get("edges") != after.get("edges"):
+            raise ValueError("只读截图核验期间画布节点或连线意外变动")
+    return {
+        "ok": True,
+        "mode": "verify_only",
+        "revision": packet["revision"],
+        **layout_report,
+    }

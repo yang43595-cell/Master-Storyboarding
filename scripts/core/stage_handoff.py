@@ -167,19 +167,28 @@ def status(args: argparse.Namespace) -> dict[str, Any]:
                 if manifest is not None and state is not None else {"steps": []})
         if not flow["steps"]:
             blockers.extend(revision_blockers)
-        next_actions = [step for step in flow["steps"] if step["status"] == "ready"] if not blockers else []
+        steps = flow.get("steps") or []
+        next_actions = [step for step in steps if step["status"] == "ready"] if not blockers else []
         waiting_for_user = (not blockers and not next_actions
-                            and any(step["status"] == "waiting" for step in flow["steps"]))
+                            and any(step["status"] == "waiting" for step in steps))
         if not next_actions:
-            blockers.extend(step["reason"] for step in flow["steps"] if step["status"] == "waiting")
+            blockers.extend(step["reason"] for step in steps if step["status"] == "waiting")
+        all_stages_complete = (
+            not blockers
+            and bool(steps)
+            and all(step.get("status") == "complete" for step in steps)
+            and any(step.get("action") == "delivery" and step.get("status") == "complete" for step in steps)
+        )
         next_skills = {step["skill"] for step in next_actions if "skill" in step}
-        production_ok = bool(next_actions)
+        production_allowed = bool(next_actions)
+        status_ok = production_allowed or all_stages_complete
         return {**facts, **flow, "mode": "production", "next_actions": next_actions,
                 "next_allowed_stage": next(iter(next_skills)) if len(next_skills) == 1 else None,
-                "next_stage_note": "当前可执行范围见 next_actions；等待项见 steps。",
-                "production_allowed": production_ok, "production_ok": production_ok,
+                "next_stage_note": ("全流程已完成，无待执行阶段。" if all_stages_complete else "当前可执行范围见 next_actions；等待项见 steps。"),
+                "all_stages_complete": all_stages_complete,
+                "production_allowed": production_allowed, "production_ok": status_ok,
                 "waiting_for_user": waiting_for_user,
-                "blockers": blockers, "ok": production_ok}
+                "blockers": blockers, "ok": status_ok}
 
     blockers.extend(artifact_blockers)
     blockers.extend(_legacy_revision_blockers(active_change, revision_blockers))

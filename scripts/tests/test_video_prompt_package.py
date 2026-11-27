@@ -385,3 +385,61 @@ def test_creative_asset_grouping_and_aspect_width_layout(tmp_path: Path) -> None
     assert hints["n2"][0] > 550.0
     pos, _ = rc._layout_module_rows({}, [["n2", "n1"]], start_x=100.0, start_y=50.0, gap_x=90.0, size_hints=hints)
     assert pos["n1"][0] >= pos["n2"][0] + hints["n2"][0] + 90.0
+
+
+def test_supplement_shot_scope_gate_and_director_show_scene_and_verify_only_flag(tmp_path: Path) -> None:
+    sys.path.insert(0, str(REPO / "scripts"))
+    import pytest
+    import director_package as dp
+    import video_prompt_package as vpp
+
+    # 1. write-creative exposes --verify-only and --capture-dir
+    help_res = subprocess.run(
+        [sys.executable, str(REPO / "scripts/redframe_draft.py"), "write-creative", "--help"],
+        cwd=REPO, capture_output=True, text=True, check=True,
+    )
+    assert "--verify-only" in help_res.stdout
+    assert "--capture-dir" in help_res.stdout
+
+    # 2. _resolve_materials rejects supplement whose quality_evidence does not cover segment shots
+    sup_img = tmp_path / "sup.png"
+    sup_img.write_bytes(b"fake-img")
+    fake_ctx = {
+        "project": tmp_path,
+        "product_pack": None,
+        "real_product_asset_id": "AST-RP-01",
+        "ready_assets": {},
+        "supplements": {
+            "SUP-S01-ONLY": {
+                "artifact_id": "SUP-S01-ONLY",
+                "revision": "R01",
+                "path_or_url": "sup.png",
+                "checksum": "abc",
+                "quality_evidence": {
+                    "source_shot_ids": ["S01-001"],
+                    "uses": [{"source_shot_ids": ["S01-001"], "roles": ["state_reference"], "entity_ids": ["AST-001"]}],
+                },
+            }
+        },
+    }
+    with pytest.raises(SystemExit, match="无交集"):
+        vpp._resolve_materials(fake_ctx, [{"ref": "SUP-S01-ONLY"}], ["S02-001"])
+    with pytest.raises(SystemExit, match="未覆盖显式请求的镜号"):
+        vpp._resolve_materials(fake_ctx, [{"ref": "SUP-S01-ONLY", "source_shot_ids": ["S01-001", "S01-002"]}], ["S01-001", "S01-002"])
+
+    # 3. director_package show-scene slices only requested scene
+    pkg_dir = tmp_path / "03_导演"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "R01.json").write_text(json.dumps({
+        "revision": "R01",
+        "director_rules": {"tone": "warm"},
+        "scenes": [
+            {"scene_id": "S01", "source_paragraph_ids": ["STP-01"], "shots": [{"shot_id": "S01-001"}]},
+            {"scene_id": "S02", "source_paragraph_ids": ["STP-02"], "shots": [{"shot_id": "S02-001"}, {"shot_id": "S02-002"}]},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    sliced = dp.show_scene(tmp_path, "03_导演/R01.json", ["S02"], include_rules=True)
+    assert len(sliced["scenes"]) == 1
+    assert sliced["scenes"][0]["scene_id"] == "S02"
+    assert len(sliced["available_scenes"]) == 2
+    assert sliced["director_rules"] == {"tone": "warm"}

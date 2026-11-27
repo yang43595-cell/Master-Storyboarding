@@ -117,7 +117,13 @@ def init(root, out, header=None, revision=None, from_package=None):
     if not isinstance(package["director_rules"], dict):
         raise ValueError("init 须在 --header 里给 director_rules（或通过 --from-package 继承）")
     write_json(path, package)
-    return status(root, out)
+    st = status(root, out)
+    if from_package:
+        st["upgrade_hint"] = (
+            "已从旧导演包克隆场次：请用 show-scene --scene-id <Sxx> 按场读取需修改的旧镜并用 "
+            "put-scene / append-shots 局部更新，严禁直接 read_file 读取整份导演包 JSON"
+        )
+    return st
 
 
 def _apply_header(package, header):
@@ -250,6 +256,35 @@ def scene_source(root, paragraph_ids):
     else:
         from core.director_inputs import sources
     return sources(root, entry, paragraph_ids=set(paragraph_ids))
+
+
+def show_scene(root, out, scene_ids, *, include_rules=False):
+    """Read ONLY the requested scene(s) from an existing storyboard package without dumping the full JSON."""
+    path = _package_path(root, out)
+    package = read_json(path)
+    scenes = list(package.get("scenes") or [])
+    available = [
+        {
+            "scene_id": s.get("scene_id"),
+            "shot_count": len(s.get("shots") or []),
+            "source_paragraph_ids": list(s.get("source_paragraph_ids") or []),
+        }
+        for s in scenes
+    ]
+    wanted = [part.strip() for raw in scene_ids for part in str(raw).split(",") if part.strip()]
+    by_id = {s.get("scene_id"): s for s in scenes}
+    missing = [sid for sid in wanted if sid not in by_id]
+    if missing:
+        raise ValueError(f"未找到场次 {missing}；当前包可用场次：{[a['scene_id'] for a in available]}")
+    res = {
+        "package": str(out),
+        "revision": package.get("revision"),
+        "available_scenes": available,
+        "scenes": [by_id[sid] for sid in wanted],
+    }
+    if include_rules:
+        res["director_rules"] = package.get("director_rules")
+    return res
 
 
 def append_shots(root, out, scene_id, shots):
@@ -587,6 +622,9 @@ def main(argv=None):
     commands.add_parser("outline", parents=[common], help="只读全片紧凑大纲（供统筹预算，不灌入全片原文）")
     src = commands.add_parser("scene-source", parents=[common], help="只读当前要写段落的原文、对白和有效资产")
     src.add_argument("--paragraph", required=True, action="append", help="如 STP-01，可重复")
+    show = commands.add_parser("show-scene", parents=[common], help="按场只读提取已有导演包中的单场镜头（升级/返修旧稿专用，禁止直接读整份大 JSON）")
+    show.add_argument("--scene-id", required=True, action="append", help="如 S01 或 S01,S02，可重复")
+    show.add_argument("--include-rules", action="store_true", help="同时附带顶层 director_rules")
     pacts = commands.add_parser("plan-acts", parents=[common], help="自动生成锁死首尾交接棒与局部镜号规则的多幕并行计划")
     pacts.add_argument("--max-scenes-per-act", type=int, default=5)
     facts = commands.add_parser("finalize-acts", parents=[common], help="核验跨幕接缝并在需要时顺排连续镜号")
@@ -639,6 +677,9 @@ def main(argv=None):
         return 0
     if args.command == "scene-source":
         print(json.dumps(scene_source(root, args.paragraph), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "show-scene":
+        print(json.dumps(show_scene(root, args.out, args.scene_id, include_rules=args.include_rules), ensure_ascii=False, indent=2))
         return 0
     if args.command == "group-brief":
         print(json.dumps(group_brief(root, args.out, args.group_id), ensure_ascii=False, indent=2))

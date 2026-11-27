@@ -51,7 +51,8 @@ description: 承接已确认故事与对白，创作并自查完整的视听分�
 P='<项目绝对路径>'; OUT='03_导演/<revision>_storyboard-package.json'
 D(){ .venv/bin/python scripts/director_package.py --project "$P" --out "$OUT" "$@"; }
 D outline                                         # 1. 只看全片紧凑大纲与 must_read 必读小抄（约 1.5KB）
-D init --revision <R0x> --header <director_rules.json> # 2. 建空骨架（若有已采用旧导演包返修，先 stage_context_cli.py open-change --target-logical-id storyboard.package）
+D init --revision <R0x> --header <director_rules.json> # 2. 建空骨架（若有旧导演包升级/返修，先 open-change 再传 --from-package <旧包>，随后只准用 show-scene 按场读取旧镜，严禁 read_file 吞整份旧包！）
+D show-scene --scene-id S01                       # 2a. 返修/升级旧稿时只读提取单场旧镜头，配合 append-shots 原地替换
 D plan-acts --max-scenes-per-act 3                # 2b. 多幕并行时一键生成锁死首尾交接棒与局部镜号规则的 .parallel-plan.json，随即并发派 ACT 子代理！
 D scene-source --paragraph STP-01                 # 3. 子代理写哪场才取哪场完整原文、对白与有效 AST
 D put-scene --scene <单场≤3镜 scene.json>         # 4. ≤3 镜一次写完；>3 镜先写前 2-3 镜，再用下行分批追加

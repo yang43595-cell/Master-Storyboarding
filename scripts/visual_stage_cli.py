@@ -317,14 +317,29 @@ def _register_one_supplement(
     active = rc.show_change(project).get("active_change")
     active_lids = [str(t.get("logical_id") or "") for t in ((active or {}).get("targets") or []) if isinstance(t, dict)]
     logical_id = str(inp.get("logical_id") or (active_lids[0] if len(active_lids) == 1 and not rebind_from and not prev_entry else None) or (prev_entry or {}).get("logical_id") or f"visual.supplement.{art_id.lower().replace('-', '_')}")
-    if isinstance(active, dict) and active.get("status") in {"awaiting_candidate", "awaiting_review"}:
-        if active.get("status") == "awaiting_review" or (active_lids and logical_id not in active_lids):
+    if isinstance(active, dict) and active.get("status") in {"awaiting_impact_confirmation", "awaiting_candidate", "awaiting_review"}:
+        if active.get("status") in {"awaiting_impact_confirmation", "awaiting_review"} or (active_lids and logical_id not in active_lids):
             rc.cancel_change(project, change_id=str(active["change_id"]), reason=f"自动清理挂起变更单以办理 {art_id}")
             active = None
     chg_id = chg_id_override or inp.get("change_id") or (
         active["change_id"] if isinstance(active, dict) and active.get("status") == "awaiting_candidate" and logical_id in active_lids else None
     )
-    auth_id = str(auth_id_override or inp.get("authorization_id") or ((active or {}).get("workflow_authorization") or {}).get("id") or ((ctx.get("kickoff") or {}).get("workflow_authorization") or {}).get("id") or "FLOW-R01")
+    if __package__:
+        from .core.project_state import load_project_state
+    else:
+        from core.project_state import load_project_state
+    pstate = load_project_state(project) or {}
+    active_wf_ids = [
+        str(g["id"]) for g in (pstate.get("workflow_authorizations") or [])
+        if isinstance(g, dict) and g.get("status") == "active" and "storyboard-director" in (g.get("skills") or []) and g.get("id")
+    ]
+    auth_id = str(
+        auth_id_override
+        or inp.get("authorization_id")
+        or ((active or {}).get("workflow_authorization") or {}).get("id")
+        or ((ctx.get("kickoff") or {}).get("workflow_authorization") or {}).get("id")
+        or (active_wf_ids[-1] if active_wf_ids else "FLOW-R01")
+    )
     has_adopted_prev = any(
         e.get("logical_id") == logical_id and (e.get("status") in {"current", "stale", "superseded"} or e.get("user_approved") or e.get("agent_acceptance"))
         for e in manifest.get("artifacts", [])

@@ -639,22 +639,30 @@ def write_recreation_cli(argv):
 
 
 def write_creative_cli(argv):
-    parser = argparse.ArgumentParser(description='按本项目已采用原创视频提示词写入并回读红帧草稿（不点击生成）')
+    parser = argparse.ArgumentParser(description='按本项目已采用原创视频提示词写入并回读红帧草稿（自动等待缩略图查重叠并拍三张验收图，不点击生成）')
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--verify-only', action='store_true', help='只读打开画布等待缩略图加载、核验零重叠并输出全景/素材/草稿三张验收图')
+    parser.add_argument('--capture-dir', type=Path, help='可选：验收截图输出目录（默认写入草稿回读目录 screenshots/）')
     args = parser.parse_args(argv)
     try:
-        from scripts.core.redframe_creative import creative_packet, write_creative
+        from scripts.core.redframe_creative import creative_packet, verify_creative_canvas, write_creative
 
         project = args.project.resolve()
+        capture_dir = args.capture_dir.resolve() if args.capture_dir else None
         if args.preflight:
             packet, canvas, _ = creative_packet(project)
             result = {'ok': True, 'draft_count': len(packet['groups']), 'target_url': canvas['target_url']}
+        elif args.verify_only:
+            sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
+            from headless_edge import task_browser
+
+            result = verify_creative_canvas(project, host_browser=task_browser, capture_dir=capture_dir)
         else:
             sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
             from headless_edge import task_browser
 
-            result = write_creative(project, host_browser=task_browser)
+            result = write_creative(project, host_browser=task_browser, capture_dir=capture_dir)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError) as exc:

@@ -25,8 +25,8 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
    - `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py status --project "<项目>" --package 06_视频/R07_视频提示词.json`
    - `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py register --project "<项目>" --package 06_视频/R07_视频提示词.json --artifact-id VID-R07`
    - `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py self-check-template --project "<项目>" --artifact-id VID-R07 --authorization-id "<FLOW授权ID>" --output 00_项目管理/视频R07自查.json --observation "<真实全包复核结论>" --auto-accept`
-5. **一键写入红帧画布草稿并正式回读收口**（自动上传源卡、人脸认证、连线、直传视频参考、序列化原生 `{{ref}}`、刷新回读与防重叠排版校验，**绝不点击生成**）：
-   `.venv/bin/python scripts/redframe_draft.py write-creative --project "<项目>"`（可先加 `--preflight` 干跑预检）
+5. **一键写入红帧画布草稿、等待缩略图加载查重叠并自动拍三张验收图**（自动上传源卡、人脸认证、宽图防重叠间距排布、标题持久化、连线、直传视频参考、序列化原生 `{{ref}}`、刷新回读，并在等齐缩略图 `naturalWidth > 0` 后校验零重叠、在回读目录 `screenshots/` 下自动产出 `panorama.png` / `assets_closeup.png` / `drafts_closeup.png`，**严禁再手写临时 Playwright 截图/测距脚本，且绝不点击生成**）：
+   `.venv/bin/python scripts/redframe_draft.py write-creative --project "<项目>"`（可先加 `--preflight` 干跑预检；对已写入画布只读复验并补拍三张截图可加 `--verify-only`）
 
 压缩或会话恢复后，先按 [主动恢复核对](../_shared/knowledge-access.md#压缩后的主动恢复核对)逐项核本轮状态、可选分支与 9:16、平台参数及采用路径；未核范围明确保留，不等用户追问。本 Skill 继续直接读取，不建 prepare 或阅读凭据。
 

@@ -23,6 +23,7 @@ if __package__:
         validate_candidate_submission,
     )
     from .core.asset_refs import resolve_final_images
+    from .core.boundary_rules import diagnose_scene_state_plan
     from .core.generation_boundaries import _CREATOR_BOWL_BRUSH_OFFER
     from .core.io import project_lock
     from .core.production_handoff import _asset_readiness, load_kickoff
@@ -41,6 +42,7 @@ else:
         validate_candidate_submission,
     )
     from core.asset_refs import resolve_final_images
+    from core.boundary_rules import diagnose_scene_state_plan
     from core.generation_boundaries import _CREATOR_BOWL_BRUSH_OFFER
     from core.io import project_lock
     from core.production_handoff import _asset_readiness, load_kickoff
@@ -183,11 +185,41 @@ def _resolve_materials(ctx: dict[str, Any], specs: list[dict[str, Any]], source_
             sup = supplements[ref_key]
             img_idx += 1
             rel_p = str(sup.get("path_or_url") or sup.get("path"))
-            sup_shots = sup.get("quality_evidence", {}).get("source_shot_ids") or sup.get("visual_supplement", {}).get("source_shot_ids") or sup.get("source_shot_ids") or shot_ids
-            allowed = [s for s in shot_ids if s in set(sup_shots)] or shot_ids
+            sup_shots = (
+                sup.get("quality_evidence", {}).get("source_shot_ids")
+                or sup.get("visual_supplement", {}).get("source_shot_ids")
+                or sup.get("source_shot_ids")
+                or []
+            )
+            explicit_item_shots = [str(s) for s in (item.get("source_shot_ids") or [])]
+            if explicit_item_shots:
+                missing_shots = sorted(set(explicit_item_shots) - set(sup_shots)) if sup_shots else []
+                if missing_shots:
+                    raise SystemExit(
+                        f"补图 {ref_key} 的 quality_evidence 仅覆盖 {sup_shots}，未覆盖显式请求的镜号 {missing_shots}；"
+                        "请缩窄该素材的 source_shot_ids 或在分镜阶段重绑扩充补图适用镜号"
+                    )
+                allowed = explicit_item_shots
+            else:
+                matched_shots = [s for s in shot_ids if s in set(sup_shots)] if sup_shots else list(shot_ids)
+                if not matched_shots:
+                    raise SystemExit(
+                        f"补图 {ref_key} 的 quality_evidence 适用镜号为 {sup_shots}，与本段镜号 {shot_ids} 无交集；"
+                        "请移除无关补图引用或在分镜阶段重绑扩充补图适用镜号"
+                    )
+                allowed = matched_shots
             allowed_set = set(allowed)
+            raw_uses = (sup.get("quality_evidence") or {}).get("uses")
+            if isinstance(raw_uses, list) and raw_uses and not any(
+                isinstance(u, dict) and allowed_set <= set(u.get("source_shot_ids") or [])
+                for u in raw_uses
+            ):
+                raise SystemExit(
+                    f"补图 {ref_key} 的 quality_evidence.uses 未存在单一用途同时覆盖 {allowed}；"
+                    "请按实际用途指定 source_shot_ids 或在分镜阶段重绑扩充补图 uses 镜号范围"
+                )
             matching_uses = [
-                u for u in (sup.get("quality_evidence") or {}).get("uses", [])
+                u for u in (raw_uses or [])
                 if isinstance(u, dict) and set(u.get("source_shot_ids") or []) & allowed_set
             ]
             explicit_roles = item.get("roles")
@@ -702,12 +734,27 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
         _refresh_scope_and_continuity(ctx, pkg)
         _sync_reconciliation(project, ctx["manifest"], pkg, getattr(args, "reconcile_reason", None))
         _save_json(pkg_path, pkg)
-    print(json.dumps({
+    scene_diag = diagnose_scene_state_plan(
+        {"generation_segments": [built]},
+        ctx["storyboard"],
+        segment_ids=[built["segment_id"]],
+        project=project,
+        source_artifact=ctx.get("dir_entry"),
+    )
+    scene_warnings = [
+        str(row["issue"])
+        for row in (scene_diag.get("segments") or [])
+        if row.get("status") == "needs_review" and row.get("issue")
+    ]
+    out_payload: dict[str, Any] = {
         "saved_segment": built["segment_id"],
         "shots": source_shots,
         "materials": [f"{m['reference']}->{Path(m['path']).name}" for m in materials],
         "scope": pkg["scope"],
-    }, ensure_ascii=False, indent=2))
+    }
+    if scene_warnings:
+        out_payload["scene_state_warnings"] = scene_warnings
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0
 
 

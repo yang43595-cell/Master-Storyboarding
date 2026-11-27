@@ -6,6 +6,7 @@ from copy import deepcopy
 import hashlib
 from itertools import combinations, permutations
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -572,4 +573,192 @@ def _check_layout(page, ids):
                                     max(a['top'], b['top']) < min(a['bottom'], b['bottom'])
                                     for a, b in combinations(boxes, 2)):
         raise ValueError('刷新后草稿节点有缺失或重叠')
+
+
+def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 30000) -> None:
+    ids = sorted(set(asset_ids or ()))
+    if not ids:
+        return
+    page.wait_for_function(
+        """(ids) => {
+            const els = [...document.querySelectorAll('.vue-flow__node')].filter(el => ids.includes(el.dataset.id));
+            if (els.length !== ids.length) return false;
+            return els.every(el => {
+                const imgs = [...el.querySelectorAll('img')];
+                return imgs.length === 0 || imgs.every(img => img.complete && img.naturalWidth > 0);
+            });
+        }""",
+        arg=ids,
+        timeout=timeout_ms,
+    )
+    page.wait_for_timeout(400)
+
+
+def _dom_node_state(page, target_ids):
+    return page.evaluate(
+        """(ids) => {
+            const pane = document.querySelector('.vue-flow__pane').getBoundingClientRect().toJSON();
+            const nodes = [...document.querySelectorAll('.vue-flow__node')].map(el => {
+                const r = el.getBoundingClientRect().toJSON();
+                const lbl = el.querySelector('.labelText')?.textContent?.trim() ?? null;
+                return {
+                    id: el.dataset.id,
+                    rect: r,
+                    ow: el.offsetWidth,
+                    oh: el.offsetHeight,
+                    label: lbl,
+                    isTarget: ids.includes(el.dataset.id),
+                };
+            }).filter(n => n.rect.width > 0 && n.rect.height > 0);
+            const sample = nodes.find(n => n.ow > 0);
+            const scale = sample ? sample.rect.width / sample.ow : 1.0;
+            return {pane, scale, nodes};
+        }""",
+        sorted(target_ids),
+    )
+
+
+def _find_empty_pane_point(page, pane, dx: float = 0.0, dy: float = 0.0):
+    pts = page.evaluate(
+        """(pane) => {
+            const p = document.querySelector('.vue-flow__pane');
+            const out = [];
+            for (let x = pane.left + 120; x < pane.right - 120; x += 120) {
+                for (let y = pane.top + 120; y < pane.bottom - 120; y += 120) {
+                    if (document.elementFromPoint(x, y) === p) out.push([x, y]);
+                }
+            }
+            return out;
+        }""",
+        pane,
+    )
+    if not pts:
+        return ((pane["left"] + pane["right"]) / 2.0, (pane["top"] + pane["bottom"]) / 2.0)
+    want_x = (pane["left"] + 200) if dx > 0 else (pane["right"] - 200)
+    want_y = (pane["top"] + 200) if dy > 0 else (pane["bottom"] - 200)
+    return min(pts, key=lambda pt: abs(pt[0] - want_x) + abs(pt[1] - want_y))
+
+
+def _collect_overlaps(dom_nodes, check_ids: set[str], label_map: dict[str, str]):
+    targets = [n for n in dom_nodes if n["id"] in check_ids]
+    if len(targets) != len(check_ids):
+        raise ValueError(f"画布可见节点缺失：期望 {len(check_ids)} 个，实际 {len(targets)} 个")
+    overlaps = []
+    min_gap = float("inf")
+    for a, b in combinations(targets, 2):
+        ra, rb = a["rect"], b["rect"]
+        ix = min(ra["right"], rb["right"]) - max(ra["left"], rb["left"])
+        iy = min(ra["bottom"], rb["bottom"]) - max(ra["top"], rb["top"])
+        if ix > 0 and iy > 0:
+            overlaps.append((label_map.get(a["id"], a["id"]), label_map.get(b["id"], b["id"]), round(ix, 2), round(iy, 2)))
+        else:
+            gx = max(0.0, max(ra["left"], rb["left"]) - min(ra["right"], rb["right"]))
+            gy = max(0.0, max(ra["top"], rb["top"]) - min(ra["bottom"], rb["bottom"]))
+            min_gap = min(min_gap, max(gx, gy))
+    return overlaps, (0.0 if min_gap == float("inf") else round(min_gap, 2))
+
+
+def _frame_target_nodes(page, target_ids: set[str], pad_x: int = 50, pad_top: int = 75, pad_bot: int = 70):
+    for _ in range(20):
+        st = _dom_node_state(page, target_ids)
+        pane = st["pane"]
+        targets = [n for n in st["nodes"] if n["isTarget"]]
+        if not targets:
+            raise ValueError("待取景的目标画布节点未在 DOM 中找到")
+        min_l = min(n["rect"]["left"] for n in targets)
+        max_r = max(n["rect"]["right"] for n in targets)
+        min_t = min(n["rect"]["top"] for n in targets)
+        max_b = max(n["rect"]["bottom"] for n in targets)
+        cur_w, cur_h = max(1.0, max_r - min_l), max(1.0, max_b - min_t)
+        avail_w = max(100.0, (pane["right"] - pad_x) - (pane["left"] + pad_x))
+        avail_h = max(100.0, (pane["bottom"] - pad_bot) - (pane["top"] + pad_top))
+        desired_ratio = min(avail_w / cur_w, avail_h / cur_h)
+        cx_cur, cy_cur = (min_l + max_r) / 2.0, (min_t + max_b) / 2.0
+        cx_want = (pane["left"] + pad_x + pane["right"] - pad_x) / 2.0
+        cy_want = (pane["top"] + pad_top + pane["bottom"] - pad_bot) / 2.0
+        dx, dy = cx_want - cx_cur, cy_want - cy_cur
+        if abs(dx) > 20 or abs(dy) > 20:
+            px, py = _find_empty_pane_point(page, pane, dx, dy)
+            step_x = max(-(px - pane["left"] - 40), min(pane["right"] - 40 - px, max(-500.0, min(500.0, dx))))
+            step_y = max(-(py - pane["top"] - 40), min(pane["bottom"] - 40 - py, max(-500.0, min(500.0, dy))))
+            page.mouse.move(px, py)
+            page.mouse.down()
+            page.mouse.move(px + step_x, py + step_y, steps=8)
+            page.mouse.up()
+            page.wait_for_timeout(120)
+            continue
+        if desired_ratio > 1.05 or desired_ratio < 0.94:
+            delta = max(-40, min(40, -round(math.log(desired_ratio) * 55)))
+            if delta == 0:
+                delta = -2 if desired_ratio > 1 else 2
+            page.mouse.move(cx_want, cy_want)
+            page.keyboard.down("Control")
+            page.mouse.wheel(0, delta)
+            page.keyboard.up("Control")
+            page.wait_for_timeout(150)
+            continue
+        break
+    page.wait_for_timeout(300)
+    return _dom_node_state(page, target_ids)
+
+
+def verify_and_capture_layout(
+    page,
+    *,
+    asset_ids,
+    draft_ids,
+    label_map: dict[str, str] | None = None,
+    capture_dir: Path | None = None,
+) -> dict:
+    a_set = set(asset_ids or ())
+    d_set = set(draft_ids or ())
+    own_ids = a_set | d_set
+    labels = dict(label_map or {})
+    if hasattr(page, "set_viewport_size"):
+        page.set_viewport_size({"width": 2480, "height": 1660})
+    fit_btn = page.get_by_role("button", name="适应视图", exact=True)
+    fit_btn.wait_for(timeout=60000)
+    fit_btn.click()
+    page.wait_for_timeout(600)
+    wait_for_images_loaded(page, a_set)
+    hand_btn = page.get_by_role("button", name="切换抓手/移动工具", exact=True)
+    if hand_btn.count():
+        hand_btn.click()
+        page.wait_for_timeout(200)
+
+    st_fit = _dom_node_state(page, own_ids)
+    ov_own, gap_fit = _collect_overlaps(st_fit["nodes"], own_ids, labels)
+    all_dom_ids = {n["id"] for n in st_fit["nodes"]}
+    ov_all, _ = _collect_overlaps(st_fit["nodes"], all_dom_ids, labels)
+    own_labels = {labels.get(i, i) for i in own_ids}
+    ov_vs_other = [item for item in ov_all if (item[0] in own_labels or item[1] in own_labels) and item not in ov_own]
+    if ov_own or ov_vs_other:
+        raise ValueError(f"缩略图加载完成后检测到画布节点重叠：{ov_own + ov_vs_other}")
+
+    shots: dict[str, str] = {}
+    if capture_dir is not None and own_ids:
+        out = Path(capture_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        _frame_target_nodes(page, own_ids)
+        wait_for_images_loaded(page, a_set)
+        pan_p = out / "panorama.png"
+        page.screenshot(path=str(pan_p))
+        shots["panorama"] = str(pan_p)
+        if a_set:
+            _frame_target_nodes(page, a_set)
+            wait_for_images_loaded(page, a_set)
+            ast_p = out / "assets_closeup.png"
+            page.screenshot(path=str(ast_p))
+            shots["assets_closeup"] = str(ast_p)
+        if d_set:
+            _frame_target_nodes(page, d_set)
+            drf_p = out / "drafts_closeup.png"
+            page.screenshot(path=str(drf_p))
+            shots["drafts_closeup"] = str(drf_p)
+    return {
+        "ok": True,
+        "checked_node_count": len(own_ids),
+        "min_gap_px": gap_fit,
+        "screenshots": shots,
+    }
 
