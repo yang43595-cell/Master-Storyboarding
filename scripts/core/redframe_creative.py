@@ -617,8 +617,21 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         {v: k for k, v in (state.get("assets") or {}).items()}
         | {v: k for k, v in (state.get("nodes") or {}).items()}
     )
+    def _graph_signature(g: dict[str, Any]) -> tuple:
+        ns = sorted(
+            (n.get("id"), n.get("type"), round(float((n.get("position") or {}).get("x", 0)), 1),
+             round(float((n.get("position") or {}).get("y", 0)), 1), (n.get("data") or {}).get("label"),
+             (n.get("data") or {}).get("prompt"))
+            for n in (g.get("nodes") or []) if isinstance(n, dict)
+        )
+        es = sorted(
+            (e.get("source"), e.get("target"), e.get("sourceHandle"), e.get("targetHandle"))
+            for e in (g.get("edges") or []) if isinstance(e, dict)
+        )
+        return (ns, es)
+
     with open_workspace(host_browser, url, project_id) as workspace:
-        before = workspace.read_canvas()
+        before_sig = _graph_signature(workspace.read_canvas())
         page = workspace.page
         layout_report = verify_and_capture_layout(
             page,
@@ -627,9 +640,9 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
             label_map=label_map,
             capture_dir=shot_dir,
         )
-        after = workspace.read_canvas()
-        if before.get("nodes") != after.get("nodes") or before.get("edges") != after.get("edges"):
-            raise ValueError("只读截图核验期间画布节点或连线意外变动")
+        after_sig = _graph_signature(workspace.read_canvas())
+        if before_sig != after_sig:
+            raise ValueError("只读截图核验期间画布节点位置、标题正文或连线意外变动")
     return {
         "ok": True,
         "mode": "verify_only",
