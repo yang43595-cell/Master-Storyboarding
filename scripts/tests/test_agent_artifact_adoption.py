@@ -8,7 +8,7 @@ import pytest
 
 from scripts.core import agent_acceptance as aa, artifacts, revision_control as rc
 from scripts.core import quality_evidence as quality
-from scripts.core.io import write_json
+from scripts.core.io import PROJECT_LOCK_RELATIVE, write_json
 from scripts.core.project_state import load_project_state, write_project_state
 from test_formal_package_submission import board_candidate, confirmed_narrative, register
 
@@ -237,19 +237,22 @@ def test_accept_cli_adopts_and_preflights_then_resumes_exact_selection(tmp_path,
     assert load_project_state(tmp_path)['current_artifacts'][-1] == 'B'
     assert load_project_state(tmp_path)['user_confirmations'] == human
     assert (tmp_path / artifacts.MANIFEST_PATH).read_bytes() == original_manifest
-    before = {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    def business_snapshot():
+        # Each acquisition refreshes the lock owner and acquisition timestamp.
+        return {p: p.read_bytes() for p in tmp_path.rglob('*')
+                if p.is_file() and p != tmp_path / PROJECT_LOCK_RELATIVE}
+
+    before = business_snapshot()
     assert cli.main(args) == 0
     assert json.loads(capsys.readouterr().out)['transaction'] is None
-    assert {p: p.read_bytes() for p in before} == before
+    assert business_snapshot() == before
     import subprocess
     import sys
     direct = subprocess.run([sys.executable, str(Path(cli.__file__).resolve()), *args],
                             cwd=tmp_path, capture_output=True, text=True)
     assert direct.returncode == 0, direct.stderr
     assert json.loads(direct.stdout)['preflight']['ok']
-    # Another process updates the existing lock owner's PID, not business state.
-    assert {p: p.read_bytes() for p in before if p.name != '.revision-control.lock'} == {
-        p: value for p, value in before.items() if p.name != '.revision-control.lock'}
+    assert business_snapshot() == before
 
 
 def test_accept_cli_does_not_commit_human_ready_revision(tmp_path):

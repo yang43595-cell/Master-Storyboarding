@@ -445,7 +445,8 @@ def test_fixed_face_replacement_requires_current_card_certification(monkeypatch)
     cert = dict(assetId='asset-valid', sourceUrl=url, imageDigest=SOURCE_HASH)
     source['data']['faceCertification'] = {'characterId': 'person', 'imageDigest': 'old'}
     monkeypatch.setattr(Control, 'and_', lambda self, _: self, raising=False)
-    from playwright import sync_api
+    import sys
+    from types import ModuleType
 
     readiness = []
     class CertificationButtonExpectation:
@@ -453,7 +454,9 @@ def test_fixed_face_replacement_requires_current_card_certification(monkeypatch)
             readiness.append(timeout)
             assert not any(name == '人脸认证' for name, _ in page.clicks)
 
-    monkeypatch.setattr(sync_api, 'expect', lambda button: CertificationButtonExpectation())
+    sync_api = ModuleType('playwright.sync_api')
+    sync_api.expect = lambda button: CertificationButtonExpectation()
+    monkeypatch.setitem(sys.modules, 'playwright.sync_api', sync_api)
     def observe(check, operation, *, timeout):
         assert check(workspace.graph) is None
         source['data']['faceCertification'] = cert
