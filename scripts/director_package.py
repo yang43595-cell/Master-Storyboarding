@@ -488,8 +488,23 @@ def status(root, out):
     narrative_rel = package["source_narrative"]["path"]
     base = (f".venv/bin/python -m scripts.core.story_sources --project '{root}' "
             f"--narrative '{root / narrative_rel}' --storyboard '{root / rel}'")
+    schema_version = str(package.get("schema_version") or "legacy")
+    scene_errs: list[str] = []
+    if schema_version != "5.0":
+        scene_errs.append(f"schema_version 为 {schema_version!r}，现行要求 '5.0'")
+    for sc in package.get("scenes", []):
+        for err in _scene_errors(sc):
+            scene_errs.append(f"{sc.get('scene_id', '?')}: {err}")
+            if len(scene_errs) >= 5:
+                break
+        if len(scene_errs) >= 5:
+            break
+    schema_valid = not scene_errs
     return {
         "package": rel,
+        "schema_version": schema_version,
+        "schema_valid": schema_valid,
+        "schema_errors": scene_errs,
         "scenes": [s["scene_id"] for s in package["scenes"]],
         "shots": sum(len(s["shots"]) for s in package["scenes"]),
         "written_paragraphs": written,
@@ -497,7 +512,7 @@ def status(root, out):
         "dialogues_missing": [d for d in all_dialogues if d not in placed],
         "next_check": (base + "".join(f" --candidate-paragraph-id {p}" for p in written)) if remaining and written
         else (base if not remaining else None),
-        "complete": not remaining,
+        "complete": (not remaining) and schema_valid,
     }
 
 

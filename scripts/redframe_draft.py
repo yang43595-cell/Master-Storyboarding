@@ -541,7 +541,19 @@ def retest(project, frozen, baseline, trusted_graph, dimensions, *, resave=False
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    epilog = (
+        "常用子命令（传在第一个参数，支持各自 --help）：\n"
+        "  write-creative     按已采用原创 v2.0 视频提示词写入红帧草稿、查重叠并拍三张验收图（支持 --preflight / --verify-only）\n"
+        "  write-recreation   按已采用编导稿与 1:1 复刻分组写入红帧草稿、查重叠并拍三张验收图（支持 --preflight / --verify-only）\n"
+        "  finalize-new       用实采刷新回读绑定首次直传计划并生成正式检查回执\n"
+        "  resolve-creation   只读核对创建结果未知的视频草稿，更新原交付回执\n"
+        "（不传子命令时默认执行底层 frozen/baseline 回读复验）"
+    )
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     for name in ('project', 'frozen', 'baseline', 'trusted-canvas', 'dimensions', 'report'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--resave', action='store_true', help='仅在有本次授权时发送一次同值保存，再在原后台会话刷新回读')
@@ -603,34 +615,61 @@ def resolve_creation_cli(argv):
 
 
 def write_recreation_cli(argv):
-    parser = argparse.ArgumentParser(description='按本项目已采用编导稿与复刻分组写入并回读红帧草稿')
+    parser = argparse.ArgumentParser(description='按本项目已采用编导稿与复刻分组写入并回读红帧草稿（自动等待缩略图查重叠并拍三张验收图，不点击生成）')
     parser.add_argument('--project', type=Path, required=True)
-    parser.add_argument('--groups', type=Path, required=True)
+    parser.add_argument('--groups', type=Path, help='复刻分组稿相对路径（--verify-only 时可省略，默认从回执读取）')
     parser.add_argument('--preflight', action='store_true')
+    parser.add_argument('--verify-only', action='store_true', help='只读打开画布等待缩略图加载、核验零重叠并输出全景/素材/草稿三张验收图')
+    parser.add_argument('--capture-dir', type=Path, help='可选：验收截图输出目录（默认写入草稿回读目录 screenshots/）')
     parser.add_argument('--append-revision', action='store_true')
     parser.add_argument('--changed-only', action='store_true')
     args = parser.parse_args(argv)
     try:
-        from scripts.core.redframe_recreation import _revision_scope, recreation_groups, write_recreation
+        from scripts.core.redframe_recreation import (
+            _revision_scope,
+            recreation_groups,
+            verify_recreation_canvas,
+            write_recreation,
+        )
 
         project = args.project.resolve()
-        group_path = project / args.groups
-        if args.preflight:
-            packet, canvas = recreation_groups(project, group_path)
-            result = {'ok': True, 'draft_count': len(packet['groups']), 'target_url': canvas['target_url']}
-            if args.changed_only:
-                from scripts.core.draft_delivery import load_draft_receipt
-                if not args.append_revision:
-                    raise ValueError('局部另建须使用 --append-revision')
-                changed, _, _ = _revision_scope(project, packet, load_draft_receipt(project).get('recreation', {}))
-                result['changed_groups'] = [group['id'] for group in changed]
-                result['write_count'] = len(changed)
-        else:
+        capture_dir = args.capture_dir.resolve() if args.capture_dir else None
+        if args.verify_only:
             sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
             from headless_edge import task_browser
 
-            result = write_recreation(project, group_path, host_browser=task_browser,
-                                      append_revision=args.append_revision, changed_only=args.changed_only)
+            result = verify_recreation_canvas(
+                project,
+                (project / args.groups) if args.groups else None,
+                host_browser=task_browser,
+                capture_dir=capture_dir,
+            )
+        else:
+            if not args.groups:
+                raise ValueError('非 --verify-only 模式须指定 --groups（如 06_视频/红帧分组稿_1比1.json）')
+            group_path = project / args.groups
+            if args.preflight:
+                packet, canvas = recreation_groups(project, group_path)
+                result = {'ok': True, 'draft_count': len(packet['groups']), 'target_url': canvas['target_url']}
+                if args.changed_only:
+                    from scripts.core.draft_delivery import load_draft_receipt
+                    if not args.append_revision:
+                        raise ValueError('局部另建须使用 --append-revision')
+                    changed, _, _ = _revision_scope(project, packet, load_draft_receipt(project).get('recreation', {}))
+                    result['changed_groups'] = [group['id'] for group in changed]
+                    result['write_count'] = len(changed)
+            else:
+                sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
+                from headless_edge import task_browser
+
+                result = write_recreation(
+                    project,
+                    group_path,
+                    host_browser=task_browser,
+                    append_revision=args.append_revision,
+                    changed_only=args.changed_only,
+                    capture_dir=capture_dir,
+                )
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError) as exc:

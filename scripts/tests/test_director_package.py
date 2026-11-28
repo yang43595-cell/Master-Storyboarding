@@ -72,3 +72,18 @@ def test_save_plan_and_group_brief_enforce_full_coverage(project, monkeypatch):
     brief = dp.group_brief(project, "03_导演/R01.json", "G1")
     assert brief["director_rules"] == {"aspect_and_exhibition": "9:16"}
     assert brief["sources"] == {"paragraphs": ["STP-01"]}
+
+
+def test_status_rejects_legacy_v4_package_from_reporting_complete(project):
+    dp.init(project, "03_导演/R01.json", {"director_rules": {"a": "b"}})
+    dp.put_scenes(project, "03_导演/R01.json", _scene("S01", "STP-01", ["S01-001"]))
+    dp.put_scenes(project, "03_导演/R01.json", _scene("S02", "STP-02", ["S02-001"]))
+    assert dp.status(project, "03_导演/R01.json")["complete"] is True
+
+    pkg_path = project / "03_导演/R01.json"
+    legacy = json.loads(pkg_path.read_text(encoding="utf-8"))
+    legacy["schema_version"] = "4.0"
+    pkg_path.write_text(json.dumps(legacy), encoding="utf-8")
+    st = dp.status(project, "03_导演/R01.json")
+    assert st["schema_valid"] is False
+    assert st["complete"] is False

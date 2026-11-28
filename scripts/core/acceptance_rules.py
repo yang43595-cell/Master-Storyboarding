@@ -231,8 +231,11 @@ def _validate_report(project, entry, report, state, pointer=None, *, file_digest
             )):
         # The old receipt remains intact. Only its unchanged director scope is reusable.
         binding["upstreams"] = report["upstreams"]
-    if any(report.get(key) != value for key, value in binding.items()):
-        raise ValueError("自查未绑定本版产物/修订/hash或当前准确上游")
+    mismatched = [key for key, value in binding.items() if report.get(key) != value]
+    if mismatched:
+        raise ValueError(
+            f"自查未绑定本版产物/修订/hash或当前准确上游（不一致字段：{', '.join(mismatched)}；请用本阶段 CLI 的 self-check-template --auto-accept 重新签发）"
+        )
     if skill != "storyboard-director":
         payload = json.loads(_file(project, entry["path_or_url"]).read_text(encoding="utf-8-sig"))
         if (not isinstance(payload, dict) or payload.get("open_questions")
@@ -243,7 +246,10 @@ def _validate_report(project, entry, report, state, pointer=None, *, file_digest
     profile = json.loads(profile_path.read_text(encoding="utf-8"))
     profile_digest = sha256_file(profile_path) if file_digest is None else file_digest(profile_path)
     if report.get("review_profile_sha256") != profile_digest:
-        raise ValueError("自查未绑定现行检查清单字节")
+        raise ValueError(
+            f"自查未绑定现行检查清单字节（清单 skills/{skill}/review-profile.json 现行 sha256={profile_digest[:12]}…，"
+            f"自查记录={str(report.get('review_profile_sha256'))[:12]}…；请重跑本阶段 self-check-template --auto-accept）"
+        )
     expected = {item["id"] for item in profile["production_artifact_checks"]}
     checks = report.get("checks")
     if (not isinstance(checks, list)

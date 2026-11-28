@@ -77,6 +77,42 @@ def _uses_routed_handoff(project):
     return "kickoff" in request and context.LEGACY_RULE not in request.get("local_references", [])
 
 
+def _scan_unindexed_project_files(project: Path, registered_paths: set[Path]) -> list[str]:
+    stage_dirs = ("01_原始资料", "02_编导", "03_导演", "04_资产/母版", "05_分镜", "06_视频")
+    skip_parts = {"99_历史与废弃", "草稿回读", "执行上下文"}
+    found: list[str] = []
+    for rel_dir in stage_dirs:
+        base = project / rel_dir
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*.json")):
+            if any(part in skip_parts for part in p.relative_to(project).parts):
+                continue
+            if len(p.relative_to(base).parts) > 2:
+                continue
+            if p.resolve() not in registered_paths:
+                found.append(p.relative_to(project).as_posix())
+    return found[:30]
+
+
+def _canvas_delivery_summary(project: Path) -> dict[str, Any] | None:
+    receipt_path = project / "06_视频/画布交付回执.json"
+    if not receipt_path.is_file():
+        return None
+    try:
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+        prep = doc.get("video_draft_preparation") if isinstance(doc, dict) else {}
+        return {
+            "receipt_path": "06_视频/画布交付回执.json",
+            "target_url": doc.get("target_url") if isinstance(doc, dict) else None,
+            "phase": doc.get("phase") if isinstance(doc, dict) else None,
+            "status": (prep or {}).get("status") if isinstance(prep, dict) else None,
+            "written_video_nodes": (prep or {}).get("written_video_nodes") if isinstance(prep, dict) else None,
+        }
+    except Exception:
+        return {"receipt_path": "06_视频/画布交付回执.json", "unreadable": True}
+
+
 def status(args: argparse.Namespace) -> dict[str, Any]:
     """Read project/repository facts without recovering or synchronizing state."""
     project = Path(args.project).expanduser().resolve()
@@ -152,10 +188,15 @@ def status(args: argparse.Namespace) -> dict[str, Any]:
     except (OSError, subprocess.CalledProcessError):
         blockers.append("代码仓库分支/当前 revision 无法读取；未知")
 
+    registered_resolved = {Path(a["path"]).resolve() for a in artifacts if a.get("path") and a.get("exists")}
+    unindexed = _scan_unindexed_project_files(project, registered_resolved)
+    canvas_summary = _canvas_delivery_summary(project)
     facts = {"read_only": True, "project": str(project), "repo": repo,
              "current_stage": state.get("current_stage") if state is not None else None,
              "current_artifacts": state.get("current_artifacts") if state is not None else None,
              "artifacts": artifacts, "stale_artifacts": [a["artifact_id"] for a in artifacts if a["status"] == "stale"],
+             "unindexed_candidate_files": unindexed,
+             "canvas_delivery_summary": canvas_summary,
              "active_change": active_change, "transactions": transaction_rows}
     try:
         routed = not candidate_mode and _uses_routed_handoff(project)

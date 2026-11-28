@@ -50,6 +50,8 @@ from .redframe_draft_ui import (
     _video_data,
     _wire_image_slots,
     open_workspace,
+    verify_and_capture_layout,
+    wait_for_images_loaded,
 )
 
 def _checked_path(project, relative, sha256):
@@ -282,7 +284,7 @@ def _revision_scope(project, packet, previous):
     return changed, unchanged, prior
 
 
-def write_recreation(project, group_path, *, host_browser, append_revision=False, changed_only=False):
+def write_recreation(project, group_path, *, host_browser, append_revision=False, changed_only=False, capture_dir=None):
     """Save native drafts for one exact recreation batch. Never submit generation."""
 
     project = project.resolve()
@@ -472,13 +474,26 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
                          'position': observed[ident]['position']})
             print('刷新回读', group['id'], len(ordered), flush=True)
         _fit(ui)
-        _check_layout(page, state['nodes'].values())
+        rb_rel = (DELIVERY_RECEIPT.parent / '草稿回读' / f"recreation-{source['group_sha256'][:12]}").as_posix()
+        shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_rel / 'screenshots')
         if changed_only:
             new_rows = {row['source_segment_id']: row for row in rows}
             rows = [new_rows.get(group['id']) or unchanged_rows[group['id']] for group in all_groups]
             state['nodes'] = {row['source_segment_id']: row['node_id'] for row in rows}
             state['assets'] = {**previous['assets'], **state['assets']}
-        state.update(phase='after_refresh', rows=rows)
+        label_map = (
+            {v: k for k, v in state['assets'].items()}
+            | {v: k for k, v in state['nodes'].items()}
+        )
+        wait_for_images_loaded(page, set(state['assets'].values()))
+        layout_report = verify_and_capture_layout(
+            page,
+            asset_ids=set(state['assets'].values()),
+            draft_ids=set(state['nodes'].values()),
+            label_map=label_map,
+            capture_dir=shot_dir,
+        )
+        state.update(phase='after_refresh', rows=rows, readback_path=rb_rel, screenshots=layout_report['screenshots'])
         if is_new_revision:
             state['append_revision'] = True
             state['previous'] = previous
@@ -501,8 +516,66 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             status='saved_and_read_back', written_video_nodes=len(groups))
         receipt['video_draft_preparation'].pop('blocker', None)
         save()
-        return {'ok': True, 'draft_count': len(rows), 'written_draft_count': len(groups),
-                'receipt_path': str(project / DELIVERY_RECEIPT)}
+        return {
+            'ok': True,
+            'draft_count': len(rows),
+            'written_draft_count': len(groups),
+            'receipt_path': str(project / DELIVERY_RECEIPT),
+            'min_gap_px': layout_report['min_gap_px'],
+            'screenshots': layout_report['screenshots'],
+        }
+
+
+def verify_recreation_canvas(project, group_path=None, *, host_browser, capture_dir=None):
+    project = Path(project).resolve()
+    receipt = load_draft_receipt(project)
+    state = receipt.get('recreation')
+    if not isinstance(state, dict) or not state.get('nodes'):
+        raise ValueError('未找到已写入画布的复刻草稿回执（receipt.recreation），请先运行 write-recreation')
+    kickoff = load_kickoff(project) or {}
+    canvas = kickoff.get('canvas') if isinstance(kickoff.get('canvas'), dict) else {}
+    url = receipt.get('target_url') or canvas.get('target_url')
+    project_id = receipt.get('target_project_id') or canvas.get('target_project_id')
+    if not url or not project_id:
+        raise ValueError('缺少画布 target_url 或 target_project_id')
+    rb_rel = state.get('readback_path') or (DELIVERY_RECEIPT.parent / '草稿回读' / 'verify-recreation').as_posix()
+    shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_rel / 'screenshots')
+    label_map = (
+        {v: k for k, v in (state.get('assets') or {}).items()}
+        | {v: k for k, v in (state.get('nodes') or {}).items()}
+    )
+
+    def _graph_signature(g):
+        ns = sorted(
+            (n.get('id'), n.get('type'), round(float((n.get('position') or {}).get('x', 0)), 1),
+             round(float((n.get('position') or {}).get('y', 0)), 1), (n.get('data') or {}).get('label'),
+             (n.get('data') or {}).get('prompt'))
+            for n in (g.get('nodes') or []) if isinstance(n, dict)
+        )
+        es = sorted(
+            (e.get('source'), e.get('target'), e.get('sourceHandle'), e.get('targetHandle'))
+            for e in (g.get('edges') or []) if isinstance(e, dict)
+        )
+        return (ns, es)
+
+    with open_workspace(host_browser, url, project_id) as workspace:
+        before_sig = _graph_signature(workspace.read_canvas())
+        layout_report = verify_and_capture_layout(
+            workspace.page,
+            asset_ids=set((state.get('assets') or {}).values()),
+            draft_ids=set((state.get('nodes') or {}).values()),
+            label_map=label_map,
+            capture_dir=shot_dir,
+        )
+        after_sig = _graph_signature(workspace.read_canvas())
+        if before_sig != after_sig:
+            raise ValueError('只读截图核验期间画布节点位置、标题正文或连线意外变动')
+    return {
+        'ok': True,
+        'mode': 'verify_only',
+        'group_path': str(group_path) if group_path else state.get('group_path'),
+        **layout_report,
+    }
 
 
 

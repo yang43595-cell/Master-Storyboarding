@@ -7,11 +7,17 @@ import json
 import sys
 from pathlib import Path
 
+from urllib.parse import parse_qs, urlsplit
+
 if __package__:
     from .core import stage_context as context
+    from .core.io import project_lock, write_json
+    from .core.production_handoff import _asset_readiness
     from .core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 else:
     from core import stage_context as context
+    from core.io import project_lock, write_json
+    from core.production_handoff import _asset_readiness
     from core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 
 
@@ -25,6 +31,18 @@ def parser() -> argparse.ArgumentParser:
 
     state_cmd = commands.add_parser("status", help="只读查看项目状态与续跑阻塞")
     state_cmd.add_argument("--project", required=True)
+
+    doc_cmd = commands.add_parser("doctor", help="一键全链路体检：账实差异、Schema兼容、资产就绪、画布配置与可执行修复命令")
+    doc_cmd.add_argument("--project", required=True)
+
+    canvas_cmd = commands.add_parser("set-canvas", help="登记或补齐项目红帧画布地址与模型规格")
+    canvas_cmd.add_argument("--project", required=True)
+    canvas_cmd.add_argument("--target-url", required=True)
+    canvas_cmd.add_argument("--target-project-id")
+    canvas_cmd.add_argument("--platform", default="redframe")
+    canvas_cmd.add_argument("--model", default="Seedance 2.5")
+    canvas_cmd.add_argument("--aspect-ratio", default="9:16")
+    canvas_cmd.add_argument("--resolution", default="480p")
 
     authorization = commands.add_parser("authorize-workflow", help="登记已有准确业务流程授权；不确认产物或生成")
     authorization.add_argument("--project", required=True)
@@ -103,10 +121,130 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def _extract_canvas_id(url: str) -> str | None:
+    parts = urlsplit(url)
+    for query_str in (parts.query, parts.fragment.split("?", 1)[1] if "?" in parts.fragment else ""):
+        qs = parse_qs(query_str)
+        for key in ("canvasId", "projectId", "id"):
+            if qs.get(key) and qs[key][0].strip():
+                return qs[key][0].strip()
+    return None
+
+
+def cmd_set_canvas(args: argparse.Namespace) -> dict:
+    project = Path(args.project).expanduser().resolve(strict=True)
+    context.require_production(project)
+    req_path = project / "00_项目管理/project_request.json"
+    with project_lock(project):
+        req = context._read_json(req_path, default={}) or {}
+        kickoff = dict(req.get("kickoff") or {})
+        old_canvas = dict(kickoff.get("canvas") or {})
+        pid = args.target_project_id or _extract_canvas_id(args.target_url) or old_canvas.get("target_project_id")
+        kickoff["canvas"] = {
+            **old_canvas,
+            "platform": args.platform,
+            "target_url": args.target_url.strip(),
+            "target_project_id": pid,
+            "model": args.model,
+            "aspect_ratio": args.aspect_ratio,
+            "resolution": args.resolution,
+        }
+        if kickoff.get("decision_ref") and kickoff.get("product"):
+            kickoff = context.validate_kickoff(kickoff, for_registration=True)
+        req["kickoff"] = kickoff
+        write_json(req_path, req)
+    return {"ok": True, "path": str(req_path), "canvas": kickoff["canvas"]}
+
+
+def cmd_doctor(args: argparse.Namespace) -> dict:
+    st = status(args)
+    project = Path(args.project).expanduser().resolve()
+    kickoff = None
+    kickoff_err = None
+    try:
+        kickoff = context.load_kickoff(project)
+    except Exception as exc:
+        kickoff_err = str(exc)
+    workflow = context.production_workflow(kickoff) if isinstance(kickoff, dict) else "unknown"
+    canvas = (kickoff or {}).get("canvas") if isinstance(kickoff, dict) else None
+    canvas_ok = bool(isinstance(canvas, dict) and (canvas.get("target_url") or canvas.get("create_new") is True))
+
+    fixes: list[str] = []
+    if kickoff_err:
+        fixes.append(f"修复开工配置错误（{kickoff_err}）：检查 00_项目管理/project_request.json")
+    elif not canvas_ok:
+        fixes.append(f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' --target-url '<红帧画布URL>'")
+
+    cur_by_lid = {a["logical_id"]: a for a in (st.get("artifacts") or []) if a.get("status") == "current" and a.get("exists")}
+    asset_diag: dict = {"ready_count": 0, "waiting_assets": {}, "working_set_overrides": []}
+    master_root = project / "04_资产/母版"
+    if master_root.is_dir():
+        for mp in sorted(master_root.glob("*/visual-asset-manifest.json")):
+            try:
+                mdoc = json.loads(mp.read_text(encoding="utf-8"))
+                if mdoc.get("manifest_role") == "working_set" or mdoc.get("status") == "working_set":
+                    asset_diag["working_set_overrides"].append(mp.parent.name)
+            except Exception:
+                pass
+    if "narrative.package" in cur_by_lid:
+        try:
+            nar = json.loads(Path(cur_by_lid["narrative.package"]["path"]).read_text(encoding="utf-8"))
+            _, ready_map, waiting_map = _asset_readiness(project, nar)
+            asset_diag["ready_count"] = len(ready_map)
+            asset_diag["waiting_assets"] = waiting_map
+            if waiting_map:
+                fixes.append(f"PYTHONPATH=scripts .venv/bin/python scripts/asset_stage_cli.py outline --project '{project}'")
+        except Exception as exc:
+            asset_diag["error"] = str(exc)
+
+    storyboard_diag: dict | None = None
+    if "storyboard.package" in cur_by_lid:
+        sb_entry = cur_by_lid["storyboard.package"]
+        try:
+            sb = json.loads(Path(sb_entry["path"]).read_text(encoding="utf-8"))
+            sv = str(sb.get("schema_version") or "legacy")
+            legacy_shots = [
+                sh.get("shot_id")
+                for sc in (sb.get("scenes") or [])
+                for sh in (sc.get("shots") or [])
+                if "action" not in sh or "take" in sh
+            ]
+            storyboard_diag = {
+                "artifact_id": sb_entry["artifact_id"],
+                "schema_version": sv,
+                "v5_compatible": sv == "5.0" and not legacy_shots,
+                "legacy_shot_count": len(legacy_shots),
+            }
+            if not storyboard_diag["v5_compatible"]:
+                fixes.append(f"导演包 {sb_entry['artifact_id']} 为旧版 {sv}（含 {len(legacy_shots)} 个旧结构镜头），须用 director_package.py init/put-scene 升级至 5.0")
+        except Exception as exc:
+            storyboard_diag = {"error": str(exc)}
+
+    for blk in st.get("blockers") or []:
+        if "自查未绑定现行检查清单字节" in blk or "自查未绑定本版产物" in blk:
+            fixes.append("自查清单哈希已升版：请用对应阶段 CLI 的 self-check-template --auto-accept 重新签发自查采用")
+
+    recreation_files = {
+        rel: (project / rel).is_file()
+        for rel in ("01_原始资料/复刻分段.json", "06_视频/复刻视频提示词.json", "06_视频/红帧分组稿_1比1.json", "06_视频/画布交付回执.json")
+    }
+    return {
+        **st,
+        "workflow": workflow,
+        "canvas_configured": canvas_ok,
+        "asset_diagnostics": asset_diag,
+        "storyboard_diagnostics": storyboard_diag,
+        "recreation_files": recreation_files if (workflow == "depth-guided-recreation" or any(recreation_files.values())) else None,
+        "actionable_fixes": list(dict.fromkeys(fixes)),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     handlers = {
         "status": status,
+        "doctor": cmd_doctor,
+        "set-canvas": cmd_set_canvas,
         "authorize-workflow": context.authorize_workflow,
         "accept-artifact": context.accept_artifact,
         "adopt-package": context.adopt_package,

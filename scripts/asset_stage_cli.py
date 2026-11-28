@@ -15,11 +15,13 @@ from typing import Any
 if __package__:
     from .core import stage_context as stage
     from .core.artifacts import load_manifest
+    from .core.production_handoff import _asset_readiness
     from .core.project_kickoff import REQUEST_PATH
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import stage_context as stage
     from core.artifacts import load_manifest
+    from core.production_handoff import _asset_readiness
     from core.project_kickoff import REQUEST_PATH
     from core.stage_guidance import build_stage_guidance
 
@@ -147,15 +149,55 @@ def cmd_outline(args: argparse.Namespace) -> int:
     manifest = load_manifest(project)
     nar_entry = next((e for e in manifest.get("artifacts", []) if e.get("logical_id") == "narrative.package" and e.get("status") == "current"), None)
     assets = []
+    ready_map: dict[str, list[str]] = {}
+    waiting_map: dict[str, str] = {}
+    disk_images: list[str] = []
+    asset_root = project / "04_资产"
+    if asset_root.is_dir():
+        for img in sorted(asset_root.rglob("*")):
+            if img.is_file() and img.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} and "99_历史与废弃" not in img.parts:
+                disk_images.append(img.relative_to(project).as_posix())
+    manifest_folders = []
+    master_root = asset_root / "母版"
+    if master_root.is_dir():
+        for mp in sorted(master_root.glob("*/visual-asset-manifest.json")):
+            try:
+                mdoc = _load_json(mp)
+                manifest_folders.append({
+                    "folder": mp.parent.name,
+                    "role": mdoc.get("manifest_role") or mdoc.get("status") or "standard",
+                    "asset_count": len(mdoc.get("assets") or []),
+                })
+            except Exception:
+                manifest_folders.append({"folder": mp.parent.name, "role": "unreadable"})
     if nar_entry:
         nar = _load_json(project / nar_entry["path_or_url"])
-        assets = [
-            {"asset_id": a["asset_id"], "category": a.get("category"), "name": a.get("name"), "image_decision": a.get("image_decision")}
-            for a in nar.get("asset_requirements") or []
-        ]
+        try:
+            _, ready_map, waiting_map = _asset_readiness(project, nar)
+        except Exception:
+            pass
+        for a in nar.get("asset_requirements") or []:
+            aid = str(a["asset_id"])
+            nm = str(a.get("name") or "")
+            tokens = [t.lower() for t in (aid, nm) if t]
+            matched_disk = [p for p in disk_images if any(tok in p.lower() for tok in tokens)][:5]
+            assets.append({
+                "asset_id": aid,
+                "category": a.get("category"),
+                "name": nm,
+                "image_decision": a.get("image_decision"),
+                "status": "ready" if aid in ready_map else "waiting",
+                "confirmed_outputs": ready_map.get(aid, []),
+                "waiting_reason": waiting_map.get(aid),
+                "disk_candidates": matched_disk,
+            })
     print(json.dumps({
         "must_read": build_stage_guidance(project, "asset-image-assistant"),
         "narrative_id": nar_entry["artifact_id"] if nar_entry else None,
+        "ready_count": len(ready_map),
+        "waiting_count": len(waiting_map),
+        "manifest_folders": manifest_folders,
+        "total_disk_images_in_04": len(disk_images),
         "asset_requirements": assets,
     }, ensure_ascii=False, indent=2))
     return 0

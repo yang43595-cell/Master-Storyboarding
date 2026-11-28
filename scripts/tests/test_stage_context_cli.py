@@ -119,3 +119,53 @@ def test_status_returns_ok_true_when_all_stages_including_delivery_complete(tmp_
     assert res["all_stages_complete"] is True
     assert res["production_allowed"] is False
     assert "全流程已完成" in res["next_stage_note"]
+
+
+def test_doctor_and_set_canvas_surface_unindexed_files_and_fix_commands(tmp_path):
+    import subprocess
+    import sys
+
+    REPO = Path(__file__).resolve().parents[2]
+    proj = tmp_path / "legacy_proj"
+    subprocess.run(
+        [sys.executable, str(REPO / "scripts/init_desktop_project.py"), "--path", str(proj)],
+        cwd=REPO,
+        check=True,
+    )
+    (proj / "02_编导").mkdir(parents=True, exist_ok=True)
+    (proj / "02_编导/R04_叙事包.json").write_text('{"revision": "R04"}', encoding="utf-8")
+
+    doc_proc = subprocess.run(
+        [sys.executable, str(REPO / "scripts/stage_context_cli.py"), "doctor", "--project", str(proj)],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    doc = json.loads(doc_proc.stdout)
+    assert "02_编导/R04_叙事包.json" in doc["unindexed_candidate_files"]
+    assert doc["canvas_configured"] is False
+    assert any("set-canvas" in cmd for cmd in doc["actionable_fixes"])
+
+    set_proc = subprocess.run(
+        [
+            sys.executable, str(REPO / "scripts/stage_context_cli.py"),
+            "set-canvas", "--project", str(proj),
+            "--target-url", "https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=abc-123",
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    set_out = json.loads(set_proc.stdout)
+    assert set_out["canvas"]["target_project_id"] == "abc-123"
+
+    help_proc = subprocess.run(
+        [sys.executable, str(REPO / "scripts/redframe_draft.py"), "--help"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "write-creative" in help_proc.stdout
+    assert "write-recreation" in help_proc.stdout
