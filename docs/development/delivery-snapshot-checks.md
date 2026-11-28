@@ -146,4 +146,4 @@ manifest 的 `metadata.previous_quality_evidence_records` 保存已被替代的�
 
 T0 等价副本仍免重复人工审稿，但确认和采用时仍重查当前来源、参考文件字节和映射；等价复制不是来源有效性的豁免。保留 human_readable_path 的历史包继续核对原同修订正文。05/06 的 JSON 引用与显式产品标记也进入现有扫描，不因没有 MD 静默漏检。
 
-validate-project.ps1 的通用图片路径检查复用现有 Python product_refs 命令的 --include-images，覆盖 JSON 正文与解码后的结构字段、MD/TXT。路径含空格或 JSON 转义反斜杠时按实际值解析，迁移仍使用明确 MSB_PROJECT_PATH_MAP。历史 Linux 验证覆盖 Python 命令及缺图负例，未运行 Windows 包装器。
+在仓库根目录运行 `python -m scripts.core.product_refs --project "<项目目录>" --directory "<待检目录>" --include-images` 检查图片路径，覆盖 JSON 正文与解码后的结构字段、MD/TXT。路径含空格或 JSON 转义反斜杠时按实际值解析，迁移仍使用明确 MSB_PROJECT_PATH_MAP。
