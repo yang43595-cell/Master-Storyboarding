@@ -28,6 +28,12 @@
 
 ## 已沉淀的决策
 
+### 同版续写、对白升版与图像审核回执（2026-11-28）
+
+- **背景与原因**。重复初始化会覆盖稿件，局部确认会关闭无关疑点，补图登记在校验输入前就可能取消待审变更。拼版默认原话和补图默认通过项都可能形成失实回执。
+- **决定与边界**。同版 `init` 返回进度，编导升版按新路径绑定对白证据，保留句继承核验，改写句关联原文。`confirm-dialogues` 按显式范围处理。补图先验文件、观察与变更目标，同字节同用途可引用上游核验；拼版确认绑定成品展示编号与用户原话。视频写段按实际发声检查正文，兼读两代外部证据字段；补画布地址沿用已登记规格。
+- **验证与依据**。回归覆盖旧版字节、局部确认、补图拒绝后的变更单与请求文件，以及操作卡 JSON 经真实 `put-segment` 落盘。[对白来源](../scripts/tests/test_dialogue_origins.py)、[图片与拼版回执](../scripts/tests/test_supplement_and_board_receipts.py)、[视频写段](../scripts/tests/test_video_prompt_package.py)、[画布交接](../scripts/tests/test_stage_context_cli.py)。架构与文档引用 21 项通过；Python 全量 2276 项通过、2 项环境跳过，另有 55 项子测试通过；Node 19 项通过。
+
 ### 仓库五层单向架构收口、红帧 JS 三层纳管与全仓 Python 循环依赖清零（2026-11-27）
 
 - **背景与原因**。多轮实测补漏后，`scripts/core/` 累积出由 27 个核心模块互相反向导入构成的单一强连通分量（`LEGACY_CORE_SCC`）：L1 状态/提示词原语反向读取 `artifacts` 与 `revision_control`，L2 领域模块（`artifacts`、`asset_refs`、`story_sources`、`canvas_readback`）反向调用 L3 治理与交接模块（`review_publication`、`production_handoff`、`agent_acceptance`、`revision_control`），外加退役 `visual_asset_library` 残留死函数、双导入别名（`core.*` 与 `scripts.core.*`）异常/凭据类身份分裂隐患，以及 `scripts/rhtv_*.js` 跨语言边界缺少自动门禁。

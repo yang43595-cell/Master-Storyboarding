@@ -2,6 +2,7 @@
 
 import math
 import re
+import unicodedata
 
 SOURCE_SEGMENT_FIELDS = ("generation_segments", "creative_sections", "independent_candidate_ranges")
 
@@ -57,6 +58,83 @@ def standalone_quality_issues(body: str) -> list[str]:
         f'正文含独立泛词「{phrase}」，删去无新增信息的词，或按来源补足可见动作、光线或材质'
         for phrase in phrases
     ]
+
+
+def dialogue_comparison_text(text):
+    """Only whitespace/punctuation; never normalize numerals or meaning."""
+    compact = ''.join(c for c in text if not c.isspace())
+    def significant(index, char):
+        # Numeric separators/signs are content, not sentence punctuation.
+        before = index > 0 and compact[index - 1].isdecimal()
+        after = index + 1 < len(compact) and compact[index + 1].isdecimal()
+        return (before and after or char in '%‰‱％'
+                or after and char in '-‐‑‒–—﹣－')
+    return ''.join(c for i, c in enumerate(compact)
+                   if not unicodedata.category(c).startswith('P') or significant(i, c))
+
+
+_SPEECH_CUE = r"(?:旁白|画外音|口播|台词|对白|自言自语|(?:说|问|答|喊|念|读)(?:道|出)?)"
+_VISUAL_TEXT = re.compile(r"包装|屏幕|字幕|字卡|标签|招牌|瓶身|盒身|印着|印有|写着|显示|字样|文字|标题|标识")
+_SPOKEN_TURN = re.compile(
+    r"(?P<quote>" + QUOTED_TEXT_RE.pattern + r"|'[^'\n]+')|"
+    + _SPEECH_CUE + r"(?:[（(][^()（）\n]+[）)])?[ \t]*[：:]?[ \t]*(?P<plain>[^\s“‘「『《\"'。！？!?；;\n][^“‘「『《\"'。！？!?；;\n]*)"
+)
+
+
+def _spoken_words(text):
+    return dialogue_comparison_text(unicodedata.normalize("NFKC", text).casefold())
+
+
+def dialogue_body_issues(body, audio, shot_ids):
+    """Check spoken fragments in edit order, including grouped and flat source_audio."""
+    if not isinstance(audio, list):
+        return ["source_audio 须为对白片段数组"]
+    spoken = []
+    for turn in _SPOKEN_TURN.finditer(body):
+        prefix = re.split(r"[。！？!?；;，,\n]", body[:turn.start()])[-1]
+        if _VISUAL_TEXT.search(prefix):
+            # Reading a label aloud is speech. A displayed dialogue or caption is not.
+            cue = prefix if turn["quote"] else turn[0][:turn.start("plain") - turn.start()]
+            if not re.search(r"(?:旁白|画外音|口播|(?:说|问|答|喊|念|读)(?:道|出)?)[：:\s]*$", cue):
+                continue
+        if turn["quote"]:
+            if turn["quote"].startswith("《") or re.match(r"(?:的)?(?:字样|标签|商标|标识)", body[turn.end():]):
+                continue
+            spoken.append(turn["quote"][1:-1])
+        else:
+            # A comma can introduce the next visual direction after an unquoted line.
+            spoken.append(re.split(r"[,，](?=[^,，]{0,8}(?:包装|屏幕|瓶身|标签|字幕))", turn["plain"])[0])
+    tokens = [_spoken_words(turn) for turn in spoken]
+    words = "".join(tokens)
+    boundaries = {0}
+    end = 0
+    for token in tokens:
+        end += len(token)
+        boundaries.add(end)
+    cursor = 0
+    issues = []
+    for item in audio:
+        if not isinstance(item, dict) or item.get("shot_id", item.get("source_shot_id")) not in shot_ids:
+            return ["source_audio 须绑定本段镜号"]
+        parts = item.get("dialogue") if "shot_id" in item else [item]
+        if not isinstance(parts, list):
+            return ["source_audio 缺少 dialogue 数组"]
+        for part in parts:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                return ["source_audio 缺少对白 text"]
+            if part.get("presentation") == "ON_SCREEN_TEXT":
+                continue
+            line = _spoken_words(part["text"])
+            if not line:
+                continue
+            at = words.find(line, cursor)
+            while at >= 0 and (at not in boundaries or at + len(line) not in boundaries):
+                at = words.find(line, at + 1)
+            if at < 0:
+                issues.append(f"正文缺少按顺序发声的对白：{part['text']}")
+            else:
+                cursor = at + len(line)
+    return issues
 
 
 def submitted_body_issues(body: str) -> list[str]:

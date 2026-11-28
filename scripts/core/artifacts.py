@@ -312,6 +312,12 @@ def validate_candidate_submission(project_root: Path, entry: dict[str, Any],
             shot_audio = director_shot_audio([storyboard])
             if shot_audio or any("source_audio" in row for row in segments):
                 replay_source_audio(segments, shot_audio)
+                from .prompt_body import dialogue_body_issues, submitted_prompt_body
+                for row in segments:
+                    if content_segment_ids is None or row["segment_id"] in content_segment_ids:
+                        issues = dialogue_body_issues(submitted_prompt_body(row), row["source_audio"], source_shot_ids(row))
+                        if issues:
+                            raise ValueError("；".join(issues))
     if digest(path) != candidate_sha256:
         raise ValueError("候选稿件在提交校验期间发生变化；重新登记并审核")
     return candidate_sha256

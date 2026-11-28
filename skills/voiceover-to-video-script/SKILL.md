@@ -22,13 +22,16 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
 3. **按段取源并逐段落盘**（每回合最多写 1–2 个生成段 JSON）：
    - 取本段源镜与对白：`PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py segment-source --project "<项目>" --shots S01-001,S01-002`
    - **正文结构与四条底线**（`put-segment` 自动校验）：① 用 `### 素材职责` → `### 公共条件` → `### 连续视听正文` 三段式直出（不写 `[镜头1]` 等分镜标签）；② 把导演包 `required_visuals[].prompt_clause` 与 `（@图片k）`/`（@视频k）` 自然融进同一句连续动作流（不重复抄两遍）；③ 出现定性焦段词（广角/标准焦段/中长焦）在同句写明画面效果/目的，**严禁写 `35mm` 等精确毫米数**；④ 结合 `segment-source` 返回的 `asset_profiles` 写清拼板取用与去水印/去白底约束，100% 覆盖本段原词对白及指定赠品口播。
-     ```text
-     ### 素材职责
-     @图片1 为角色拼板（左格定五官，右格定服装，不继承白底与分割线）；@图片2 为产品包装。
-     ### 公共条件
-     日间室内客厅，自然光；全程只保留人物原声与环境动作声，无背景音乐与叠加字幕。
-     ### 连续视听正文
-     中景，标准焦段保持人物与桌面自然比例。林小满（@图片1）拿起面霜（@图片2）展示瓶身，自然说：“…”，随后低头旋开瓶盖切入特写。
+   - 将下面的完整 JSON 保存为 `/tmp/seg01.json`。示例对应无参考素材、人物说“早上好呀。”的一镜六秒段；按本次 `segment-source` 输出，把 `shot_ids` 填入 `source_shots`，把 `suggested_duration_seconds` 填入 `duration_seconds`，并替换素材、动作与应发声的原句。
+     ```json
+     {
+       "segment_id": "SEG-01",
+       "title": "晨起问候",
+       "source_shots": ["S01-001"],
+       "duration_seconds": 6,
+       "materials": [],
+       "prompt": "### 素材职责\n本段无外部参考。\n### 公共条件\n晨光从窗边照进卧室，保留室内环境声。\n### 连续视听正文\n公主接过手镜。粉金手镜镜面清晰映出公主正脸。她望着镜面轻声说：“早上好呀。”"
+     }
      ```
    - 写入单段（`materials` 传 `[{"ref": "AST-CH-01", "role": "character"}, {"ref": "SUP-S03-MASK-R01"}, {"ref": "PROD:ACTION-01"}]` 自动解析路径/哈希/动作键/连续性）：
      `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py put-segment --project "<项目>" --package 06_视频/R07_视频提示词.json --input /tmp/seg01.json`

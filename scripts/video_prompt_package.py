@@ -28,7 +28,7 @@ if __package__:
     from .core.io import project_lock
     from .core.production_handoff import _asset_readiness, load_kickoff
     from .core.product_reference_pack import resolve_product_pack
-    from .core.prompt_body import submitted_body_issues, submitted_prompt_body
+    from .core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
     from .core.quality_evidence import director_shot_audio, source_shot_ids, validate_required_visuals, validate_shot_durations
     from .core.stage_guidance import build_stage_guidance
 else:
@@ -47,7 +47,7 @@ else:
     from core.io import project_lock
     from core.production_handoff import _asset_readiness, load_kickoff
     from core.product_reference_pack import resolve_product_pack
-    from core.prompt_body import submitted_body_issues, submitted_prompt_body
+    from core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
     from core.quality_evidence import director_shot_audio, source_shot_ids, validate_required_visuals, validate_shot_durations
     from core.stage_guidance import build_stage_guidance
 
@@ -592,6 +592,20 @@ def cmd_segment_source(args: argparse.Namespace) -> int:
 
 def cmd_init(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
+    with project_lock(project):
+        out_path = project / args.output
+        if out_path.is_file():
+            pkg = _load_json(out_path)
+            print(json.dumps({"already_exists": True, "initialized": args.output, "revision": pkg["revision"],
+                              "segment_count": len(pkg.get("generation_segments", [])),
+                              "unwritten_shot_ids": (pkg.get("scope") or {}).get("unwritten_shot_ids", []),
+                              "next_command": f"status --project '{project}' --package '{args.output}'",
+                              "resume": "put-segment"}, ensure_ascii=False))
+            return 0
+        return _init(project, out_path, args)
+
+
+def _init(project, out_path, args):
     ctx = _context(project)
     dir_entry = ctx["dir_entry"]
     dir_rel = str(dir_entry.get("path_or_url") or dir_entry.get("path"))
@@ -602,18 +616,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         raise SystemExit(f"模型能力取证文件不存在：{cap_rel}")
     cap_json = _load_json(cap_path)
     canvas = ctx["kickoff"].get("canvas") or {}
-    out_path = project / args.output
     init_roots: set[str] = set()
-    dlg_ev = (ctx["narrative"].get("dialogue_evidence") or {}).get("path")
-    if isinstance(dlg_ev, str) and (project / dlg_ev).is_file():
-        try:
-            ev_doc = _load_json(project / dlg_ev)
-            for sf in ev_doc.get("source_files") or []:
-                sp = Path(str((sf or {}).get("path") or ""))
-                if sp.is_absolute() and sp.exists() and not sp.resolve().is_relative_to(project.resolve()):
-                    init_roots.add(str(sp.resolve().parent))
-        except Exception:
-            pass
+    narrative = ctx["narrative"]
+    dlg_ev = narrative.get("dialogue_evidence_path") or (narrative.get("dialogue_evidence") or {}).get("path")
+    if dlg_ev:
+        ev_doc = _load_json(project / dlg_ev)
+        for rows_key, path_key in (("sources", "evidence_path"), ("source_files", "path")):
+            for row in ev_doc.get(rows_key, []):
+                if row.get(path_key):
+                    source = (project / row[path_key]).resolve()
+                    if source.is_file() and not source.is_relative_to(project):
+                        init_roots.add(str(source.parent))
     pkg = {
         "schema_version": "2.0",
         "kind": "video.prompt",
@@ -653,7 +666,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if from_pkg:
         base = _load_json(project / from_pkg)
         shot_audio_map = director_shot_audio([ctx["storyboard"]])
-        roots = set(base.get("input_roots") or [])
+        roots = init_roots | set(base.get("input_roots") or [])
         cloned_segs = []
         for old_seg in deepcopy(base.get("generation_segments") or []):
             s_shots = [s for s in (old_seg.get("source_shots") or []) if s in ctx["shot_by_id"]]
@@ -680,10 +693,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             cloned_segs.append(old_seg)
         pkg["input_roots"] = sorted(roots)
         pkg["generation_segments"] = cloned_segs
-    with project_lock(project):
-        _refresh_scope_and_continuity(ctx, pkg)
-        _sync_reconciliation(project, ctx["manifest"], pkg)
-        _save_json(out_path, pkg)
+    _refresh_scope_and_continuity(ctx, pkg)
+    _sync_reconciliation(project, ctx["manifest"], pkg)
+    _save_json(out_path, pkg)
     print(json.dumps({
         "must_read": build_stage_guidance(project, "voiceover-to-video-script"),
         "initialized": str(out_path.relative_to(project)),
@@ -697,7 +709,6 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ctx = _context(project)
     pkg_path = project / args.package
-    pkg = _load_json(pkg_path)
     seg_in = _load_json(Path(args.input).resolve())
     source_shots = [str(s) for s in seg_in.get("source_shots") or []]
     if not source_shots:
@@ -728,14 +739,15 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
     prod = (ctx["kickoff"] or {}).get("product") or {}
     if isinstance(prod, dict) and prod.get("product_id") == "creator-polishing-mask-2" and _CREATOR_BOWL_BRUSH_OFFER.search(prompt):
         body_errs.append("赠品口播请在视频生成正文使用「还送高定条膜碗刷」")
+    if "source_audio" in seg_in:
+        source_audio = seg_in["source_audio"]
+    else:
+        shot_audio_map = director_shot_audio([ctx["storyboard"]])
+        source_audio = [{"shot_id": sid, "dialogue": shot_audio_map.get(sid, [])} for sid in source_shots]
+    body_errs.extend(dialogue_body_issues(prompt, source_audio, source_shots))
     if body_errs:
         raise SystemExit("提示词正文未过门禁：" + "；".join(body_errs))
     canvas = ctx["kickoff"].get("canvas") or {}
-    shot_audio_map = director_shot_audio([ctx["storyboard"]])
-    source_audio = [
-        {"shot_id": sid, "dialogue": shot_audio_map.get(sid, [])}
-        for sid in source_shots
-    ]
     built: dict[str, Any] = {
         "segment_id": str(seg_in["segment_id"]),
         "title": str(seg_in.get("title") or seg_in["segment_id"]),

@@ -38,7 +38,7 @@ from .production_handoff import (
 )
 from .project_kickoff import (
     RECREATION_METHOD, RECREATION_WORKFLOW, REQUEST_PATH, bind_stage_request,
-    kickoff_project, load_kickoff, load_project_request, production_workflow,
+    kickoff_project, load_kickoff, load_project_request, production_workflow, validate_kickoff,
 )
 from .project_state import load_project_state, normalize_project_state, write_project_state
 from .review_publication import adopt_chat_script, adopt_package, is_recorded_website_script_approval

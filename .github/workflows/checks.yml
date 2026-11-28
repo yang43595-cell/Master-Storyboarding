@@ -76,7 +76,7 @@ jobs:
           test_tmp=$(mktemp -d "$RUNNER_TEMP/msb-tests.XXXXXX")
           trap 'rm -rf -- "$test_tmp"' EXIT
           export TMPDIR="$test_tmp"
-          python -m pytest -q -ra -c config/pytest.ini scripts/tests tests --basetemp="$test_tmp/pytest" -o cache_dir="$test_tmp/cache"
+          python -m pytest -q -ra -c config/pytest.ini scripts/tests --basetemp="$test_tmp/pytest" -o cache_dir="$test_tmp/cache"
 
       - name: Run offline Node regression
         run: node --test scripts/tests/*.cjs

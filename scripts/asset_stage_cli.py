@@ -232,11 +232,13 @@ def cmd_confirm_round(args: argparse.Namespace) -> int:
         out["composed_boards"] = comp_json
         if args.auto_confirm_boards and comp_json.get("shown"):
             b_shown = str(comp_json["shown"])
+            if not (args.boards_quote or "").strip():
+                raise SystemExit(f"拼版 {b_shown} 已生成待审；自动确认须提供该成品的 --boards-quote")
             b_msg = {
                 "scope": "all_shown",
-                "quote": args.boards_quote or "人物1x4拼版全部通过",
+                "quote": args.boards_quote,
                 "at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-                "review_ref": f"chat-confirm-boards-{b_shown[:12]}",
+                "review_ref": getattr(args, "boards_review_ref", None) or f"chat-confirm-boards-{b_shown[:12]}",
             }
             b_res = subprocess.run(
                 [sys.executable, str(REPO / "scripts/chat_asset_review.py"), "--project", str(project), "--no-open",
@@ -299,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     p2.add_argument("--compose-boards", action="store_true")
     p2.add_argument("--auto-confirm-boards", action="store_true")
     p2.add_argument("--boards-quote")
+    p2.add_argument("--boards-review-ref")
     p2.set_defaults(func=cmd_confirm_round)
 
     p3 = sub.add_parser("rebind-unchanged", help="编导升版但资产需求未变时，将既有已确认候选重绑至新版叙事包并确认")
@@ -308,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     p3.add_argument("--compose-boards", action="store_true", default=True)
     p3.add_argument("--auto-confirm-boards", action="store_true", default=True)
     p3.add_argument("--boards-quote")
+    p3.add_argument("--boards-review-ref")
     p3.set_defaults(func=cmd_rebind_unchanged)
 
     args = ap.parse_args(argv)

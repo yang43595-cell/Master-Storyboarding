@@ -21,7 +21,7 @@ description: 从需求、素材、口播或既有脚本形成可确认的短视�
    `.venv/bin/python scripts/init_desktop_project.py --path "<项目路径>"`
 2. **登记开工决定与流程/生图授权**：
    `.venv/bin/python scripts/stage_context_cli.py kickoff --project "<项目路径>" --answers-json /tmp/kickoff.json --authorization-id FLOW-R01 --authorize-skill storyboard-planner --authorize-skill storyboard-director --authorize-skill voiceover-to-video-script`
-   （`kickoff.json` 必填结构：`{"decision_ref": "<依据>", "creation": {"workflow": "creative", "creative_scope": "...", "target_duration_seconds": 50, "target_duration_note": "45-55s"}, "product": {"mode": "reference_pack", "product_id": "<商品ID>", "product_usage": "real_use", "promotion_copy": "<固定口播或省略>", "promotion_decision_ref": "<依据>"}, "canvas": {"platform": "redframe", "model": "Seedance 2.5", "aspect_ratio": "9:16", "resolution": "480p", "target_url": "...", "target_project_id": "..."}, "image_generation": {"provider": "redframe", "model": "Seedream 5.0 Pro", "fee_scope": "existing_quota", "reference_upload_authorized": true, "scope": "required_assets_and_supplements", "authorization_ref": "<依据>"}}`。）
+   （`product.mode` 可选 `none|retain|replace|insert`；选用商品时由 `product_id` 自动绑定参考包。`kickoff.json` 必填结构：`{"decision_ref": "<依据>", "creation": {"workflow": "creative", "creative_scope": "...", "target_duration_seconds": 50, "target_duration_note": "45-55s"}, "product": {"mode": "insert", "product_id": "<商品ID>", "product_usage": "real_use", "promotion_copy": "<固定口播或省略>", "promotion_decision_ref": "<依据>"}, "canvas": {"platform": "redframe", "model": "Seedance 2.5", "aspect_ratio": "9:16", "resolution": "480p", "target_url": "...", "target_project_id": "..."}, "image_generation": {"provider": "redframe", "model": "Seedream 5.0 Pro", "fee_scope": "existing_quota", "reference_upload_authorized": true, "scope": "required_assets_and_supplements", "authorization_ref": "<依据>"}}`。）
 3. **渐进式生成 v2.0 叙事包**（`02_编导/叙事包/<revision>_叙事包.json`，包含稳定 `STP-*`、`DLG-*`、`AST-*`）：
    - 建空包：`PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py init --project "<项目路径>" --revision R01 --objective "<本版目标>"`
    - 分批写故事与对白（正文内发言须独立占行 `角色名（DLG-01）：“台词”`；`dialogues` 每项含 `dialogue_id: "DLG-01"`, `speaker_id: "CHR-01"`, `text: "..."`, `status: "draft"`）：
@@ -29,7 +29,7 @@ description: 从需求、素材、口播或既有脚本形成可确认的短视�
    - 批量写资产需求（人类角色传 `character_output_kind: "人物单图"|"人物1x4"` 与 `board_output_id` 自动补齐 `entity_id` 与 `wardrobe_states`）：
      `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py put-assets --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --input /tmp/assets.json`
 4. **一键绑定对白证据、校验并提交对话交审**：
-   - 若为对标改编且已绑定 `dialogue_evidence_path`（如原片字幕/ASR对白审核记录），`submit-chat-review` 会自动保留原证据不覆盖；收到用户对保留对白/争议句的对话确认后，先跑 `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py confirm-dialogues --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --reference "<用户确认依据>" [--set-text "DLG-xx=校正后台词"]` 一键写入核定记录。
+   - 若为对标改编且已绑定 `dialogue_evidence_path`（如原片字幕/ASR对白审核记录），`submit-chat-review` 会自动保留原证据不覆盖；收到用户对保留对白/争议句的对话确认后，先跑 `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py confirm-dialogues --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --reference "<用户确认依据>" --dialogue-id DLG-01 [--set-text "DLG-02=校正后台词"]`。可重复传 `--dialogue-id`；改词所带 ID 同时纳入确认。用户明确确认全部对白时使用 `--all-dialogues`。
    - 提交对话交审：`PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py submit-chat-review --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json`
    （交稿时用对应通道的 prepare 登记准确候选与阅读稿；用户确认“全部通过”后，运行该命令输出的 `confirm-script-in-chat` 命令正式采用。）
 

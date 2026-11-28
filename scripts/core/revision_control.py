@@ -817,7 +817,32 @@ def commit_change(project: Path, *, change_id: str, website_approval=None, chat_
         control["active_change"] = None
         if (chat_approval or website_approval) and sha256_file(source) != (chat_approval or website_approval).sha256:
             raise RevisionControlError("已确认编导稿在提交校验期间发生变化")
+        updates = {}
+        if candidate_item["type"] == "visual-supplement-image":
+            previous_ids = {t["artifact_id"] for t in change["targets"] if t["logical_id"] == logical_id}
+            old_paths = {a["path_or_url"] for a in manifest["artifacts"] if a["artifact_id"] in previous_ids}
+            sources = {project / s["path"] for s in candidate_item.get("quality_evidence", {}).get("source_files", [])}
+            approval = acceptance_report if agent_acceptance is not None else change["candidate_confirmation"]
+            usage = approval.get("usage") or {}
+            allowed_shots = set(usage.get("source_shot_ids", []))
+            for path in (project / "05_分镜").glob("*.json"):
+                if path in sources:
+                    continue  # Preserve the evidence used to create this image.
+                doc = read_json(path)
+                if not isinstance(doc, dict):
+                    continue
+                shots = set(doc.get("source_shot_ids", []))
+                if not shots or not shots <= allowed_shots:
+                    continue
+                for ref in doc.get("existing_references", []):
+                    if ref.get("ref_id") in previous_ids and ref.get("path") in old_paths:
+                        binding = doc.get("relationship_reference")
+                        if isinstance(binding, dict) and binding.get("ref_id") == ref["ref_id"]:
+                            binding.update(ref_id=candidate_id, sha256=candidate_item["checksum"])
+                        ref.update(ref_id=candidate_id, path=candidate_item["path_or_url"])
+                        updates[path] = doc
         return _commit_json_transaction_unlocked(project, {
+            **updates,
             project / CONTROL_RELATIVE: control,
             project / MANAGE / "artifact_manifest.json": manifest,
             project / MANAGE / "project_state.json": state,

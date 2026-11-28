@@ -76,6 +76,24 @@ class DialogueContractTests(unittest.TestCase):
                 row=dict(self.record['dialogues'][0],text=changed,source_ids=[src['source_id']])
                 row.pop('source_assembly')
                 with self.assertRaisesRegex(ValueError,'解释修订'): validate({'sources':[src],'dialogues':[row]},self.root)
+    def test_confirm_edit_keeps_all_pages_of_the_original_utterance(self):
+        from scripts import narrative_package
+        from scripts.core.io import read_json, write_json
+
+        package = self.bind_narrative()
+        write_json(self.root / 'script.json', package)
+        narrative_package.main(['confirm-dialogues', '--project', str(self.root), '--package', 'script.json',
+                                '--reference', 'edit-message', '--set-text', 'DLG-001=修订后的整句。'])
+        updated = read_json(self.root / 'review.json')
+        self.assertEqual(updated['sources'], self.record['sources'])
+        row = updated['dialogues'][0]
+        self.assertEqual(row['source_assembly'], self.record['dialogues'][0]['source_assembly'])
+        self.assertEqual(row['editorial_proposal']['original_text'], self.record['dialogues'][0]['text'])
+        self.assertEqual(validate(updated, self.root)['unresolved_ids'], [])
+        row['source_assembly']['source_ids'].reverse()
+        with self.assertRaisesRegex(ValueError, '不能改词'):
+            validate(updated, self.root)
+
     def test_word_change_rejected(self):
         self.record['dialogues'][0]['text'] = '不是你还小呢'
         with self.assertRaisesRegex(ValueError,'不能改词'): validate(self.record,self.root)

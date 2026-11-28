@@ -19,7 +19,7 @@ description: 在叙事包正式采用后直接按已登记 AST 需求核对和�
      `PYTHONPATH=scripts .venv/bin/python scripts/asset_stage_cli.py stage-and-show --project "<项目路径>" --input /tmp/asset_candidates.json`
 3. **用户确认后一键落账 + 本地自动拼出 1×4 人物板**：
    `PYTHONPATH=scripts .venv/bin/python scripts/asset_stage_cli.py confirm-round --project "<项目路径>" --shown <上步shown编号> --quote "<用户原话>" --compose-boards`
-   （若用户已一并授权确认拼版成品，直接加 `--auto-confirm-boards` 一步完成全部 `assets: complete`；编导升版但资产未变时直接用 `rebind-unchanged`。）
+   （用户已看过并明确确认该批拼版成品时，传 `--auto-confirm-boards --boards-quote "<确认该批拼版的用户原话>"`，可用 `--boards-review-ref` 绑定消息；编导升版但资产未变时直接用 `rebind-unchanged`。）
 
 ## 二、仅在“缺图需新生成”时按需执行的规则（纯复用项目跳过）
 

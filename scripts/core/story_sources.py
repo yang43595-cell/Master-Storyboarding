@@ -15,20 +15,7 @@ from .manifest_store import project_path
 from .character_assets import board_outfit_ids, uses_wardrobe
 from .director_reading import director_scene_reading, readable_fields
 from .io import sha256_file
-
-
-def _dialogue_comparison_text(text):
-    """Only whitespace/punctuation; never normalize numerals or meaning."""
-    import unicodedata
-    compact = ''.join(c for c in text if not c.isspace())
-    def significant(index, char):
-        # Numeric separators/signs are content, not sentence punctuation.
-        before = index > 0 and compact[index - 1].isdecimal()
-        after = index + 1 < len(compact) and compact[index + 1].isdecimal()
-        return (before and after or char in '%‰‱％'
-                or after and char in '-‐‑‒–—﹣－')
-    return ''.join(c for i, c in enumerate(compact)
-                   if not unicodedata.category(c).startswith('P') or significant(i, c))
+from .prompt_body import dialogue_comparison_text as _dialogue_comparison_text
 
 
 def _validate_promotion_dialogue(narrative, project_root):
@@ -224,9 +211,10 @@ def _check_dialogue_review(record, project_root, resolve_path, evidence_digests,
             raise ValueError('明确原片复刻不能混入修订；使用 authorized_revision')
         originals = [sources[x]['text'] for x in refs]
         # An assembly is one utterance spanning caption pages, not alternative ASR hypotheses.
+        proposal = row.get('editorial_proposal')
         assembly = row.get('source_assembly')
         if assembly is not None:
-            if (kind != 'source_reproduction' or not isinstance(assembly, dict)
+            if (kind == 'authored_addition' or not isinstance(assembly, dict)
                     or not isinstance(assembly.get('source_ids'), list) or not assembly['source_ids']
                     or any(not isinstance(x, str) or x not in refs for x in assembly['source_ids'])
                     or len(set(assembly['source_ids'])) != len(assembly['source_ids'])
@@ -236,19 +224,30 @@ def _check_dialogue_review(record, project_root, resolve_path, evidence_digests,
             if any(sources[x]['kind'] != 'subtitle_verbatim' for x in assembly['source_ids']):
                 raise ValueError('字幕整理只能拼接逐字字幕，不能拼接 ASR 替代假设：' + ident)
             assembled = ''.join(sources[x]['text'] for x in assembly['source_ids'])
-            if _dialogue_comparison_text(assembled) != _dialogue_comparison_text(row['text']):
+            # A revision keeps the caption assembly as evidence of its original utterance.
+            original_line = proposal.get('original_text') if kind == 'authorized_revision' and isinstance(proposal, dict) else row['text']
+            if not isinstance(original_line, str) or _dialogue_comparison_text(assembled) != _dialogue_comparison_text(original_line):
                 raise ValueError('字幕整理只能恢复标点空白，不能改词、删词或换序：' + ident)
             originals = [assembled] + [sources[x]['text'] for x in refs if x not in assembly['source_ids']]
         if len({_dialogue_comparison_text(t) for t in originals}) > 1:
             conflicts.append(ident)
-        proposal = row.get('editorial_proposal')
         if kind != 'authored_addition' and (not any(_dialogue_comparison_text(row['text']) == _dialogue_comparison_text(t) for t in originals) or proposal is not None or kind == 'authorized_revision'):
             if (not isinstance(proposal, dict) or proposal.get('proposed_text') != row['text']
-                    or proposal.get('original_text') not in originals
                     or not isinstance(proposal.get('reason'), str) or not proposal['reason'].strip()
                     or not isinstance(proposal.get('source_ids'), list) or not proposal['source_ids']
-                    or not set(proposal['source_ids']).issubset(refs)
-                    or proposal['original_text'] not in [sources[x]['text'] for x in proposal['source_ids']]):
+                    or not set(proposal['source_ids']).issubset(refs)):
+                raise ValueError('解释修订须绑定原文、拟改原句、理由与本行证据：' + ident)
+            supported = [sources[x]['text'] for x in proposal['source_ids']]
+            if assembly and set(assembly['source_ids']) <= set(proposal['source_ids']):
+                supported.append(assembled)
+            original_text = proposal.get('original_text')
+            # Normally the proposal quotes the source bytes verbatim. A declared
+            # assembly or a separately pinned baseline may supply restored punctuation.
+            restored = (kind == 'authorized_revision' and (assembly or record.get('source_baseline'))
+                        and isinstance(original_text, str) and any(
+                            _dialogue_comparison_text(original_text) == _dialogue_comparison_text(text)
+                            for text in supported))
+            if original_text not in supported and not restored:
                 raise ValueError('解释修订须绑定原文、拟改原句、理由与本行证据：' + ident)
         resolution = row.get('verification')
         if kind != 'source_reproduction' and (row.get('verified_timing') is not None

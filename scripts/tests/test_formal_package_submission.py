@@ -766,3 +766,14 @@ def test_revision_confirmation_cannot_erase_dialogue_binding(tmp_path, logical_i
     assert change["status"] == "awaiting_candidate_confirmation" and not change.get("candidate_confirmation")
     assert load_project_state(tmp_path)["user_confirmations"] == before
     assert next(item for item in artifacts.load_manifest(tmp_path)["artifacts"] if item["artifact_id"] == "REV")["status"] == "candidate"
+
+
+def test_video_adoption_rejects_silent_prompt_despite_intact_audio(tmp_path):
+    payload = video_project(tmp_path, current_prompt=False)
+    row = payload["generation_segments"][0]
+    row["prompt"] = row["prompt"].replace("说：“不。”", "始终沉默，")
+    write_json(tmp_path / "silent.json", payload)
+    with pytest.raises(cli.StageContextError, match="正文缺少"):
+        cli.main(["adopt-package", "--project", str(tmp_path), "--artifact-id", "V-SILENT",
+                  "--logical-id", "video.prompt", "--revision", "R01", "--path", "silent.json",
+                  "--approval-ref", "test:approved"])

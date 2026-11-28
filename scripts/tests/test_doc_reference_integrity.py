@@ -125,3 +125,21 @@ def test_references_index_covers_subdirectories() -> None:
         if d.is_dir() and d.name not in index
     ]
     assert missing == [], f"references/ 子目录未登记进 index.md：{missing}"
+
+
+def test_production_cli_instructions_and_ci_use_current_inputs():
+    import json
+    import shlex
+    from scripts.core.project_kickoff import PRODUCT_MODES
+
+    card = (ROOT / "skills/creative-director/SKILL.md").read_text()
+    kickoff = json.loads(re.search(r'`(\{"decision_ref".*?\})`', card)[1])
+    assert kickoff["product"]["mode"] in PRODUCT_MODES
+    rules = (ROOT / "PROJECT_RULES.md").read_text()
+    for retired in ("ensure-prepared", "stage_startup.md", "record-method-reading", "review-pack"):
+        assert retired not in rules
+    assert "review_text_cli.py prepare" in rules
+    workflow = (ROOT / ".github/workflows/checks.yml").read_text()
+    command = next(line for line in workflow.splitlines() if "python -m pytest" in line)
+    paths = shlex.split(command)
+    assert "scripts/tests" in paths and "tests" not in paths

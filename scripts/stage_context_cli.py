@@ -39,10 +39,10 @@ def parser() -> argparse.ArgumentParser:
     canvas_cmd.add_argument("--project", required=True)
     canvas_cmd.add_argument("--target-url", required=True)
     canvas_cmd.add_argument("--target-project-id")
-    canvas_cmd.add_argument("--platform", default="redframe")
-    canvas_cmd.add_argument("--model", default="Seedance 2.5")
-    canvas_cmd.add_argument("--aspect-ratio", default="9:16")
-    canvas_cmd.add_argument("--resolution", default="480p")
+    canvas_cmd.add_argument("--platform")
+    canvas_cmd.add_argument("--model")
+    canvas_cmd.add_argument("--aspect-ratio")
+    canvas_cmd.add_argument("--resolution")
 
     authorization = commands.add_parser("authorize-workflow", help="登记已有准确业务流程授权；不确认产物或生成")
     authorization.add_argument("--project", required=True)
@@ -121,13 +121,12 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def _extract_canvas_id(url: str) -> str | None:
+def _extract_project_id(url: str) -> str | None:
     parts = urlsplit(url)
     for query_str in (parts.query, parts.fragment.split("?", 1)[1] if "?" in parts.fragment else ""):
         qs = parse_qs(query_str)
-        for key in ("canvasId", "projectId", "id"):
-            if qs.get(key) and qs[key][0].strip():
-                return qs[key][0].strip()
+        if qs.get("projectId") and qs["projectId"][0].strip():
+            return qs["projectId"][0].strip()
     return None
 
 
@@ -139,18 +138,23 @@ def cmd_set_canvas(args: argparse.Namespace) -> dict:
         req = context._read_json(req_path, default={}) or {}
         kickoff = dict(req.get("kickoff") or {})
         old_canvas = dict(kickoff.get("canvas") or {})
-        pid = args.target_project_id or _extract_canvas_id(args.target_url) or old_canvas.get("target_project_id")
+        url = args.target_url.strip()
+        pid = args.target_project_id or _extract_project_id(url)
+        if not pid and old_canvas.get("target_url") == url:
+            pid = old_canvas.get("target_project_id")
+        if not pid:
+            raise context.StageContextError("请提供画布实际工作区的 --target-project-id；canvasId 不能定位工作区")
         kickoff["canvas"] = {
             **old_canvas,
-            "platform": args.platform,
+            "platform": args.platform if args.platform is not None else old_canvas.get("platform", "redframe"),
             "target_url": args.target_url.strip(),
             "target_project_id": pid,
-            "model": args.model,
-            "aspect_ratio": args.aspect_ratio,
-            "resolution": args.resolution,
+            "model": args.model if args.model is not None else old_canvas.get("model", "Seedance 2.5"),
+            "aspect_ratio": args.aspect_ratio if args.aspect_ratio is not None else old_canvas.get("aspect_ratio", "9:16"),
+            "resolution": args.resolution if args.resolution is not None else old_canvas.get("resolution", "480p"),
         }
         if kickoff.get("decision_ref") and kickoff.get("product"):
-            kickoff = context.validate_kickoff(kickoff, for_registration=True)
+            kickoff = context.validate_kickoff(kickoff)
         req["kickoff"] = kickoff
         write_json(req_path, req)
     return {"ok": True, "path": str(req_path), "canvas": kickoff["canvas"]}
@@ -173,7 +177,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
     if kickoff_err:
         fixes.append(f"修复开工配置错误（{kickoff_err}）：检查 00_项目管理/project_request.json")
     elif not canvas_ok:
-        fixes.append(f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' --target-url '<红帧画布URL>'")
+        fixes.append(f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' --target-url '<红帧画布URL>' --target-project-id '<工作区项目ID>'")
 
     cur_by_lid = {a["logical_id"]: a for a in (st.get("artifacts") or []) if a.get("status") == "current" and a.get("exists")}
     asset_diag: dict = {"ready_count": 0, "waiting_assets": {}, "working_set_overrides": []}

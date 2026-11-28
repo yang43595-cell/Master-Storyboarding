@@ -150,7 +150,7 @@ def test_doctor_and_set_canvas_surface_unindexed_files_and_fix_commands(tmp_path
         [
             sys.executable, str(REPO / "scripts/stage_context_cli.py"),
             "set-canvas", "--project", str(proj),
-            "--target-url", "https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=abc-123",
+            "--target-url", "https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=abc-123", "--target-project-id", "workspace-abc",
         ],
         cwd=REPO,
         capture_output=True,
@@ -158,7 +158,9 @@ def test_doctor_and_set_canvas_surface_unindexed_files_and_fix_commands(tmp_path
         check=True,
     )
     set_out = json.loads(set_proc.stdout)
-    assert set_out["canvas"]["target_project_id"] == "abc-123"
+    assert set_out["canvas"]["target_project_id"] == "workspace-abc"
+    assert [set_out["canvas"][k] for k in ("platform", "model", "aspect_ratio", "resolution")] == [
+        "redframe", "Seedance 2.5", "9:16", "480p"]
 
     help_proc = subprocess.run(
         [sys.executable, str(REPO / "scripts/redframe_draft.py"), "--help"],
@@ -169,3 +171,26 @@ def test_doctor_and_set_canvas_surface_unindexed_files_and_fix_commands(tmp_path
     )
     assert "write-creative" in help_proc.stdout
     assert "write-recreation" in help_proc.stdout
+
+
+def test_set_canvas_preserves_registered_specs_and_applies_explicit_flags(tmp_path):
+    from scripts import stage_context_cli as cli
+    from scripts.core.io import read_json, write_json
+
+    canvas = {"platform": "studio", "model": "custom", "resolution": "1080p", "aspect_ratio": "16:9"}
+    path = tmp_path / "00_项目管理/project_request.json"
+    write_json(path, {"kickoff": {"decision_ref": "chat-1", "product": {"mode": "none"}, "canvas": canvas}})
+    args = ["set-canvas", "--project", str(tmp_path), "--target-url", "https://example.org/?projectId=new"]
+    cli.cmd_set_canvas(cli.parser().parse_args(args))
+    updated = read_json(path)["kickoff"]["canvas"]
+    assert updated == {**canvas, "target_url": args[-1], "target_project_id": "new"}
+    cli.cmd_set_canvas(cli.parser().parse_args(args + ["--platform", "redframe", "--model", "chosen",
+                                                        "--resolution", "720p", "--aspect-ratio", "1:1"]))
+    assert read_json(path)["kickoff"]["canvas"] == {**updated, "platform": "redframe", "model": "chosen",
+                                                   "resolution": "720p", "aspect_ratio": "1:1"}
+
+    url = "https://example.org/#/workspace?canvasId=6047af24"
+    cli.main(["set-canvas", "--project", str(tmp_path), "--target-url", url,
+              "--target-project-id", "newProject123"])
+    cli.main(["set-canvas", "--project", str(tmp_path), "--target-url", url])
+    assert read_json(path)["kickoff"]["canvas"]["target_project_id"] == "newProject123"

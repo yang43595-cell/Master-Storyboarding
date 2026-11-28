@@ -17,9 +17,9 @@
 | 明确选用旧人工逐段流程或处理历史网页审核 | [兼容流程](docs/rules/legacy-review.md)；不改变默认统一入口 |
 | 明确授权候选盲测、隔离资产实图试验或私有候选画布 | [隔离试验](docs/rules/experiments.md)；普通“测试”不自动启用，试验不取得正式采用或生成授权 |
 
-默认生产不读兼容与试验正文。采用普通 prepare 时，选用这两类分支须在现有请求 JSON 的 `local_references` 列出准确细则路径，供准备与后续漂移检查；直接读取入口按本 Skill 合同实读并保留真实依据。只在接入、换站或排查审核接口时读[接口合同及实测范围](docs/development/review-api-contract.md#现有工作台适配)。
+选用兼容或隔离试验流程时，按当前 Skill 读取该分支的细则和真实依据。接入、换站或排查审核接口时读[接口合同及实测范围](docs/development/review-api-contract.md#现有工作台适配)。
 
-上下文很长、压缩或恢复后，先重读本文件与当前 Skill 入口，按当前任务和磁盘状态找回适用细则，并在首次继续前执行 [主动恢复核对](skills/_shared/knowledge-access.md#压缩后的主动恢复核对)，用简短结论说明当前状态/授权、参数/分支和下一步，不等用户追问。普通阶段回读本轮 `stage_startup.md` 并以现有 `ensure-prepared` 核版本；视频及资产 Web 按各自入口恢复。原文已不可用时补读，旧摘要、阅读登记和通过记录不替代实读，不新建退役准备包。
+上下文压缩或恢复后，重读本文件与当前 Skill，运行 `stage_context_cli.py doctor` 核对磁盘和登记状态，再用该阶段 CLI 的 `outline`、`init` 或 `status` 核对版本和进度。说明本轮授权、参数、分支与下一步；实际业务输入缺失时按准确路径补读。
 
 ## 方向与红线
 
@@ -46,8 +46,8 @@
 - 对标项目先共用编导阶段，还原原片剧情、对白、说话人和动作。整稿采用后按[制作路线](docs/rules/project-layout.md#开工确认单)选导演重拍或[按原片结构复刻](skills/depth-guided-recreation/SKILL.md)。导演重拍按导演稿逐镜写词。深度复刻按已采用编导稿分段，先按[原片产品核对与制作分流](skills/depth-guided-recreation/modules/recreation-method.md#原片产品核对与制作分流)确认是否延续原片的自家产品及使用方式。在[红帧画布转深度](skills/depth-guided-recreation/references/depth-video.md)并直接引用转换结果，已就绪段直接交视频提示词 Skill。仅改变戏剧动作或人物互动的段落交导演。资产、分镜、视频与交付沿统一入口。
 - 生产只使用项目自己的 Skill，各 Skill 只做本职，由协调方承接已授权流转；不让通用视频插件接管，不自动执行下一阶段。
 - 制作知识只来自各 Skill 的本地三层入口、仓库固定的 `knowledge/runtime/` 和本轮项目已登记的输入。制作入口固定使用仓库知识包。外部 Obsidian 索引、实时规则和模板属于另行发起的维护或审计范围。真实原片、资产和商品证据按本轮实际来源核对。
-- 普通生产先按目标 Skill 建立受限输入证据，再产出。默认按[普通阶段准备与选知](skills/_shared/knowledge-access.md#普通阶段准备与选知)执行 `prepare` → 实读 → `ensure-prepared`。资产 Web 按其受限任务包执行，视频提示词直接读原始输入和已绑定方法。项目与输入已明确时自行准备，缺真实来源、确认冲突或必要决定才暂停受影响工作。
-- 上下文操作使用 `stage_context_cli.py` 的现有 prepare、record-method-reading、ensure-prepared、review-pack、handoff、validate 入口。采用与试验命令另按相应细则。纯错字、标点和排版走[局部维护](skills/_shared/knowledge-access.md#局部维护边界)，不借维护改变生产决定。
+- 按目标 Skill 的现行阶段 CLI 使用 `outline`、`init` 或 `status` 获取业务输入、必读资料与进度。资产 Web 按本轮任务包执行，视频提示词直接读原始输入和已绑定方法。
+- 协调方用 `stage_context_cli.py kickoff` 登记开工决定，用 `doctor`、`status` 查项目现状，阶段完成后运行 `handoff`。编导交审保留专用 `review_text_cli.py prepare`。纯错字、标点和排版走[局部维护](skills/_shared/knowledge-access.md#局部维护边界)。
 - 业务数据只维护现有 JSON；Markdown 按需从同版 JSON 导出，不成为第二份权威正文。未知事实留在现有未决字段，不猜填，不以结构通过代替内容核对。
 - 连续事件先按场景与因果整理，不按台词、时长或图片数机械拆分。产品参考和已确认成果不是清理对象；本轮结束或替换旧稿时执行 [旧稿归档](skills/_shared/draft-lifecycle.md)，不扩大为全项目清理。
 - 用临时脚本处理生产输入时，脚本自设的参数与自检通过只证明脚本内部一致，不证明符合现行方法；凡脚本口径与现行方法或当前模型真实能力不一致（如按固定时长窗拆分连续事件），先回现行方法核对再用，不以脚本输出直接进入正式链。

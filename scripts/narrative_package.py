@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,14 +14,20 @@ from typing import Any
 from copy import deepcopy
 if __package__:
     from .core import revision_control as rc
-    from .core.io import project_lock
+    from .core.io import project_lock, write_json
+    from .core.manifest_store import load_manifest
+    from .core.prompt_body import dialogue_comparison_text
+    from .core.story_sources import validate_dialogue_review
     from .core.product_reference_pack import resolve_product_pack
     from .core.project_kickoff import load_kickoff
     from .core.schema_contracts import require_schema
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import revision_control as rc
-    from core.io import project_lock
+    from core.io import project_lock, write_json
+    from core.manifest_store import load_manifest
+    from core.prompt_body import dialogue_comparison_text
+    from core.story_sources import validate_dialogue_review
     from core.product_reference_pack import resolve_product_pack
     from core.project_kickoff import load_kickoff
     from core.schema_contracts import require_schema
@@ -37,17 +44,55 @@ def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _editable(project, path, pkg):
+    if pkg.get("status") in {"confirmed", "superseded"} or any(
+        item.get("logical_id") == "narrative.package"
+        and (project / item.get("path_or_url", "")).resolve() == path.resolve()
+        and (item.get("user_approved") or item.get("status") in {"current", "superseded", "stale"})
+        for item in load_manifest(project)["artifacts"]
+    ):
+        raise SystemExit("已确认版本须用 init --from-package 派生新修订")
+
+
+def _read_evidence(project, pkg):
+    path = project / pkg["dialogue_evidence_path"]
+    if not path.is_file():
+        raise SystemExit(f"对白证据文件不存在：{path}")
+    raw = path.read_bytes()
+    if pkg.get("dialogue_evidence_sha256") and hashlib.sha256(raw).hexdigest() != pkg["dialogue_evidence_sha256"]:
+        raise SystemExit("对白证据偏离已绑定的 sha256")
+    return json.loads(raw.decode("utf-8-sig"))
+
+
+def _save_bound(project, path, pkg, ev):
+    ev_path = project / pkg["dialogue_evidence_path"]
+    data = (json.dumps(ev, ensure_ascii=False, indent=2) + "\n").encode()
+    pkg["dialogue_evidence_sha256"] = hashlib.sha256(data).hexdigest()
+    rc._commit_json_transaction_unlocked(project, {path: pkg, ev_path: data}, reason="同步叙事包与对白证据")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    base = _load_json(project / args.from_package) if getattr(args, "from_package", None) else {}
-    inp = _load_json(Path(args.header).resolve()) if args.header else {}
+    with project_lock(project):
+        return _init(project, args)
+
+
+def _init(project, args):
+    header = Path(args.header).resolve() if args.header else None
+    inp = _load_json(header) if header and not args.revision and not args.output else {}
     rev = str(args.revision or inp.get("revision") or "R01")
     out_rel = args.output or f"02_编导/叙事包/{rev}_叙事包.json"
+    path = project / out_rel
+    if path.is_file():
+        pkg = _load_json(path)
+        print(json.dumps({"already_exists": True, "initialized": out_rel, "revision": pkg["revision"],
+                          "paragraph_count": len(pkg.get("story_paragraphs", [])), "dialogue_count": len(pkg.get("dialogues", [])),
+                          "next_command": f"put-paragraph --project '{project}' --package '{out_rel}' --input <段落.json>"}, ensure_ascii=False))
+        return 0
+    base = _load_json(project / args.from_package) if getattr(args, "from_package", None) else {}
+    if header and not inp:
+        inp = _load_json(header)
+    rev = str(args.revision or inp.get("revision") or "R01")
     raw_cs = inp.get("change_summary") or getattr(args, "change_summary", None)
     cs_list = list(raw_cs) if isinstance(raw_cs, list) else ([str(raw_cs)] if raw_cs else [f"{rev} 编导叙事包"])
     raw_lf = deepcopy(inp.get("locked_facts") if "locked_facts" in inp else (base.get("locked_facts") or []))
@@ -69,8 +114,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         "change_summary": cs_list,
         "open_questions": deepcopy(inp.get("open_questions") if "open_questions" in inp else (base.get("open_questions") or [])),
     }
-    with project_lock(project):
-        _save_json(project / out_rel, pkg)
+    if base.get("dialogue_evidence_path"):
+        ev = _read_evidence(project, base)
+        ev_rel = f"02_编导/最终对白/{rev}_对白审核记录.json"
+        if (project / ev_rel).exists() or path.resolve() == (project / ev_rel).resolve():
+            raise SystemExit(f"对白证据目标已占用，请指定新修订：{ev_rel}")
+        pkg["dialogue_evidence_path"] = ev_rel
+        _save_bound(project, path, pkg, {**ev, "revision": rev})
+    else:
+        write_json(path, pkg)
     print(json.dumps({
         "must_read": build_stage_guidance(project, "creative-director"),
         "initialized": out_rel,
@@ -78,6 +130,53 @@ def cmd_init(args: argparse.Namespace) -> int:
         "cloned_from": getattr(args, "from_package", None),
     }, ensure_ascii=False, indent=2))
     return 0
+
+
+def _sync_dialogue(ev, dialogue, revision, *, reference, author):
+    did = dialogue["dialogue_id"]
+    rows = ev["dialogues"]
+    row = next((r for r in rows if r["dialogue_id"] == did), None)
+    new_line = row is None
+    if new_line:
+        row = {"dialogue_id": did, "source_ids": [], "speaker_status": "verified"}
+        rows.append(row)
+    if row.get("text") != dialogue["text"]:
+        refs = row["source_ids"]
+        if refs:
+            original = (row.get("editorial_proposal") or {}).get("original_text") or row["text"]
+            if not (ev.get("source_baseline") or row.get("source_assembly")):
+                original = next((s["text"] for s in ev["sources"] if s["source_id"] in refs
+                                 and dialogue_comparison_text(s["text"]) == dialogue_comparison_text(original)), original)
+            row["editorial_proposal"] = {"original_text": original, "proposed_text": dialogue["text"],
+                                         "source_ids": refs, "reason": f"{revision} 编导稿修订 {did}"}
+        row["origin"] = {"kind": "authorized_revision" if refs else "authored_addition",
+                         "reference": reference, "scope": did, "author": author,
+                         "purpose": dialogue.get("dramatic_purpose") or "编导稿对白修订", "revision": revision}
+        row.pop("verification", None)
+        row.pop("verified_timing", None)
+    if not new_line and row.get("speaker_id") != dialogue["speaker_id"]:
+        row["speaker_status"] = "inferred_unverified"
+        row.pop("verification", None)
+        row.pop("verified_timing", None)
+    row.update({key: dialogue[key] for key in ("speaker_id", "text", "source_paragraph_id")})
+    return row
+
+
+def _sync_bound(project, path, pkg):
+    ev = _read_evidence(project, pkg)
+    before = deepcopy(ev)
+    ordered = [_sync_dialogue(ev, d, pkg["revision"], reference=d["source_ref"], author="creative-director")
+               for d in pkg["dialogues"]]
+    if len(ordered) != len(ev["dialogues"]):
+        raise SystemExit("对白表与已绑定证据范围不一致，请核对删除或重复的对白 ID")
+    ev["dialogues"] = ordered
+    if ev["dialogues"]:
+        validate_dialogue_review(ev, project)
+    if ev != before:
+        _save_bound(project, path, pkg, ev)
+    else:
+        pkg["dialogue_evidence_sha256"] = _sha256(project / pkg["dialogue_evidence_path"])
+        write_json(path, pkg)
 
 
 def cmd_put_paragraph(args: argparse.Namespace) -> int:
@@ -90,6 +189,7 @@ def cmd_put_paragraph(args: argparse.Namespace) -> int:
         items = inp if isinstance(inp, list) else [inp]
     with project_lock(project):
         pkg = _load_json(pkg_path)
+        _editable(project, pkg_path, pkg)
         pars = list(pkg.get("story_paragraphs") or [])
         dlgs = list(pkg.get("dialogues") or [])
         for item in items:
@@ -116,18 +216,38 @@ def cmd_put_paragraph(args: argparse.Namespace) -> int:
                 if d_idx is None:
                     dlgs.append(d_obj)
                 else:
+                    prior = dlgs[d_idx]
+                    if pkg.get("dialogue_evidence_path"):
+                        d_obj["source_ref"] = d.get("source_ref") or f"{args.package}#{pid}/{did}"
+                        d_obj["status"] = d.get("status") or "draft"
+                    if d_obj["text"] == prior["text"] and d_obj["speaker_id"] == prior["speaker_id"]:
+                        d_obj = {**prior, **d_obj, "status": d.get("status", prior["status"]),
+                                 "source_ref": d.get("source_ref", prior["source_ref"])}
                     dlgs[d_idx] = d_obj
         pkg["story_paragraphs"] = sorted(pars, key=lambda x: x["paragraph_id"])
-        pkg["dialogues"] = sorted(dlgs, key=lambda x: x["dialogue_id"])
-        _save_json(pkg_path, pkg)
+        if pkg.get("dialogue_evidence_path"):
+            # A cloned source may interleave non-numeric dialogue IDs.
+            order = {did: i for i, did in enumerate(re.findall(
+                r"[（(](DLG-[A-Z0-9-]+)[）)]", "\n".join(p["text"] for p in pkg["story_paragraphs"])))}
+            pkg["dialogues"] = sorted(dlgs, key=lambda d: order.get(d["dialogue_id"], len(order)))
+            _sync_bound(project, pkg_path, pkg)
+        else:
+            pkg["dialogues"] = sorted(dlgs, key=lambda x: x["dialogue_id"])
+            write_json(pkg_path, pkg)
     print(json.dumps({"paragraphs": [p["paragraph_id"] for p in pkg["story_paragraphs"]], "dialogues_count": len(pkg["dialogues"])}, ensure_ascii=False))
     return 0
 
 
 def cmd_put_assets(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
+    with project_lock(project):
+        return _put_assets(project, args)
+
+
+def _put_assets(project, args):
     pkg_path = project / args.package
     pkg = _load_json(pkg_path)
+    _editable(project, pkg_path, pkg)
     inp = _load_json(Path(args.input).resolve())
     items = inp if isinstance(inp, list) else list(inp.get("asset_requirements") or [inp])
     kickoff = load_kickoff(project) or {}
@@ -196,29 +316,46 @@ def cmd_put_assets(args: argparse.Namespace) -> int:
         else:
             built[idx] = entry
     pkg["asset_requirements"] = built
-    _save_json(pkg_path, pkg)
+    write_json(pkg_path, pkg)
     print(json.dumps({"asset_count": len(built), "asset_ids": [x["asset_id"] for x in built]}, ensure_ascii=False))
     return 0
 
 
 def cmd_confirm_dialogues(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
+    with project_lock(project):
+        return _confirm_dialogues(project, args)
+
+
+def _confirm_dialogues(project, args):
     pkg_path = project / args.package
     pkg = _load_json(pkg_path)
+    _editable(project, pkg_path, pkg)
     ev_rel = pkg.get("dialogue_evidence_path")
-    if not ev_rel or not (project / ev_rel).is_file():
-        raise SystemExit("叙事包尚未绑定存在的 dialogue_evidence_path 文件")
-    ev_path = project / ev_rel
-    ev = _load_json(ev_path)
+    if not ev_rel:
+        raise SystemExit("叙事包尚未绑定 dialogue_evidence_path")
+    ev = _read_evidence(project, pkg)
     overrides: dict[str, str] = {}
     for item in args.set_text or []:
         if "=" not in item:
             raise SystemExit(f"--set-text 格式须为 DLG-ID=新台词：{item}")
         did, txt = item.split("=", 1)
+        if not txt.strip():
+            raise SystemExit("--set-text 台词不能为空")
         overrides[did.strip()] = txt.strip()
     old_texts = {d["dialogue_id"]: d["text"] for d in pkg.get("dialogues") or []}
+    targets = set(getattr(args, "dialogue_id", None) or []) | overrides.keys()
+    if getattr(args, "all_dialogues", False):
+        targets.update(old_texts)
+    if not targets:
+        raise SystemExit("请指定 --dialogue-id、--set-text 或 --all-dialogues")
+    unknown = targets - (old_texts.keys() & {r["dialogue_id"] for r in ev["dialogues"]})
+    if unknown:
+        raise SystemExit(f"未知或未绑定证据的 dialogue_id：{sorted(unknown)}")
     for d in pkg.get("dialogues") or []:
         did = d["dialogue_id"]
+        if did not in targets:
+            continue
         if did in overrides:
             d["text"] = overrides[did]
         d["status"] = "confirmed"
@@ -227,46 +364,24 @@ def cmd_confirm_dialogues(args: argparse.Namespace) -> int:
         for did, new_t in overrides.items():
             old_t = old_texts.get(did)
             if old_t and old_t != new_t:
-                txt = txt.replace(f"（{did}）：“{old_t}”", f"（{did}）：“{new_t}”").replace(f'（{did}）:"{old_t}"', f'（{did}）:"{new_t}"')
+                marker = rf'([（(]{re.escape(did)}[）)]\s*[：:]\s*["“「『]?){re.escape(old_t)}'
+                txt = re.sub(marker, lambda match: match[1] + new_t, txt)
         p["text"] = txt
     nar_by_id = {d["dialogue_id"]: d for d in pkg.get("dialogues") or []}
-    confirmed_ids: list[str] = []
-    for row in ev.get("dialogues") or []:
-        did = row["dialogue_id"]
-        if did in overrides:
-            row["text"] = overrides[did]
-            orig = row.get("origin") or {}
-            if orig.get("kind") == "source_reproduction":
-                row["origin"] = {
-                    "kind": "authorized_revision",
-                    "reference": args.reference,
-                    "scope": f"{did} 用户校正原声争议字词",
-                    "author": args.reviewer,
-                    "purpose": "校正 ASR 同音误识别或确认定稿台词",
-                    "revision": str(pkg.get("revision") or "R01"),
-                }
-        spk = row.get("speaker_id") or (nar_by_id.get(did) or {}).get("speaker_id")
-        row["speaker_id"] = spk
+    for did in sorted(targets):
+        d = nar_by_id[did]
+        row = _sync_dialogue(ev, d, pkg["revision"], reference=args.reference, author=args.reviewer)
         row["speaker_status"] = "verified"
-        if (row.get("origin") or {}).get("kind") == "source_reproduction" or not row.get("verification"):
-            row["verification"] = {
-                "scope": "dialogue",
-                "dialogue_id": did,
-                "text": row["text"],
-                "speaker_id": spk,
-                "method": "user_confirmation",
-                "reviewer": args.reviewer,
-                "reference": args.reference,
-            }
-        confirmed_ids.append(did)
+        row["verification"] = {"scope": "dialogue", "dialogue_id": did, "text": d["text"],
+                               "speaker_id": d["speaker_id"], "method": "user_confirmation",
+                               "reviewer": args.reviewer, "reference": args.reference}
     if args.clear_open_questions:
         pkg["open_questions"] = []
         ev.pop("open_items", None)
-    _save_json(ev_path, ev)
-    sha = _sha256(ev_path)
-    pkg["dialogue_evidence_sha256"] = sha
-    _save_json(pkg_path, pkg)
-    print(json.dumps({"confirmed_count": len(confirmed_ids), "dialogue_evidence": ev_rel, "sha256": sha}, ensure_ascii=False))
+    validate_dialogue_review(ev, project)
+    _save_bound(project, pkg_path, pkg, ev)
+    print(json.dumps({"confirmed_count": len(targets), "dialogue_evidence": ev_rel,
+                      "sha256": pkg["dialogue_evidence_sha256"]}, ensure_ascii=False))
     return 0
 
 
@@ -277,10 +392,13 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
     pkg = _load_json(pkg_path)
     rev = str(pkg.get("revision") or "R01")
     existing_ev = pkg.get("dialogue_evidence_path")
-    if isinstance(existing_ev, str) and (project / existing_ev).is_file():
-        pkg["dialogue_evidence_sha256"] = _sha256(project / existing_ev)
-        _save_json(pkg_path, pkg)
+    if existing_ev:
+        with project_lock(project):
+            pkg = _load_json(pkg_path)
+            _editable(project, pkg_path, pkg)
+            _sync_bound(project, pkg_path, pkg)
     else:
+        _editable(project, pkg_path, pkg)
         ev_cmd = [
             sys.executable, str(REPO / "scripts/visual_stage_cli.py"),
             "init-dialogue-evidence", "--project", str(project), "--narrative", pkg_rel,
@@ -370,7 +488,9 @@ def main(argv: list[str] | None = None) -> int:
     p5.add_argument("--reference", required=True, help="用户确认对白与说话人的对话依据")
     p5.add_argument("--reviewer", default="用户")
     p5.add_argument("--set-text", action="append", help="可选：校正争议句，格式 DLG-005B=新台词")
-    p5.add_argument("--clear-open-questions", action="store_true", default=True)
+    p5.add_argument("--dialogue-id", action="append")
+    p5.add_argument("--all-dialogues", action="store_true")
+    p5.add_argument("--clear-open-questions", action="store_true")
     p5.set_defaults(func=cmd_confirm_dialogues)
 
     args = ap.parse_args(argv)

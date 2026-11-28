@@ -362,3 +362,103 @@ def test_authorship_is_not_product_fact_verification(tmp_path):
     assert 'DLG-NEW' in report['unresolved_ids']
     assert report['verification'] == 'source_consistency_only'
     assert 'product claims' in report['limits']
+
+
+def test_narrative_clone_confirm_and_resume_preserve_bound_evidence(tmp_path, capsys):
+    from scripts import narrative_package as cli
+    from scripts.core.io import read_json
+
+    evidence = fixture(tmp_path, isolated=False)
+    evidence["open_items"] = ["产品露出待定", "DLG-01 说话人待确认"]
+    pkg = bind(tmp_path, evidence)
+    pkg.update(status="confirmed", open_questions=["产品露出待定"])
+    source = tmp_path / "R01.json"
+    write_json(source, pkg)
+    base_bytes = (source.read_bytes(), (tmp_path / "review.json").read_bytes())
+    init = ["init", "--project", str(tmp_path), "--revision", "R02",
+            "--output", "R02.json", "--from-package", "R01.json"]
+    assert cli.main(init) == 0
+    path = tmp_path / "R02.json"
+    ev_path = tmp_path / read_json(path)["dialogue_evidence_path"]
+    assert read_json(ev_path) == {**evidence, "revision": "R02"}
+    confirm = ["confirm-dialogues", "--project", str(tmp_path), "--package", path.name,
+               "--reference", "chat-message-42"]
+    before = (path.read_bytes(), ev_path.read_bytes())
+    for flags in ([], ["--dialogue-id", "DLG-MISSING"], ["--set-text", "DLG-MISSING=新句"]):
+        with pytest.raises(SystemExit):
+            cli.main(confirm + flags)
+        assert (path.read_bytes(), ev_path.read_bytes()) == before
+    assert cli.main(confirm + ["--set-text", "DLG-01=原句校正。", "--dialogue-id", "DLG-NEW"]) == 0
+    rows = read_json(ev_path)["dialogues"]
+    first = rows[0]
+    assert first["origin"]["kind"] == "authorized_revision"
+    assert first["editorial_proposal"]["original_text"] == "甲句。"
+    assert first["verification"]["text"] == "原句校正。"
+    assert rows[2] == evidence["dialogues"][2]
+    current = read_json(path)
+    assert current["dialogues"][2] == pkg["dialogues"][2]
+    assert current["open_questions"] == pkg["open_questions"]
+    assert "产品露出待定" in read_json(ev_path)["open_items"]
+    story_sources.validate_body_dialogues(current)
+    assert check(tmp_path, read_json(ev_path))["source_fidelity_checked"]
+
+    # Preserve the independently confirmed source line through put and review;
+    # change the other source line and introduce an authored addition.
+    paragraph = {"paragraph_id": "STP-01", "text": current["story_paragraphs"][0]["text"].replace("乙句。", "新乙句。")
+                 + '\n主角（DLG-END）：“尾句。”', "dialogues": [
+                     {**current["dialogues"][2], "text": "新乙句。", "source_ref": "chat-edit-43"},
+                     {"dialogue_id": "DLG-END", "speaker_id": "CHR-A", "text": "尾句。"}]}
+    write_json(tmp_path / "p.json", paragraph)
+    assert cli.main(["put-paragraph", "--project", str(tmp_path), "--package", path.name,
+                     "--input", str(tmp_path / "p.json")]) == 0
+    updated = read_json(ev_path)
+    assert updated["sources"] == evidence["sources"]
+    assert updated["dialogues"][0] == first
+    assert updated["dialogues"][2]["origin"]["kind"] == "authorized_revision"
+    assert updated["dialogues"][3]["origin"]["kind"] == "authored_addition"
+    assert check(tmp_path, updated)["source_fidelity_checked"]
+    assert cli.main(confirm + ["--all-dialogues", "--clear-open-questions"]) == 0
+    assert read_json(path)["open_questions"] == []
+    assert not read_json(ev_path).get("open_items")
+    assert cli.main(["submit-chat-review", "--project", str(tmp_path), "--package", path.name]) == 0
+    assert read_json(path)["dialogue_evidence_sha256"] == artifacts.digest(ev_path)
+    before = (path.read_bytes(), ev_path.read_bytes())
+    capsys.readouterr()
+    assert cli.main(init) == 0
+    import json
+    result = json.loads(capsys.readouterr().out)
+    assert result["already_exists"] and result["dialogue_count"] == 4 and "put-paragraph" in result["next_command"]
+    assert (path.read_bytes(), ev_path.read_bytes()) == before
+    assert (source.read_bytes(), (tmp_path / "review.json").read_bytes()) == base_bytes
+
+
+def test_submit_syncs_retained_and_rewritten_source_lines(tmp_path):
+    from scripts import narrative_package as cli
+    from scripts.core.io import read_json
+
+    ev = fixture(tmp_path, isolated=False)
+    ev["dialogues"].pop(1)
+    for row in ev["dialogues"]:
+        row["speaker_status"] = "verified"
+        row["verification"] = {**{k: row[k] for k in ("dialogue_id", "text", "speaker_id")},
+                               "scope": "dialogue", "method": "human_listening", "reviewer": "reader",
+                               "reference": "original-listening-receipt"}
+    pkg = bind(tmp_path, ev)
+    pkg["status"] = "confirmed"
+    write_json(tmp_path / "old.json", pkg)
+    args = ["--project", str(tmp_path)]
+    assert cli.main(["init", *args, "--revision", "R02", "--output", "new.json", "--from-package", "old.json"]) == 0
+    path = tmp_path / "new.json"
+    revision = read_json(path)
+    revision["dialogues"][1].update(text="改成这一句。", source_ref="edit-request-5")
+    revision["story_paragraphs"][0]["text"] = revision["story_paragraphs"][0]["text"].replace("乙句。", "改成这一句。")
+    revision["open_questions"] = []
+    write_json(path, revision)
+    assert cli.main(["submit-chat-review", *args, "--package", path.name]) == 0
+    retained, edited = read_json(tmp_path / revision["dialogue_evidence_path"])["dialogues"]
+    assert retained == {**ev["dialogues"][0], "source_paragraph_id": "STP-01"}
+    assert edited["origin"]["kind"] == "authorized_revision"
+    assert edited["origin"]["reference"] == "edit-request-5" and "verification" not in edited
+    with pytest.raises(SystemExit, match="已确认"):
+        cli.main(["confirm-dialogues", *args, "--package", "old.json", "--all-dialogues", "--reference", "message-6"])
+    assert read_json(tmp_path / "review.json") == ev

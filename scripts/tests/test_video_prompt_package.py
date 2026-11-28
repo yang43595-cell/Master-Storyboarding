@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 LIVE_PROJECT = Path("/Users/liuyang/Desktop/公主护肤日_流程实测_20261126")
@@ -124,7 +127,7 @@ def test_live_project_outline_if_present() -> None:
     assert data["scenes"][0]["total_seconds"] > 0
 
 
-def test_put_segment_validates_audio_durations_and_required_visuals(tmp_path: Path, monkeypatch) -> None:
+def test_put_segment_validates_audio_durations_and_required_visuals(tmp_path: Path, monkeypatch, capsys) -> None:
     sys.path.insert(0, str(REPO / "scripts"))
     import argparse
     import video_prompt_package as vpp
@@ -176,20 +179,37 @@ def test_put_segment_validates_audio_durations_and_required_visuals(tmp_path: Pa
         min_duration=4, max_duration=30,
     ))
     seg_in = proj / "seg01.json"
-    seg_in.write_text(json.dumps({
-        "segment_id": "SEG-01",
-        "title": "开场",
-        "source_shots": ["S01-001"],
-        "duration_seconds": 6,
-        "materials": [],
-        "prompt": "竖屏近景，公主接过手镜。\n粉金手镜镜面清晰映出公主正脸\n无背景音乐，不叠加任何字幕。",
-    }, ensure_ascii=False), encoding="utf-8")
+    card = (REPO / "skills/voiceover-to-video-script/SKILL.md").read_text()
+    sample = json.loads(re.search(r"```json\s*(\{.*?\})\s*```", card, re.S)[1])
+    assert "早上好呀。" in sample["prompt"]
+    seg_in.write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
     assert vpp.cmd_put_segment(argparse.Namespace(
         project=str(proj), package="06_视频/R07.json", input=str(seg_in),
     )) == 0
     saved = json.loads((proj / "06_视频/R07.json").read_text(encoding="utf-8"))
     assert saved["scope"]["type"] == "full_local_authored"
     assert saved["generation_segments"][0]["source_audio"][0]["dialogue"][0]["text"] == "早上好呀。"
+
+    path = proj / "06_视频/R07.json"
+    original = path.read_bytes()
+    capsys.readouterr()
+    assert vpp.main(["init", "--project", str(proj), "--revision", "R07", "--output", "06_视频/R07.json",
+                     "--capability-evidence", "missing.json", "--from-package", "missing.json"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["already_exists"] and resumed["segment_count"] == 1 and resumed["unwritten_shot_ids"] == []
+    assert "status" in resumed["next_command"]
+    assert path.read_bytes() == original
+    for replacement in ("她挥手。", "手镜包装上印着“早上好呀。”"):
+        wrong = {**sample, "prompt": sample["prompt"].replace('轻声说：“早上好呀。”', replacement)}
+        seg_in.write_text(json.dumps(wrong))
+        with pytest.raises(SystemExit, match="正文缺少.*早上好呀"):
+            vpp.cmd_put_segment(argparse.Namespace(project=str(proj), package="06_视频/R07.json", input=str(seg_in)))
+        assert path.read_bytes() == original
+    part = {**shot["audio"]["dialogue"][0], "text": "好呀。", "source_shot_id": "S01-001"}
+    seg_in.write_text(json.dumps({**sample, "prompt": sample["prompt"].replace("早上好呀。", "好 呀!"),
+                                  "source_audio": [part]}))
+    assert vpp.cmd_put_segment(argparse.Namespace(project=str(proj), package="06_视频/R07.json", input=str(seg_in))) == 0
+    assert json.loads(path.read_text())["generation_segments"][0]["source_audio"] == [part]
 
 
 def test_creative_linked_v2_readback_marks_canvas_complete(tmp_path: Path) -> None:
@@ -443,3 +463,42 @@ def test_supplement_shot_scope_gate_and_director_show_scene_and_verify_only_flag
     assert sliced["scenes"][0]["scene_id"] == "S02"
     assert len(sliced["available_scenes"]) == 2
     assert sliced["director_rules"] == {"tone": "warm"}
+
+@pytest.mark.parametrize("modern_binding", [True, False])
+@pytest.mark.parametrize("modern_source", [True, False])
+def test_video_init_collects_only_existing_external_source_directories(tmp_path, monkeypatch, modern_binding, modern_source):
+    from scripts import video_prompt_package as cli
+    from scripts.core.io import write_json
+
+    project = tmp_path / "project"
+    outside = tmp_path / "external" / "source.json"
+    write_json(outside, {})
+    write_json(project / "cap.json", {})
+    key, field = ("sources", "evidence_path") if modern_source else ("source_files", "path")
+    write_json(project / "review.json", {key: [{field: str(outside)}, {field: "../external/source.json"},
+                                               {field: "cap.json"}, {field: "../missing/raw.json"}]})
+    narrative = {"dialogue_evidence": {"path": "review.json"}}
+    if modern_binding:
+        narrative.update(dialogue_evidence_path=str(project / "review.json"), dialogue_evidence={"path": "unused.json"})
+    monkeypatch.setattr(cli, "_context", lambda p: {"dir_entry": {"revision": "R01", "artifact_id": "dir",
+        "path": "board.json", "checksum": "abc"}, "narrative": narrative, "kickoff": {}, "manifest": {},
+        "shot_by_id": {}, "shot_scene": {}, "shots_ordered": []})
+    assert cli.main(["init", "--project", str(project), "--revision", "R01", "--output", "video.json",
+                     "--capability-evidence", "cap.json"]) == 0
+    assert json.loads((project / "video.json").read_text())["input_roots"] == [str(outside.parent)]
+
+
+def test_dialogue_body_coverage_preserves_order_and_excludes_silent_text():
+    from scripts.core.prompt_body import dialogue_body_issues
+    audio = [{"shot_id": "A", "dialogue": [{"text": "“早上，好呀！”"}, {"text": "仅显示", "presentation": "ON_SCREEN_TEXT"}]},
+             {"shot_id": "B", "dialogue": [{"text": "Hello!"}]}]
+    assert not dialogue_body_issues("她说：“早上。”切近景，她接着说：“好呀！”画外音：Hello.", audio, ["A", "B"])
+    assert dialogue_body_issues("旁白：Hello. 她说：“早上好呀。”", audio, ["A", "B"])
+    assert dialogue_body_issues("她说：“早上好呀。”手机屏幕上显示“Hello!”", audio, ["A", "B"])
+    assert dialogue_body_issues("瓶身印着台词：早上好呀。旁白：Hello.", audio, ["A", "B"])
+    assert not dialogue_body_issues("她轻声说早上好呀。旁白（公主）：Hello.", audio, ["A", "B"])
+    price = [{"shot_id": "A", "dialogue": [{"text": "19.9元"}]}]
+    assert dialogue_body_issues("她说：“199元。”", price, ["A"])
+    greeting = [{"shot_id": "A", "dialogue": [{"text": "早上好呀。"}]}]
+    for silent in ("她全程沉默，拿起一本《早上好呀》。", "她低声说：“没有早上好呀这句话。”"):
+        assert dialogue_body_issues(silent, greeting, ["A"])
