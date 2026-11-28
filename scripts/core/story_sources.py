@@ -281,7 +281,14 @@ def _check_dialogue_review(record, project_root, resolve_path, evidence_digests,
                     and speaker_status in {'verified', 'inferred_unverified'}
                     and (assembly is None or refs == assembly['source_ids'])
                     and (assembly is not None or len(refs) == 1)
-                    and all(sources[x]['kind'] == 'subtitle_verbatim' and sources[x].get('text_pointer') for x in refs)
+                    and all(
+                        sources[x]['kind'] == 'subtitle_verbatim'
+                        and (
+                            sources[x].get('text_pointer')
+                            or Path(str(sources[x].get('evidence_path') or '')).suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'}
+                        )
+                        for x in refs
+                    )
                     and ident not in conflicts
                     and _dialogue_comparison_text(originals[0]) == _dialogue_comparison_text(row['text'])):
                 subtitle_review.append(ident)

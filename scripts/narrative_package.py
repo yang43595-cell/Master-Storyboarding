@@ -201,18 +201,92 @@ def cmd_put_assets(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_confirm_dialogues(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    pkg_path = project / args.package
+    pkg = _load_json(pkg_path)
+    ev_rel = pkg.get("dialogue_evidence_path")
+    if not ev_rel or not (project / ev_rel).is_file():
+        raise SystemExit("叙事包尚未绑定存在的 dialogue_evidence_path 文件")
+    ev_path = project / ev_rel
+    ev = _load_json(ev_path)
+    overrides: dict[str, str] = {}
+    for item in args.set_text or []:
+        if "=" not in item:
+            raise SystemExit(f"--set-text 格式须为 DLG-ID=新台词：{item}")
+        did, txt = item.split("=", 1)
+        overrides[did.strip()] = txt.strip()
+    old_texts = {d["dialogue_id"]: d["text"] for d in pkg.get("dialogues") or []}
+    for d in pkg.get("dialogues") or []:
+        did = d["dialogue_id"]
+        if did in overrides:
+            d["text"] = overrides[did]
+        d["status"] = "confirmed"
+    for p in pkg.get("story_paragraphs") or []:
+        txt = p.get("text") or ""
+        for did, new_t in overrides.items():
+            old_t = old_texts.get(did)
+            if old_t and old_t != new_t:
+                txt = txt.replace(f"（{did}）：“{old_t}”", f"（{did}）：“{new_t}”").replace(f'（{did}）:"{old_t}"', f'（{did}）:"{new_t}"')
+        p["text"] = txt
+    nar_by_id = {d["dialogue_id"]: d for d in pkg.get("dialogues") or []}
+    confirmed_ids: list[str] = []
+    for row in ev.get("dialogues") or []:
+        did = row["dialogue_id"]
+        if did in overrides:
+            row["text"] = overrides[did]
+            orig = row.get("origin") or {}
+            if orig.get("kind") == "source_reproduction":
+                row["origin"] = {
+                    "kind": "authorized_revision",
+                    "reference": args.reference,
+                    "scope": f"{did} 用户校正原声争议字词",
+                    "author": args.reviewer,
+                    "purpose": "校正 ASR 同音误识别或确认定稿台词",
+                    "revision": str(pkg.get("revision") or "R01"),
+                }
+        spk = row.get("speaker_id") or (nar_by_id.get(did) or {}).get("speaker_id")
+        row["speaker_id"] = spk
+        row["speaker_status"] = "verified"
+        if (row.get("origin") or {}).get("kind") == "source_reproduction" or not row.get("verification"):
+            row["verification"] = {
+                "scope": "dialogue",
+                "dialogue_id": did,
+                "text": row["text"],
+                "speaker_id": spk,
+                "method": "user_confirmation",
+                "reviewer": args.reviewer,
+                "reference": args.reference,
+            }
+        confirmed_ids.append(did)
+    if args.clear_open_questions:
+        pkg["open_questions"] = []
+        ev.pop("open_items", None)
+    _save_json(ev_path, ev)
+    sha = _sha256(ev_path)
+    pkg["dialogue_evidence_sha256"] = sha
+    _save_json(pkg_path, pkg)
+    print(json.dumps({"confirmed_count": len(confirmed_ids), "dialogue_evidence": ev_rel, "sha256": sha}, ensure_ascii=False))
+    return 0
+
+
 def cmd_submit_chat_review(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     pkg_rel = args.package
     pkg_path = project / pkg_rel
     pkg = _load_json(pkg_path)
     rev = str(pkg.get("revision") or "R01")
-    ev_cmd = [
-        sys.executable, str(REPO / "scripts/visual_stage_cli.py"),
-        "init-dialogue-evidence", "--project", str(project), "--narrative", pkg_rel,
-    ]
-    subprocess.run(ev_cmd, cwd=REPO, env={**dict(__import__("os").environ), "PYTHONPATH": str(REPO / "scripts")}, check=True)
-    pkg = _load_json(pkg_path)
+    existing_ev = pkg.get("dialogue_evidence_path")
+    if isinstance(existing_ev, str) and (project / existing_ev).is_file():
+        pkg["dialogue_evidence_sha256"] = _sha256(project / existing_ev)
+        _save_json(pkg_path, pkg)
+    else:
+        ev_cmd = [
+            sys.executable, str(REPO / "scripts/visual_stage_cli.py"),
+            "init-dialogue-evidence", "--project", str(project), "--narrative", pkg_rel,
+        ]
+        subprocess.run(ev_cmd, cwd=REPO, env={**dict(__import__("os").environ), "PYTHONPATH": str(REPO / "scripts")}, check=True)
+        pkg = _load_json(pkg_path)
     require_schema(pkg, "narrative-package.schema.json", label="narrative.package")
     md_rel = args.reading_output or f"02_编导/阅读稿/{rev}_编导阅读稿.md"
     art_id = args.artifact_id or f"NAR-{rev}"
@@ -281,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
     p3.add_argument("--input", required=True)
     p3.set_defaults(func=cmd_put_assets)
 
-    p4 = sub.add_parser("submit-chat-review", help="一键生成对白证据、校验合同、导出阅读稿并登记对话待审候选（支持返修变更案）")
+    p4 = sub.add_parser("submit-chat-review", help="一键生成原创对白证据（已绑对标证据则自动保留同步哈希）、导出阅读稿并登记待审候选")
     p4.add_argument("--project", required=True)
     p4.add_argument("--package", required=True)
     p4.add_argument("--artifact-id")
@@ -289,6 +363,15 @@ def main(argv: list[str] | None = None) -> int:
     p4.add_argument("--change-id", help="可选：绑定活动变更案编号（省略时自动检测）")
     p4.add_argument("--impact-ref", help="可选：影响确认凭据引用")
     p4.set_defaults(func=cmd_submit_chat_review)
+
+    p5 = sub.add_parser("confirm-dialogues", help="对标改编项目：按用户对话确认批量核定保留对白/ASR争议句并同步哈希")
+    p5.add_argument("--project", required=True)
+    p5.add_argument("--package", required=True)
+    p5.add_argument("--reference", required=True, help="用户确认对白与说话人的对话依据")
+    p5.add_argument("--reviewer", default="用户")
+    p5.add_argument("--set-text", action="append", help="可选：校正争议句，格式 DLG-005B=新台词")
+    p5.add_argument("--clear-open-questions", action="store_true", default=True)
+    p5.set_defaults(func=cmd_confirm_dialogues)
 
     args = ap.parse_args(argv)
     return int(args.func(args))

@@ -29,7 +29,8 @@ description: 从需求、素材、口播或既有脚本形成可确认的短视�
    - 批量写资产需求（人类角色传 `character_output_kind: "人物单图"|"人物1x4"` 与 `board_output_id` 自动补齐 `entity_id` 与 `wardrobe_states`）：
      `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py put-assets --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --input /tmp/assets.json`
 4. **一键绑定对白证据、校验并提交对话交审**：
-   `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py submit-chat-review --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json`
+   - 若为对标改编且已绑定 `dialogue_evidence_path`（如原片字幕/ASR对白审核记录），`submit-chat-review` 会自动保留原证据不覆盖；收到用户对保留对白/争议句的对话确认后，先跑 `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py confirm-dialogues --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --reference "<用户确认依据>" [--set-text "DLG-xx=校正后台词"]` 一键写入核定记录。
+   - 提交对话交审：`PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py submit-chat-review --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json`
    （交稿时用对应通道的 prepare 登记准确候选与阅读稿；用户确认“全部通过”后，运行该命令输出的 `confirm-script-in-chat` 命令正式采用。）
 
 ## 三、职责边界与特殊分支备查（常规执行免读）
