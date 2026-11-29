@@ -7,51 +7,43 @@ import json
 import math
 import shlex
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
-from typing import Any
 
-if __package__:
-    from .core.artifacts import digest, load_manifest
-    from .core.asset_refs import resolve_final_images
-    from .core.io import project_lock, read_json, write_json
-    from .core.redframe_draft_ui import _aliases
-    from .core.product_reference_pack import resolve_product_pack
-    from .core.project_kickoff import load_kickoff
-    from .core.prompt_body import submitted_body_issues
-    from .core.recreation_segments import PLAN, PROMPTS, segment_reference_keys
-    from .core.redframe_recreation import recreation_groups
-    from .core.stage_guidance import build_stage_guidance
-else:
-    from core.artifacts import digest, load_manifest
-    from core.asset_refs import resolve_final_images
-    from core.io import project_lock, read_json, write_json
-    from core.redframe_draft_ui import _aliases
-    from core.product_reference_pack import resolve_product_pack
-    from core.project_kickoff import load_kickoff
-    from core.prompt_body import submitted_body_issues
-    from core.recreation_segments import PLAN, PROMPTS, segment_reference_keys
-    from core.redframe_recreation import recreation_groups
-    from core.stage_guidance import build_stage_guidance
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.core.artifacts import digest
+from scripts.core.asset_refs import resolve_final_images
+from scripts.core.io import project_lock, read_json, write_json
+from scripts.core.product_reference_pack import resolve_product_pack
+from scripts.core.project_kickoff import load_kickoff
+from scripts.core.recreation_segments import (
+    PLAN, PROMPTS, checked_file, product_inputs, prompt_narrative_issue, require_action_chain,
+    require_recreation_body, require_segment_action, segment_basis, segment_reference_keys, validate_prompt_sources,
+)
+from scripts.core.redframe_recreation import current_recreation_narrative, recreation_groups
+from scripts.core.draft_delivery import draft_delivery_lock, load_draft_receipt
+from scripts.core.stage_guidance import build_stage_guidance
+
+GROUPS = "06_视频/红帧分组稿_1比1.json"
 
 
-def _current_narrative(project: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    manifest = load_manifest(project)
-    hits = [e for e in manifest.get("artifacts", []) if e.get("logical_id") == "narrative.package" and e.get("status") == "current"]
-    if len(hits) != 1:
-        raise SystemExit("缺少唯一当前正式采用的 narrative.package")
-    entry = hits[0]
-    nar_path = project / str(entry["path_or_url"])
-    return entry, read_json(nar_path)
+def _inside(project, relative):
+    path = (project / relative).resolve()
+    if not path.is_relative_to(project):
+        raise ValueError(f"路径越出项目：{relative}")
+    return path
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    entry, nar = _current_narrative(project)
+    entry, nar = current_recreation_narrative(project)
     kickoff = load_kickoff(project) or {}
     pack = resolve_product_pack(kickoff["product"]) if isinstance(kickoff.get("product"), dict) and kickoff["product"].get("mode") != "none" else None
-    plan_path = project / PLAN
-    prompt_path = project / PROMPTS
-    group_path = project / (args.groups or "06_视频/红帧分组稿_1比1.json")
+    plan_path = _inside(project, PLAN)
+    prompt_path = _inside(project, PROMPTS)
+    group_path = _inside(project, args.groups or GROUPS)
     plan_segs = [s["id"] for s in (read_json(plan_path).get("segments") or [])] if plan_path.is_file() else []
     written_segs = [s["id"] for s in (read_json(prompt_path).get("segments") or [])] if prompt_path.is_file() else []
     print(json.dumps({
@@ -72,36 +64,38 @@ def cmd_outline(args: argparse.Namespace) -> int:
 
 def cmd_sync_plan(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    entry, _ = _current_narrative(project)
-    plan_path = project / (args.plan or PLAN)
+    entry, _ = current_recreation_narrative(project)
+    plan_path = _inside(project, args.plan or PLAN)
     if not plan_path.is_file():
-        raise SystemExit(f"未找到复刻分段文件：{plan_path.relative_to(project)}")
-    with project_lock(project):
-        plan = read_json(plan_path)
-        plan["narrative_id"] = entry["artifact_id"]
-        plan["narrative_sha256"] = entry["checksum"]
-        refs = plan.get("references") or {}
-        bindings = [
-            f"{v['asset_id']}@{v['output_id']}"
-            for v in refs.values()
-            if isinstance(v, dict) and v.get("asset_id") and v.get("output_id")
-        ]
-        resolved = resolve_final_images(project, sorted(set(bindings))) if bindings else {}
-        updated_refs = 0
-        for key, val in refs.items():
-            if not isinstance(val, dict):
-                continue
-            if val.get("asset_id") and val.get("output_id"):
-                b = f"{val['asset_id']}@{val['output_id']}"
-                if b in resolved:
-                    rel_p = Path(resolved[b]["path"]).resolve().relative_to(project).as_posix()
-                    val["path"] = rel_p
-                    val["sha256"] = resolved[b]["sha256"]
-                    updated_refs += 1
-            elif val.get("path") and (project / val["path"]).is_file():
-                val["sha256"] = digest(project / val["path"])
-                updated_refs += 1
-        write_json(plan_path, plan)
+        raise ValueError(f"未找到复刻分段文件：{plan_path.relative_to(project)}")
+    plan = read_json(plan_path)
+    plan["narrative_id"] = entry["artifact_id"]
+    plan["narrative_sha256"] = entry["checksum"]
+    refs = plan.get("references") or {}
+    bindings = [
+        f"{v['asset_id']}@{v['output_id']}"
+        for v in refs.values()
+        if isinstance(v, dict) and v.get("asset_id") and v.get("output_id")
+    ]
+    resolved = resolve_final_images(project, sorted(set(bindings))) if bindings else {}
+    updated_refs = 0
+    for key, val in refs.items():
+        if not isinstance(val, dict) or bool(val.get("asset_id")) != bool(val.get("output_id")):
+            raise ValueError(f"参考项或资产绑定不完整：{key}")
+        if val.get("asset_id") and val.get("output_id"):
+            b = f"{val['asset_id']}@{val['output_id']}"
+            if b not in resolved:
+                raise ValueError(f"资产未确认：{b}")
+            val["path"] = Path(resolved[b]["path"]).resolve().relative_to(project).as_posix()
+            val["sha256"] = resolved[b]["sha256"]
+            if digest(project / val["path"]) != val["sha256"]:
+                raise ValueError(f"已确认资产字节变化：{b}")
+        else:
+            val["sha256"] = digest(_inside(project, val["path"]))
+        updated_refs += 1
+    for seg in plan["segments"]:
+        require_action_chain(seg, plan)
+    write_json(plan_path, plan)
     print(json.dumps({
         "synced_plan": plan_path.relative_to(project).as_posix(),
         "plan_sha256": digest(plan_path),
@@ -113,10 +107,10 @@ def cmd_sync_plan(args: argparse.Namespace) -> int:
 
 def cmd_put_prompt(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    entry, nar = _current_narrative(project)
-    plan_path = project / PLAN
+    entry, nar = current_recreation_narrative(project)
+    plan_path = _inside(project, PLAN)
     if not plan_path.is_file():
-        raise SystemExit("请先准备并运行 sync-plan 生成 01_原始资料/复刻分段.json")
+        raise ValueError("请先准备并运行 sync-plan 生成 01_原始资料/复刻分段.json")
     plan = read_json(plan_path)
     plan_sha = digest(plan_path)
     segs_by_id = {s["id"]: s for s in plan.get("segments") or []}
@@ -124,109 +118,131 @@ def cmd_put_prompt(args: argparse.Namespace) -> int:
 
     raw_in = json.loads(Path(args.input).read_text(encoding="utf-8"))
     items = raw_in if isinstance(raw_in, list) else [raw_in]
-    validated: list[dict[str, str]] = []
+    if plan.get("narrative_id") != entry["artifact_id"] or plan.get("narrative_sha256") != entry["checksum"]:
+        raise ValueError("复刻分段与当前编导稿不符，请先核对并 sync-plan")
+    if len(segs_by_id) != len(plan["segments"]) or not items:
+        raise ValueError("分段编号重复或输入为空")
+    ordered_lines = [did for seg in plan["segments"] for did in seg["dialogue_ids"]]
+    if ordered_lines != list(dlg_by_id):
+        raise ValueError("分段对白编号须按原序覆盖编导稿")
+    updated = {}
+    hashes = {}
+    product = (load_kickoff(project) or {}).get("product")
+    product_pack = resolve_product_pack(product) if product and product["mode"] != "none" else None
     for item in items:
-        sid = str(item.get("id") or item.get("segment_id") or "").strip()
-        prompt = str(item.get("prompt") or "").strip()
-        if sid not in segs_by_id:
-            raise SystemExit(f"未知复刻段 ID：{sid}")
-        if "### 素材职责" not in prompt:
-            raise SystemExit(f"{sid} 提示词开头须包含 `### 素材职责` 逐一写清每张参考图/视频用途")
-        errs = submitted_body_issues(prompt)
-        if errs:
-            raise SystemExit(f"{sid} 正文未过门禁：{'；'.join(errs)}")
+        if not isinstance(item, dict):
+            raise ValueError("每段输入须为 id、prompt 对象")
+        sid = item.get("id") or item.get("segment_id")
+        if sid not in segs_by_id or sid in updated:
+            raise ValueError(f"未知或重复的复刻段 ID：{sid}")
         seg = segs_by_id[sid]
-        expected_keys = list(dict.fromkeys(segment_reference_keys(seg)))
-        aliases = _aliases(expected_keys)
-        found_tags = aliases.findall(prompt)
-        if prompt.count("@") != len(found_tags) or any("@" + k not in found_tags for k in expected_keys):
-            missing_k = [f"@{k}" for k in expected_keys if "@" + k not in found_tags]
-            raise SystemExit(f"{sid} 引用标签不匹配：缺少 {missing_k} 或混入了本段未登记的 @ 引用")
-        last_idx = -1
-        for did in seg.get("dialogue_ids") or []:
-            d_txt = dlg_by_id[did]
-            pos = prompt.find(d_txt, last_idx + 1)
-            if pos < 0:
-                raise SystemExit(f"{sid} 未按原文和顺序完整保留对白 {did}：「{d_txt}」")
-            last_idx = pos
-        validated.append({"id": sid, "prompt": prompt})
+        keys = segment_reference_keys(seg)
+        for key in keys:
+            checked_file(project, plan["references"][key], hashes)
+        if seg["mode"] in {"product", "product-display"}:
+            product_inputs(project, product, plan, seg, hashes, product_pack)
+        prompt = item.get("prompt")
+        require_recreation_body(sid, prompt, keys, seg["dialogue_ids"], dlg_by_id)
+        require_segment_action(seg, plan, prompt)
+        updated[sid] = {"id": sid, "prompt": prompt, "segment_sha256": segment_basis(entry, plan, seg)}
 
-    prompt_path = project / PROMPTS
-    order = {s["id"]: i for i, s in enumerate(plan.get("segments") or [])}
-    with project_lock(project):
-        doc = read_json(prompt_path) if prompt_path.is_file() else {"segments": []}
-        existing = {r["id"]: r for r in (doc.get("segments") or []) if isinstance(r, dict) and r.get("id")}
-        for v in validated:
-            existing[v["id"]] = v
-        ordered_rows = [existing[k] for k in sorted(existing, key=lambda x: order.get(x, 10**6))]
-        out_doc = {
-            "narrative_id": entry["artifact_id"],
-            "narrative_sha256": entry["checksum"],
-            "plan_sha256": plan_sha,
-            "segments": ordered_rows,
-        }
-        write_json(prompt_path, out_doc)
+    prompt_path = _inside(project, PROMPTS)
+    doc = read_json(prompt_path) if prompt_path.is_file() else {}
+    existing = {}
+    if doc and not prompt_narrative_issue(doc, entry):
+        for row in doc["segments"]:
+            sid = row["id"]
+            if sid in existing:
+                raise ValueError(f"源稿段号重复：{sid}")
+            if sid in segs_by_id and (doc.get("plan_sha256") == plan_sha
+                    or row.get("segment_sha256") == segment_basis(entry, plan, segs_by_id[sid])):
+                existing[sid] = row
+    existing.update(updated)
+    ordered_rows = [existing[sid] for sid in segs_by_id if sid in existing]
+    write_json(prompt_path, {"narrative_id": entry["artifact_id"], "narrative_sha256": entry["checksum"],
+                             "plan_sha256": plan_sha, "segments": ordered_rows})
     remaining = [s for s in segs_by_id if s not in existing]
     print(json.dumps({
         "saved": PROMPTS.as_posix(),
-        "updated_segments": [v["id"] for v in validated],
+        "updated_segments": list(updated),
         "written_count": len(ordered_rows),
         "remaining_segments": remaining,
     }, ensure_ascii=False, indent=2))
     return 0
 
 
+def _group_windows(segments, fps):
+    """Keep cuts wherever possible, merging short shots only at existing boundaries."""
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 0 < fps <= 240:
+        raise ValueError("原片帧率无效")
+    ends = {len(segments): (0, None)}
+    for start in reversed(range(len(segments))):
+        for stop in range(start + 1, len(segments) + 1):
+            duration = (segments[stop - 1]["frames"][1] - segments[start]["frames"][0]) / fps
+            if duration > 30:
+                break
+            if duration >= 4 and stop in ends:
+                count = ends[stop][0] + 1
+                if start not in ends or count > ends[start][0]:
+                    ends[start] = (count, stop)
+    if not segments or 0 not in ends:
+        raise ValueError("现有切点无法组成 4–30 秒生成组，请核对分段帧界")
+    start = 0
+    while start < len(segments):
+        stop = ends[start][1]
+        yield segments[start:stop]
+        start = stop
+
+
 def cmd_build_groups(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    entry, _ = _current_narrative(project)
+    entry, narrative = current_recreation_narrative(project)
     kickoff = load_kickoff(project) or {}
     canvas = kickoff.get("canvas")
     if not isinstance(canvas, dict) or not canvas.get("target_url"):
-        raise SystemExit("项目尚未配置红帧画布地址，请先运行 stage_context_cli.py set-canvas")
-    plan_path = project / PLAN
-    prompt_path = project / PROMPTS
+        raise ValueError("项目尚未配置红帧画布地址，请先运行 stage_context_cli.py set-canvas")
+    plan_path = _inside(project, PLAN)
+    prompt_path = _inside(project, PROMPTS)
     if not plan_path.is_file() or not prompt_path.is_file():
-        raise SystemExit("请先完成 01_原始资料/复刻分段.json 与 06_视频/复刻视频提示词.json")
+        raise ValueError("请先完成 01_原始资料/复刻分段.json 与 06_视频/复刻视频提示词.json")
     plan = read_json(plan_path)
     prompt_doc = read_json(prompt_path)
     prompts_by_id = {r["id"]: r["prompt"] for r in (prompt_doc.get("segments") or [])}
     fps = plan["fps"]
     refs = plan["references"]
 
+    if issue := prompt_narrative_issue(prompt_doc, entry):
+        raise ValueError(issue)
+    if prompt_doc.get("plan_sha256") != digest(plan_path):
+        raise ValueError("源提示词的 plan_sha256 与当前分段不符")
+    validate_prompt_sources(prompt_doc, plan, narrative)
     groups = []
-    for seg in plan.get("segments") or []:
-        sid = seg["id"]
-        if sid not in prompts_by_id:
-            raise SystemExit(f"06_视频/复刻视频提示词.json 缺少分段正文：{sid}")
-        expected = list(dict.fromkeys(segment_reference_keys(seg)))
-        frames = list(seg["frames"])
-        duration = (frames[1] - frames[0]) / fps
-        materials = [
-            {
-                "reference": f"@{k}",
-                "path": refs[k]["path"],
-                "sha256": refs[k]["sha256"],
-                "role": refs[k]["role"],
-                "uses_by_source_segment": [sid],
-            }
-            for k in expected
-        ]
+    for rows in _group_windows(plan["segments"], fps):
+        ids = [seg["id"] for seg in rows]
+        sid = "+".join([ids[0], *(key.removeprefix("SEG-") for key in ids[1:])])
+        uses = {}
+        for seg in rows:
+            keys = list(dict.fromkeys(segment_reference_keys(seg)))
+            for key in keys:
+                uses.setdefault(key, []).append(seg["id"])
+        frames = [rows[0]["frames"][0], rows[-1]["frames"][1]]
         groups.append({
-            "id": sid,
-            "node_name": f"1:1复刻｜{sid}",
-            "source_segment_ids": [sid],
-            "source_frames": frames,
-            "reference_keys": expected,
-            "dialogue_ids": list(seg.get("dialogue_ids") or []),
-            "generate_duration_seconds": math.ceil(duration),
-            "materials": materials,
-            "prompt": prompts_by_id[sid],
+            "id": sid, "node_name": f"1:1复刻｜{sid}", "source_segment_ids": ids,
+            "source_frames": frames, "reference_keys": list(uses),
+            "dialogue_ids": [did for seg in rows for did in seg["dialogue_ids"]],
+            "generate_duration_seconds": math.ceil((frames[1] - frames[0]) / fps),
+            "materials": [{"reference": "@" + k, **{f: refs[k][f] for f in ("path", "sha256", "role")},
+                           "uses_by_source_segment": members} for k, members in uses.items()],
+            "prompt": "\n".join(prompts_by_id[key] for key in ids),
         })
 
-    out_rel = args.output or "06_视频/红帧分组稿_1比1.json"
-    out_path = project / out_rel
+    out_rel = args.output or GROUPS
+    out_path = _inside(project, out_rel)
+    inputs = [PLAN, PROMPTS, entry["path_or_url"], *(ref["path"] for ref in refs.values())]
+    if out_path in {_inside(project, path) for path in inputs}:
+        raise ValueError("分组稿输出不能覆盖上游输入")
     packet = {
-        "canvas": deepcopy_json(canvas),
+        "canvas": canvas,
         "fps": fps,
         "narrative_id": entry["artifact_id"],
         "narrative_revision": entry["revision"],
@@ -237,9 +253,17 @@ def cmd_build_groups(args: argparse.Namespace) -> int:
         "source_prompt_sha256": digest(prompt_path),
         "groups": groups,
     }
-    with project_lock(project):
-        write_json(out_path, packet)
-    verified, _ = recreation_groups(project, out_path)
+    with draft_delivery_lock(project), TemporaryDirectory(dir=project) as temp:
+        candidate = Path(temp) / "groups.json"
+        write_json(candidate, packet)
+        verified, _ = recreation_groups(project, candidate, for_write=True)
+        receipt = load_draft_receipt(project)
+        if out_path.is_file() and digest(out_path) != digest(candidate):
+            bound = [receipt.get(field) or {} for field in ("recreation", "recreation_pending")]
+            if any(state.get("group_path") == out_path.relative_to(project).as_posix() for state in bound):
+                raise ValueError("原分组稿已绑定画布回执，请用 --output 指定新版分组稿文件名")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        candidate.replace(out_path)
     print(json.dumps({
         "ok": True,
         "groups_path": out_rel,
@@ -249,10 +273,6 @@ def cmd_build_groups(args: argparse.Namespace) -> int:
                                     "--project", str(project), "--groups", str(out_rel)]),
     }, ensure_ascii=False, indent=2))
     return 0
-
-
-def deepcopy_json(obj: Any) -> Any:
-    return json.loads(json.dumps(obj, ensure_ascii=False))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -280,7 +300,14 @@ def main(argv: list[str] | None = None) -> int:
     p3.set_defaults(func=cmd_build_groups)
 
     args = ap.parse_args(argv)
-    return int(args.func(args))
+    try:
+        if args.cmd == "outline":
+            return args.func(args)
+        with project_lock(Path(args.project).resolve()):
+            return args.func(args)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

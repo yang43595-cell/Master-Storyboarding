@@ -117,6 +117,7 @@ BRANCH_A_MODULES = frozenset({
     "core.redframe_creative",
 })
 BRANCH_B_MODULES = frozenset({
+    "recreation_package",
     "prepare_depth_clips",
     "return_director_segment",
     "core.recreation_assets",

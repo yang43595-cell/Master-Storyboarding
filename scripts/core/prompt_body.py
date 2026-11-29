@@ -137,6 +137,13 @@ def dialogue_body_issues(body, audio, shot_ids):
     return issues
 
 
+def reference_aliases(keys):
+    names = sorted(keys, key=len, reverse=True)
+    patterns = [re.escape("@" + key) + (r"(?![A-Za-z0-9_-])" if re.search(r"[A-Za-z0-9_-]$", key) else "")
+                for key in names]
+    return re.compile("|".join(patterns) or r"(?!)")
+
+
 def submitted_body_issues(body: str) -> list[str]:
     """Check one actual generated-prompt body at adoption and delivery."""
     if not body.strip():

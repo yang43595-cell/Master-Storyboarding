@@ -13,6 +13,11 @@ def test_recreation_group_keeps_both_motion_inputs_without_director(tmp_path):
         {'id': 'SEG-02', 'frames': [90, 180], 'motion': '刷涂', 'appearance': ['女主'],
          'dialogue_ids': ['DLG-02']},
     ], 'references': {}}
+    for seg, mode in zip(plan['segments'], ['depth', 'product'], strict=True):
+        seg.update(mode=mode, causal_action_chain=[{'action': seg['motion'], 'observer': '女主',
+                                                    'dialogue_ids': seg['dialogue_ids']}])
+    plan['product_pack'] = {'operations': ['刷涂']}
+    plan['segments'][1].update(face_application=False, target_product_action='刷涂')
     keys = ['走位', '女主', '刷涂']
     for index, (key, role) in enumerate(zip(keys, ['depth', 'appearance', 'product'], strict=True)):
         path = tmp_path / f'{index}.png'
@@ -21,8 +26,10 @@ def test_recreation_group_keeps_both_motion_inputs_without_director(tmp_path):
     group = {'id': 'SEG-01+02', 'source_segment_ids': ['SEG-01', 'SEG-02'], 'node_name': '草稿一',
              'source_frames': [0, 180], 'generate_duration_seconds': 6,
              'reference_keys': keys, 'dialogue_ids': ['DLG-01', 'DLG-02'],
-             'materials': [{'reference': '@' + key, **plan['references'][key]} for key in keys],
-             'prompt': '@走位 @女主 说“你好。”\n随后按 @刷涂 操作，说“马上。”'}
+             'materials': [{'reference': '@' + key, **plan['references'][key], 'uses_by_source_segment':
+                            [s['id'] for s in plan['segments'] if key == s['motion'] or key in s['appearance']]}
+                           for key in keys],
+             'prompt': '### 素材职责\n@走位 @女主 说“你好。”\n随后按 @刷涂 操作，说“马上。”'}
     packet = {'fps': 30, 'groups': [group]}
     narrative = {'dialogues': [{'dialogue_id': 'DLG-01', 'text': '你好。'},
                                {'dialogue_id': 'DLG-02', 'text': '马上。'}]}
@@ -175,7 +182,7 @@ def test_product_group_must_keep_normal_shots_before_and_after_product(tmp_path,
 
     write_json(tmp_path / 'narrative.json', {})
     checksum = digest(tmp_path / 'narrative.json')
-    canvas = {'platform': 'redframe'}
+    canvas = {'platform': 'redframe', 'target_project_id': 'p', 'target_url': 'https://example.test/p'}
     entry = {'artifact_id': 'narrative', 'logical_id': 'narrative.package', 'revision': 'R02',
              'checksum': checksum, 'path_or_url': 'narrative.json'}
     monkeypatch.setattr(redframe_recreation, 'load_kickoff', lambda _: {
@@ -184,6 +191,7 @@ def test_product_group_must_keep_normal_shots_before_and_after_product(tmp_path,
     monkeypatch.setattr(redframe_recreation, 'load_manifest', lambda _: {'artifacts': [entry]})
     monkeypatch.setattr(redframe_recreation, 'artifact_is_adopted', lambda *_: True)
     monkeypatch.setattr(redframe_recreation, 'segment_steps', lambda *_, **__: [])
+    monkeypatch.setattr(redframe_recreation, 'validate_prompt_sources', lambda *_, **__: None)
     monkeypatch.setattr(redframe_recreation, '_validate_group_contents', lambda *_: None)
     monkeypatch.setattr(redframe_recreation, '_require_appearance_outputs', lambda *_: None)
 
@@ -326,3 +334,39 @@ def test_reference_mode_accepts_native_reordering_without_changing_capabilities(
     data['mode'] = json.dumps(['videoReference:10', 'imageReference:30', 'audioReference:11'])
     with pytest.raises(ValueError, match='参考模式'):
         redframe_recreation._verify_parameters(data, 7, canvas, populated=True)
+
+
+def test_face_card_requires_confirmed_actor_portrait_and_independent_certification(tmp_path, monkeypatch):
+    ref = dict(asset_id='STATE', output_id='mask', path='mask.png', sha256='mask',
+               headshot_asset_id='ACTOR', headshot_output_id='head', headshot_sha256='portrait')
+    plan = dict(segments=[dict(face_application=True, face_state_ref='上脸卡', appearance=['上脸卡'])],
+                references={'上脸卡': ref})
+    monkeypatch.setattr(redframe_recreation, 'resolve_final_images', lambda *_: {
+        'STATE@mask': dict(path=tmp_path / 'mask.png', sha256='mask', output_kind='物品')})
+    def portraits(_, *, requests):
+        assert requests == ['ACTOR@head']
+        return {'ACTOR': dict(status='confirmed', outputs=[
+            dict(output_id='head', output_kind='大头照', sha256='portrait')])}
+    monkeypatch.setattr(redframe_recreation, 'confirmed_images', portraits)
+    # A state image registered separately from the character must still be certified.
+    assert _require_appearance_outputs(tmp_path, plan, None) == {'上脸卡'}
+    ref['headshot_sha256'] = 'substituted'
+    with pytest.raises(ValueError, match='大头照来源'):
+        _require_appearance_outputs(tmp_path, plan, None)
+    ref.pop('asset_id')
+    with pytest.raises(ValueError, match='正式资产输出绑定'):
+        _require_appearance_outputs(tmp_path, plan, None)
+
+
+def test_scene_master_requires_wide_frame_living_detail_and_placement(tmp_path, monkeypatch):
+    ref = dict(asset_id='LOC', output_id='room', path='room.png', sha256='room')
+    plan = dict(segments=[dict(appearance=['客厅'])], references={'客厅': ref})
+    monkeypatch.setattr(redframe_recreation, 'resolve_final_images', lambda *_: {
+        'LOC@room': dict(path=tmp_path / 'room.png', sha256='room', output_kind='环境')})
+    for review in [{}, dict(framing='特写', living_detail='杯印', product_placement='无'),
+                   dict(framing='广角全景', living_detail='杯印', product_placement='')]:
+        ref['scene_review'] = review
+        with pytest.raises(ValueError, match='生活痕迹'):
+            _require_appearance_outputs(tmp_path, plan, None)
+    ref['scene_review']['product_placement'] = '礼盒平放在茶几内侧，靠近使用者'
+    assert _require_appearance_outputs(tmp_path, plan, None) == set()

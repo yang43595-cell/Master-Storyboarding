@@ -3,23 +3,25 @@
 import json
 import math
 import re
+from uuid import uuid4
 from contextlib import ExitStack
 from copy import deepcopy
 from itertools import combinations, permutations
 from pathlib import Path
 
 from .artifacts import artifact_is_adopted, digest, load_manifest, project_path
-from .asset_refs import resolve_final_images
+from .asset_refs import confirmed_images, resolve_final_images
 from .depth_reference_review import check_depth_coverage, check_depth_group, product_visible_frames
 from .draft_delivery import DELIVERY_RECEIPT, draft_delivery_lock, load_draft_receipt
 from .io import read_json, write_json
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .product_reference_pack import resolve_product_pack
-from .project_kickoff import load_kickoff
+from .project_kickoff import load_kickoff, load_project_request
 from .project_state import load_project_state
 from .recreation_assets import matches_product_rendition
-from .recreation_segments import PLAN, PROMPTS, prompt_narrative_issue, segment_reference_keys, segment_steps
+from .recreation_segments import (PLAN, PROMPTS, prompt_narrative_issue, require_segment_action, validate_prompt_sources,
+                                  require_recreation_body, segment_reference_keys, segment_steps)
 from .redframe_image_ui import _valid_face_certificate
 from .redframe_workspace import NativeTag, _image_output_path, video_generation_records
 
@@ -29,6 +31,7 @@ from .redframe_draft_ui import (
     _SEEDANCE_REFERENCE_MODES,
     RedframeVideoDraftUI,
     _aliases,
+    canvas_nodes,
     _check_layout,
     _collect,
     _configure,
@@ -61,28 +64,51 @@ def _checked_path(project, relative, sha256):
     return path
 
 
-def recreation_groups(project, group_path, *, for_write=False, required_faces=None):
+def current_recreation_narrative(project):
+    state = load_project_state(project)
+    entries = [row for row in load_manifest(project)['artifacts']
+               if row['logical_id'] == 'narrative.package' and row['artifact_id'] in state['current_artifacts']
+               and artifact_is_adopted(row, state, project)]
+    if len(entries) != 1:
+        raise ValueError('复刻草稿须绑定本项目唯一已采用的编导稿')
+    entry, = entries
+    return entry, read_json(_checked_path(project, entry['path_or_url'], entry['checksum']))
+
+
+def _inventory_canvas(project, receipt, group_canvas):
+    kickoff = (load_project_request(project).get('kickoff') or {}).get('canvas') or {}
+    canvas = {**kickoff, **group_canvas}
+    for field in ('target_url', 'target_project_id'):
+        targets = {r[field] for r in (kickoff, group_canvas, receipt) if r.get(field)}
+        if len(targets) != 1:
+            raise ValueError(f'缺少画布地址或画布回执指向其他项目：{field}')
+        canvas[field], = targets
+    if any(c.get('platform', 'redframe') != 'redframe' for c in (kickoff, group_canvas)):
+        raise ValueError('目标画布不是红帧')
+    return canvas
+
+
+def recreation_groups(project, group_path, *, for_write=False, required_faces=None, inventory_only=False):
     """Bind exact user-selected groups to the current adopted narrative and clip plan."""
     group_path = group_path.resolve()
     if not group_path.is_relative_to(project):
         raise ValueError('分组稿须在当前项目内')
     groups = read_json(group_path)
+    if inventory_only and not for_write:
+        canvas = _inventory_canvas(project, load_draft_receipt(project), groups.get('canvas', {}))
+        return {**groups, 'canvas': canvas}, canvas
     kickoff = load_kickoff(project)
     if kickoff['creation']['workflow'] != 'depth-guided-recreation':
         raise ValueError('当前项目未采用复刻线')
     canvas = kickoff['canvas']
+    if not canvas.get('target_project_id') or not canvas.get('target_url'):
+        raise ValueError('缺少目标画布地址或项目 ID')
     if canvas['platform'] != 'redframe' or any(groups['canvas'].get(k) != v for k, v in canvas.items()):
         raise ValueError('分组稿的画布和参数与开工决定不符')
-    state = load_project_state(project)
-    entries = [row for row in load_manifest(project)['artifacts']
-               if row['artifact_id'] == groups['narrative_id'] and row['logical_id'] == 'narrative.package'
-               and row['artifact_id'] in state['current_artifacts']]
-    if len(entries) != 1 or not artifact_is_adopted(entries[0], state, project):
-        raise ValueError('复刻草稿须绑定本项目已采用的编导稿')
-    entry = entries[0]
-    if (entry['revision'], entry['checksum']) != (groups['narrative_revision'], groups['narrative_sha256']):
+    entry, narrative = current_recreation_narrative(project)
+    if ((entry['artifact_id'], entry['revision'], entry['checksum'])
+            != (groups['narrative_id'], groups['narrative_revision'], groups['narrative_sha256'])):
         raise ValueError('编导稿修订或字节已变化')
-    narrative = read_json(_checked_path(project, entry['path_or_url'], entry['checksum']))
     if Path(groups['plan_path']) != PLAN or Path(groups['source_prompt_path']) != PROMPTS:
         raise ValueError('分组稿缺少本项目复刻分段与源提示词依赖')
     plan = read_json(_checked_path(project, PLAN, groups['plan_sha256']))
@@ -91,12 +117,15 @@ def recreation_groups(project, group_path, *, for_write=False, required_faces=No
         raise ValueError(issue)
     if source.get('plan_sha256') != groups['plan_sha256']:
         raise ValueError('复刻源提示词的 plan_sha256 与当前分段不符')
-    if any(row['status'] == 'waiting' for row in segment_steps(project, narrative, entry, plan=plan, kickoff=kickoff)):
-        raise ValueError('复刻分段存在未就绪的素材或工序')
+    validate_prompt_sources(source, plan, narrative)
+    for step in segment_steps(project, narrative, entry, plan=plan, kickoff=kickoff):
+        if step['action'] == 'director' or step['status'] == 'waiting':
+            raise ValueError('复刻分段未就绪：' + step['reason'])
     saved = load_draft_receipt(project).get('recreation', {})
     delivery_plan = _with_delivered_supplements(project, groups, plan, saved, kickoff.get('product'))
     _validate_group_contents(project, groups, delivery_plan, narrative)
-    faces = _require_appearance_outputs(project, plan, kickoff.get('product'))
+    locations = {a['asset_id'] for a in narrative.get('asset_requirements', []) if a['category'] == 'LOCATION'}
+    faces = _require_appearance_outputs(project, plan, kickoff.get('product'), locations)
     if required_faces is not None:
         required_faces.update(faces)
     already_saved = (saved.get('phase') == 'after_refresh'
@@ -119,13 +148,21 @@ def _with_delivered_supplements(project, packet, plan, saved, product):
     stills = packet.get('supplemental_product_stills', {})
     if not motions and not stills:
         return plan
-    if not product or product.get('product_usage') != 'real_use' or saved.get('phase') != 'after_refresh':
+    if (not product or product.get('product_usage') != 'real_use'
+            or saved.get('phase') not in {'after_refresh', 'canvas_synced'}):
         raise ValueError('补充产品参考须登记进本版分段计划，或沿用本项目已回读的同段素材')
     baseline = read_json(_checked_path(project, saved['group_path'], saved['group_sha256']))
-    if (baseline['narrative_sha256'] != packet['narrative_sha256'] or
-            baseline.get('supplemental_product_motion', {}) != motions or
-            baseline.get('supplemental_product_stills', {}) != stills):
-        raise ValueError('新增或改版的产品参考须先登记来源与本段采用，不能套用旧回执')
+    baselines = [baseline]
+    if 'supplement_source' in saved:
+        prior = saved['supplement_source']
+        if not prior:
+            raise ValueError('画布同步未登记补充产品参考的来源与本段采用')
+        baselines.append(read_json(_checked_path(project, prior['group_path'], prior['group_sha256'])))
+    for version in baselines:
+        if (version['narrative_sha256'] != packet['narrative_sha256'] or
+                version.get('supplemental_product_motion', {}) != motions or
+                version.get('supplemental_product_stills', {}) != stills):
+            raise ValueError('新增或改版的产品参考须先登记来源与本段采用，不能套用旧回执')
     by_segment = {s: g for g in baseline['groups'] for s in g['source_segment_ids']}
     rows = {r['source_segment_id']: r for r in saved['rows']}
     resolved = deepcopy(plan)
@@ -136,6 +173,8 @@ def _with_delivered_supplements(project, packet, plan, saved, product):
         if segment['mode'] not in {'product', 'product-display'}:
             raise ValueError(f'{sid} 的补充参考超出产品段')
         group = by_segment[sid]
+        if group['id'] not in rows:
+            raise ValueError(f'{sid} 缺少补充产品素材的实况回读，请先登记到分段计划')
         row = rows[group['id']]
         if row['node_id'] != saved['nodes'][group['id']]:
             raise ValueError(f'{sid} 的补充产品参考回执与草稿节点不符')
@@ -178,8 +217,8 @@ def _validate_group_contents(project, packet, plan, narrative):
     fps = plan['fps']
     if fps != packet['fps'] or [s for g in groups for s in g['source_segment_ids']] != list(segments):
         raise ValueError('分组必须按原序恰好覆盖全部源段')
-    if len({g['node_name'] for g in groups}) != len(groups):
-        raise ValueError('复刻草稿名称重复')
+    if any(len({g[k] for g in groups}) != len(groups) for k in ('node_name', 'id')):
+        raise ValueError('复刻草稿名称或编号重复')
     checked = set()
     for group in groups:
         rows = [segments[ident] for ident in group['source_segment_ids']]
@@ -199,19 +238,17 @@ def _validate_group_contents(project, packet, plan, narrative):
             raise ValueError(f"{group['id']} 的原片范围、对白、素材顺序或生成时长不符")
         if [row['reference'] for row in group['materials']] != ['@' + key for key in expected]:
             raise ValueError(f"{group['id']} 的素材槽不符")
-        last = -1
-        for line in dialogue_ids:
-            text = lines[line]
-            index = group['prompt'].find(text, last + 1)
-            if index < 0:
-                raise ValueError(f"{group['id']} 未按原文和顺序保留 {line}")
-            last = index
-        aliases = _aliases(expected)
-        if group['prompt'].count('@') != len(aliases.findall(group['prompt'])) or any(
-                '@' + key not in aliases.findall(group['prompt']) for key in expected):
-            raise ValueError(f"{group['id']} 的正文引用缺失或超出本组")
+        require_recreation_body(group['id'], group['prompt'], expected, dialogue_ids, lines)
+        for row in rows:
+            require_segment_action(row, plan, group['prompt'])
         for key, material in zip(expected, group['materials'], strict=True):
             ref = plan['references'][key]
+            uses = [row['id'] for row in rows if key in segment_reference_keys(row)
+                    or key in packet.get('supplemental_product_motion', {}).get(row['id'], [])
+                    or key in packet.get('supplemental_product_stills', {}).get(row['id'], {})]
+            if material.get('uses_by_source_segment') != uses:
+                raise ValueError(f'{key} 缺少准确的镜段用途')
+            _media_kind(material)
             if any(material[field] != ref[field] for field in ('path', 'sha256', 'role')):
                 raise ValueError(f'{key} 与原复刻计划不符')
             if key not in checked:
@@ -220,18 +257,27 @@ def _validate_group_contents(project, packet, plan, narrative):
 
 
 
-def _require_appearance_outputs(project, plan, product):
+def _require_appearance_outputs(project, plan, product, locations=()):
     pack = resolve_product_pack(product) if product and product['mode'] != 'none' else None
     product_images = {row['sha256']: row for row in (pack or {}).get('references', [])
                       if row['role'] in {'packaging', 'material', 'state'}}
-    appearance = dict.fromkeys(key for row in plan['segments'] for key in row['appearance'])
+    appearance = dict.fromkeys(key for row in plan['segments'] for key in segment_reference_keys(row)
+                               if key in row['appearance'] or _media_kind({'path': plan['references'][key]['path']}) == 'image')
+    bundle = plan.get('product_pack') or {}
+    custom_packaging = set()
+    if (not pack and product and product.get('mode') != 'none'
+            and bundle.get('product_id') == product.get('product_id') and bundle.get('source')):
+        evidence = bundle['source']
+        _checked_path(project, evidence['path'], evidence['sha256'])
+        custom_packaging.update(bundle.get('packaging', []))
+    face_cards = {row['face_state_ref'] for row in plan['segments'] if row.get('face_application')}
     bindings = {}
     missing = []
     for key in appearance:
         ref = plan['references'][key]
-        if ref['sha256'] in product_images:
+        if key not in face_cards and (ref['sha256'] in product_images or key in custom_packaging):
             continue
-        if 'lossless_product_source_sha256' in ref or 'resized_product_source_sha256' in ref:
+        if key not in face_cards and ('lossless_product_source_sha256' in ref or 'resized_product_source_sha256' in ref):
             path = _checked_path(project, ref['path'], ref['sha256'])
             if path.stat().st_size >= 8_000_000 or not matches_product_rendition(project, ref, product_images):
                 raise ValueError(f'{key} 须小于8 MB，且为与锁定原图逐像素一致的 WebP 或锁定膜态图的等比缩小 PNG')
@@ -252,13 +298,33 @@ def _require_appearance_outputs(project, plan, product):
                 or output['sha256'] != ref['sha256']):
             raise ValueError(f'{key} 与已确认资产 {binding} 的文件或字节不符')
 
-    return {key for key, binding in bindings.items() if outputs[binding].get("requires_face_certification")}
+        if ref["asset_id"] in locations or output.get("output_kind") in {"环境", "场景母图"}:
+            review = ref.get("scene_review") or {}
+            if (review.get("framing") != "广角全景" or
+                    not all(isinstance(review.get(k), str) and review[k].strip()
+                            for k in ("living_detail", "product_placement"))):
+                raise ValueError(f"{key} 须核对广角全景、具体生活痕迹及台面产品摆放（无产品写明）")
+        if key in face_cards:
+            portrait = ref.get("headshot_output_id")
+            if (not portrait or portrait == ref["output_id"] or _media_kind({"path": ref["path"]}) != "image"
+                    or ref["sha256"] in product_images or key in custom_packaging):
+                raise ValueError(f"{key} 须为从本角色大头照生成的独立上脸膜态图")
+            actor = ref.get("headshot_asset_id", ref["asset_id"])
+            confirmed = confirmed_images(project, requests=[f"{actor}@{portrait}"]).get(actor, {})
+            portraits = [out for out in confirmed.get("outputs", []) if out["output_id"] == portrait]
+            if confirmed.get("status") != "confirmed" or len(portraits) != 1:
+                raise ValueError(f"{key} 缺少角色已确认的大头照")
+            source, = portraits
+            if (source.get("output_kind") != "大头照" or source["sha256"] != ref.get("headshot_sha256")
+                    or source["sha256"] == ref["sha256"]):
+                raise ValueError(f"{key} 上脸膜态卡的大头照来源或字节不符")
+    return face_cards | {key for key, binding in bindings.items() if outputs[binding].get("requires_face_certification")}
 
 
 
 def _revision_scope(project, packet, previous):
     """Compare exact group content against the last refreshed packet."""
-    if previous.get('phase') != 'after_refresh':
+    if previous.get('phase') not in {'after_refresh', 'canvas_synced'}:
         raise ValueError('局部另建须有上一版已刷新回读的完整草稿')
     baseline = read_json(_checked_path(project, previous['group_path'], previous['group_sha256']))
     prior = {g['id']: g for g in baseline['groups']}
@@ -284,14 +350,336 @@ def _revision_scope(project, packet, previous):
     return changed, unchanged, prior
 
 
-def write_recreation(project, group_path, *, host_browser, append_revision=False, changed_only=False, capture_dir=None):
+def selected_rebuild_groups(groups, requested):
+    requested = set(requested)
+    known = {key for g in groups for key in [g['id'], *g['source_segment_ids']]}
+    if requested - known:
+        raise ValueError('未知重建段号：' + '、'.join(sorted(requested - known)))
+    return [g['id'] for g in groups if requested.intersection([g['id'], *g['source_segment_ids']])]
+
+
+class CanvasInventoryConflict(ValueError):
+    def __init__(self, conflicts):
+        self.conflicts = conflicts
+        super().__init__('画布有多个对应节点，请明确删留：' + '、'.join(c['name'] for c in conflicts))
+
+
+def _match_canvas_ids(nodes, expected, registered, types, ignored=(), *, alternatives=None, conflicts=None):
+    result = {}
+    for key, name in expected.items():
+        ident = registered.get(key)
+        matches = {ident} if ident in nodes else set()
+        if alternatives:
+            matches.update(i for i in alternatives.get(key, ()) if i in nodes)
+        for i in matches:
+            if nodes[i]['type'] not in types:
+                raise ValueError(f'{name} 已登记节点类型不符：{i}')
+        if not matches or conflicts is not None:
+            suffix = re.compile(re.escape(name) + r'(?:｜(?:重建-)?[0-9a-f]{12})?')
+            matches.update(i for i, n in nodes.items() if n['type'] in types and i not in ignored
+                           and suffix.fullmatch(_label(n) or ''))
+        if len(matches) > 1:
+            candidates = []
+            for i in sorted(matches):
+                node = nodes[i]
+                data = node['data']
+                candidates.append(dict(id=i, name=_label(node), type=node['type'],
+                                       status=data.get('status') or ('有生成记录' if video_generation_records(data)
+                                                                     else '无生成记录')))
+            conflict = dict(key=key, name=name, candidates=candidates)
+            if conflicts is None:
+                raise CanvasInventoryConflict([conflict])
+            conflicts.append(conflict)
+            continue
+        if not matches:
+            continue
+        ident, = matches
+        if ident in result.values():
+            raise ValueError(f'{name} 与其他段或素材重复认领节点：{ident}')
+        result[key] = ident
+    return result
+
+
+def _source_body(group, node, graph, assets, slots):
+    """Recover editable text and rebind each native mark by its actual media identity."""
+    data = node['data']
+    body = data.get('prompt')
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError(f"{group['id']} 画布正文为空")
+    rich_marks = []
+    if data.get('promptModel'):
+        rich_lines = []
+        for line in data['promptModel']:
+            parts = []
+            for token in line:
+                if token['type'] == 'Custom':
+                    (_, mark), = NativeTag(token['html']).refs
+                    rich_marks.append(mark)
+                    parts.append(mark)
+                elif token['type'] == 'Write' and isinstance(token.get('text'), str):
+                    parts.append(token['text'])
+                else:
+                    raise ValueError(f"{group['id']} 画布富文本含无法回读的内容")
+            rich_lines.append(''.join(parts))
+        if '\n'.join(rich_lines).replace('\ufeff', '') != body.replace('\ufeff', ''):
+            raise ValueError(f"{group['id']} 画布正文与富文本不同步，请先保存网页编辑")
+    tokens = _native_tokens(data)
+    if not tokens and '{{ref ' not in body:
+        return body
+    aliases = {}
+    for material in group['materials']:
+        key = material['reference'][1:]
+        if _media_kind(material) == 'image':
+            src = assets.get(key)
+            candidates = [identity for identity in tokens if identity[0] == src]
+            if not any(e['source'] == src and e['sourceHandle'] == 'image' and e['target'] == node['id']
+                       and e['targetHandle'] == 'in' for e in graph['edges']):
+                raise ValueError(f"{key} 缺少对应源卡连线")
+        else:
+            candidates = [(node['id'], slot['media_id']) for slot in slots
+                          if slot['status'] == 200 and slot['sha256'] == material['sha256']
+                          and (node['id'], slot['media_id']) in tokens]
+        if len(candidates) != 1:
+            raise ValueError(f"{key} 无法唯一映射原生引用")
+        mark = tokens[candidates[0]][0]
+        if mark in aliases:
+            raise ValueError(f"{key} 画布引用编号重复")
+        aliases[mark] = '@' + key
+    marks = re.findall(r'\{\{ref \d+\}\}', body)
+    if marks != rich_marks or set(marks) != set(aliases):
+        raise ValueError(f"{group['id']} 画布正文与原生引用实体不一致")
+    return re.sub(r'\{\{ref \d+\}\}', lambda m: aliases[m[0]], body).replace('\ufeff', '')
+
+
+def _sync_inventory(workspace, receipt, packet, source, faces, *, manual=False):
+    graph = workspace.read_canvas()
+    if not isinstance(graph.get('nodes'), list) or not isinstance(graph.get('edges'), list):
+        raise ValueError('画布实况不完整')
+    nodes = canvas_nodes(graph)
+    state = receipt.get('recreation', {})
+    alternatives = {'nodes': {}, 'assets': {}}
+    conflicts = [] if manual else None
+    pending = receipt.get('recreation_pending') or (state if state.get('creating') else {})
+    if pending:
+        # Explicit manual reconciliation also resolves an interrupted revision. If both
+        # alternatives survive, the operator's choice cannot be inferred.
+        for field in ('assets', 'nodes'):
+            candidates = alternatives[field]
+            for key, ident in pending.get(field, {}).items():
+                candidates[key] = {ident}
+            marker = pending.get('creating', {})
+            if marker.get('field') == field:
+                ident = marker.get('observed_id')
+                if ident in nodes:
+                    candidates.setdefault(marker['key'], set()).add(ident)
+                elif not ident:
+                    new_ids = nodes.keys() - set(marker['before_ids'])
+                    named = [i for i in new_ids if _label(nodes[i]) == marker['name']]
+                    if named:
+                        candidates.setdefault(marker['key'], set()).update(named)
+                    elif new_ids:
+                        raise ValueError(f"创建结果不明，须先核对画布：{marker['name']}")
+    retired = set(state.get('retired_nodes', []))
+    historical = state.get('previous')
+    while historical:
+        retired.update(historical.get('nodes', {}).values())
+        historical = historical.get('previous')
+    pack = receipt.get('product_pack', {}).get('packaging', {})
+    groups = packet['groups']
+    if not groups:
+        raise ValueError('缺少可对齐的复刻分组')
+    names = {g['id']: g.get('node_name') or g['id'] for g in groups}
+    if len(names) != len(groups) or len(set(names.values())) != len(names):
+        raise ValueError('复刻草稿名称或编号重复')
+    materials = {m['reference'][1:]: m for g in groups for m in g.get('materials', []) if _media_kind(m) == 'image'}
+    known_assets = {**{k: r['node_id'] for k, r in pack.items()}, **state.get('assets', {})}
+    asset_keys = set(materials)
+    if manual:
+        asset_keys.update(known_assets)
+        asset_keys.update(alternatives['assets'])
+        for key, record in pack.items():
+            alternatives['assets'].setdefault(key, set()).add(record['node_id'])
+    assets = _match_canvas_ids(nodes, {k: '1:1参考｜' + k for k in sorted(asset_keys)}, known_assets,
+                               {'remote-imageNode', 'remote-imageGenerationNode'},
+                               alternatives=alternatives['assets'], conflicts=conflicts)
+    known_drafts = state.get('nodes', {})
+    registered = {g['id']: known_drafts.get(g['id']) or known_drafts.get(g.get('previous_id'))
+                  for g in groups}
+    if manual:
+        for row in state.get('rows', []):
+            alternatives['nodes'].setdefault(row.get('source_segment_id'), set()).add(row.get('node_id'))
+        segments = receipt.get('segments', {})
+        for group in groups:
+            ids = alternatives['nodes'].setdefault(group['id'], set())
+            for sid in group.get('source_segment_ids', [group['id']]):
+                ids.add(segments.get(sid, {}).get('node_id'))
+    active = _match_canvas_ids(nodes, names, registered, {'remote-videoGenerationNode'}, () if manual else retired,
+                               alternatives=alternatives['nodes'], conflicts=conflicts)
+    if conflicts:
+        raise CanvasInventoryConflict(conflicts)
+    expected_hashes = {k: m['sha256'] for k, m in {**pack, **materials}.items() if m.get('sha256')}
+    hashes = {r['node_id']: r['sha256'] for r in workspace.digest_image_outputs(
+        [nodes[i] for k, i in assets.items() if k in expected_hashes])}
+    for key in assets.keys() & expected_hashes.keys():
+        if hashes.get(assets[key]) != expected_hashes[key]:
+            raise ValueError(f'{key} 同名素材卡实际字节与分组稿不符')
+    retired.difference_update(active.values())
+    # Missing or unfinished nodes are legitimate inventory. Only observed native slots earn a delivery row.
+    rows, incomplete = [], {}
+    slots = workspace.digest_slots([nodes[i] for i in active.values()])
+    for group in packet['groups']:
+        sid = group['id']
+        if sid not in active:
+            continue
+        ident = active[sid]
+        try:
+            if ('source_segment_ids' not in group or 'materials' not in group
+                    or group.get('reference_keys') != [m['reference'][1:] for m in group['materials']]
+                    or any('uses_by_source_segment' not in m or 'role' not in m for m in group['materials'])):
+                raise ValueError('缺少分组素材或源段信息，仅登记实况节点')
+            for key in faces.intersection(group['reference_keys']):
+                node = nodes[assets[key]]
+                if not _valid_face_certificate(node['data'].get('faceCertification'), _image_output_path(node), hashes[node['id']]):
+                    raise ValueError(f'{key} 缺本图认证')
+            data, _, _, ordered = _collect(group, ident, graph, assets, slots[ident], read_source=True)
+            _verify_parameters(data, group['generate_duration_seconds'], packet['canvas'], populated=True)
+            prompt, parameters, mentions = _native_content(ident, data, ordered,
+                list(map(_media_kind, group['materials'])), _reference_models(), linked=True, read_source=True)
+            rows.append(dict(source_segment_id=sid, node_id=ident, prompt=prompt, parameters=parameters,
+                             native_mentions=mentions, ordered_media=ordered, position=nodes[ident]['position']))
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            incomplete[sid] = str(exc)
+    if workspace.read_canvas() != graph:
+        raise ValueError('对齐期间画布已变化，请重新同步')
+    state = {**state, **source, 'phase': 'canvas_synced', 'nodes': active, 'assets': assets, 'rows': rows,
+             'incomplete': incomplete, 'retired_nodes': sorted(retired)}
+    if 'video_assets' in state:
+        state['video_assets'] = {k: i for k, i in state['video_assets'].items() if i in nodes}
+    for field in ('creating', 'screenshots', 'readback_path'):
+        state.pop(field, None)
+    receipt.pop('recreation_pending', None)
+    receipt.update(recreation=state, phase='canvas_synced')
+    if packet.get('plan_sha256'):
+        receipt['plan_sha256'] = packet['plan_sha256']
+    if 'product_pack' in receipt:
+        receipt['product_pack']['packaging'] = {
+            k: {**v, 'node_id': assets[k], 'sha256': hashes[assets[k]]} if k in assets else v for k, v in pack.items()
+            if k in assets or (k not in materials and v['node_id'] in nodes)}
+    receipt['segments'] = _product_delivery_rows(packet, rows, receipt.get('product_pack', {}).get('packaging', {}))
+    receipt.setdefault('video_draft_preparation', {}).update(status='canvas_synced', written_video_nodes=len(rows))
+    return state
+
+
+def _reference_models():
+    return {'reference': ('Seedance 2.5', {'providerId': _SEEDANCE_MODEL[0], 'modelId': _SEEDANCE_MODEL[1],
+                                           'mode': _SEEDANCE_REFERENCE_MODES})}
+
+
+def _prepare_rebuild(project, workspace, packet, plan, groups, previous, state, use_canvas_prompt):
+    graph = workspace.read_canvas()
+    old_nodes = canvas_nodes(graph)
+    old = [old_nodes[previous['nodes'][g['id']]] for g in groups]
+    slots = workspace.digest_slots(old) if use_canvas_prompt else {}
+    rewritten = []
+    names = state.setdefault('rebuild_names', {})
+    for group in groups:
+        key = group['id']
+        node = old_nodes[previous['nodes'][key]]
+        if video_generation_records(node['data']) and not use_canvas_prompt:
+            raise ValueError(f'{key} 已生成，须用 --rebuild-segment --use-canvas-prompt')
+        body = _source_body(group, node, graph, previous['assets'], slots[node['id']]) if use_canvas_prompt else group['prompt']
+        rewritten.append({**group, 'prompt': body})
+        names.setdefault(key, group['node_name'] + '｜重建-' + uuid4().hex[:12])
+    if use_canvas_prompt:
+        # Validate the actual editable text before creating anything.
+        entry, narrative = current_recreation_narrative(project)
+        if entry['checksum'] != packet['narrative_sha256']:
+            raise ValueError('读取画布期间编导稿已变化')
+        live_groups = {g['id']: g for g in rewritten}
+        live_packet = {**packet, 'groups': [live_groups.get(g['id'], g) for g in packet['groups']]}
+        delivery_plan = _with_delivered_supplements(project, packet, plan, previous, load_kickoff(project).get('product'))
+        _validate_group_contents(project, live_packet, delivery_plan, narrative)
+        for group in rewritten:
+            check_depth_group(delivery_plan, group, product_visible_frames(plan, required=True))
+    return rewritten, old
+
+
+def _receipt_inventory_groups(state, segments):
+    rows = {r['source_segment_id']: r for r in state.get('rows', []) if r.get('source_segment_id')}
+    groups = []
+    covered = set()
+    for sid in dict.fromkeys([*state.get('nodes', {}), *rows, *state.get('missing_groups', [])]):
+        first, *rest = sid.split('+')
+        row = rows.get(sid, {})
+        sources = row.get('source_segment_ids') or [first, *('SEG-' + part for part in rest)]
+        groups.append({**row, 'id': sid, 'source_segment_ids': sources})
+        covered.update(sources)
+    groups.extend({'id': sid, 'source_segment_ids': [sid]} for sid in segments if sid not in covered)
+    return groups
+
+
+def _sync_recreation_canvas(project, group_path, receipt, host_browser):
+    state = receipt.get('recreation', {})
+    pending = receipt.get('recreation_pending') or {}
+    implicit_path = group_path is None
+    if implicit_path:
+        group_path = project / (pending.get('group_path') or state.get('group_path') or '06_视频/红帧分组稿_1比1.json')
+    path = group_path.resolve()
+    if not path.is_relative_to(project):
+        raise ValueError('分组稿须在当前项目内')
+    source = {}
+    if path.is_file() or not implicit_path:
+        source = {'group_path': path.relative_to(project).as_posix(), 'group_sha256': digest(path)}
+        packet, canvas = recreation_groups(project, path, inventory_only=True)
+        if pending and any(pending.get(k) != v for k, v in source.items()):
+            raise ValueError('请用未完成修订对应的分组稿同步画布')
+    else:
+        # A receipt can identify live nodes even when its group manuscript is no longer available.
+        if pending:
+            raise ValueError('请用未完成修订对应的分组稿同步画布')
+        canvas = _inventory_canvas(project, receipt, {})
+        packet = {'groups': _receipt_inventory_groups(state, receipt.get('segments', {})), 'canvas': canvas}
+    url, project_id = canvas['target_url'], canvas['target_project_id']
+    with open_workspace(host_browser, url, project_id) as workspace:
+        synced = _sync_inventory(workspace, receipt, packet, source, set(), manual=True)
+    if source and digest(path) != source['group_sha256']:
+        raise ValueError('对齐期间分组稿已变化，请重新同步')
+    # Live evidence can rebind nodes, but cannot authorize a new supplemental product reference.
+    if 'supplement_source' not in state:
+        previous_source = {k: state.get(k) for k in ('group_path', 'group_sha256')}
+        if state.get('phase') not in {'after_refresh', 'canvas_synced'} or not all(previous_source.values()):
+            synced['supplement_source'] = None
+        elif source and source != previous_source:
+            synced['supplement_source'] = previous_source
+    missing = [g['id'] for g in packet['groups'] if g['id'] not in synced['nodes']]
+    if not source:
+        synced['missing_groups'] = missing
+    else:
+        synced.pop('missing_groups', None)
+    receipt.update(target_url=url, target_project_id=project_id)
+    write_json(project / DELIVERY_RECEIPT, receipt)
+    return {'ok': True, 'mode': 'sync_canvas', 'written_draft_count': 0, 'nodes': synced['nodes'],
+            'assets': synced['assets'], 'incomplete': synced['incomplete'],
+            'missing_groups': missing, 'receipt_path': str(project / DELIVERY_RECEIPT)}
+
+
+def write_recreation(project, group_path, *, host_browser, append_revision=False, changed_only=False, capture_dir=None,
+                     sync_canvas=False, rebuild_segments=(), use_canvas_prompt=False):
     """Save native drafts for one exact recreation batch. Never submit generation."""
 
     project = project.resolve()
     required_faces = set()
     if changed_only and not append_revision:
         raise ValueError('局部另建须使用 --append-revision')
+    if use_canvas_prompt and not rebuild_segments:
+        raise ValueError('--use-canvas-prompt 须配合 --rebuild-segment')
+    if (sync_canvas or rebuild_segments) and append_revision:
+        raise ValueError('画布对齐或重建与 --append-revision 分开执行')
+    if sync_canvas and rebuild_segments:
+        raise ValueError('--sync-canvas 与 --rebuild-segment 请分开执行')
     with draft_delivery_lock(project), ExitStack() as session:
+        if sync_canvas:
+            return _sync_recreation_canvas(project, group_path, load_draft_receipt(project), host_browser)
         source = {'group_path': str(group_path.resolve().relative_to(project)), 'group_sha256': digest(group_path)}
         packet, canvas = recreation_groups(project, group_path, for_write=True, required_faces=required_faces)
         if digest(group_path) != source['group_sha256']:
@@ -300,29 +688,55 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         url, project_id = canvas['target_url'], canvas['target_project_id']
         receipt = load_draft_receipt(project)
         previous = receipt.get('recreation', {})
-        if pending := receipt.get('recreation_pending'):
-            if (not append_revision or pending.get('changed_only', False) != changed_only or
-                    any(pending.get(key) != value for key, value in source.items())):
-                raise ValueError('请先按原文件和写入范围恢复未完成的复刻修订')
+        pending = receipt.get('recreation_pending')
         if (receipt.get('target_url', url), receipt.get('target_project_id', project_id)) != (url, project_id):
             raise ValueError('画布回执指向其他项目')
-        if (not pending and previous.get('phase') == 'after_refresh'
-                and all(previous.get(key) == value for key, value in source.items())):
+        targets = selected_rebuild_groups(all_groups, rebuild_segments) if rebuild_segments else []
+        scoped = bool(targets or (previous.get('phase') == 'canvas_synced'
+                                 and (not append_revision or previous.get('group_sha256') == source['group_sha256'])))
+        if pending:
+            if (any(pending.get(key) != value for key, value in source.items())
+                    or pending.get('rebuild_segments', []) != targets
+                    or pending.get('use_canvas_prompt', False) != use_canvas_prompt
+                    or pending.get('changed_only', False) != changed_only
+                    or not (append_revision or scoped)):
+                raise ValueError('请先按原文件和写入范围恢复未完成的复刻修订')
+        same_source = all(previous.get(key) == value for key, value in source.items())
+        if not pending and not scoped and previous.get('phase') == 'after_refresh' and same_source:
             return {'ok': True, 'draft_count': len(all_groups), 'written_draft_count': 0,
                     'receipt_path': str(project / DELIVERY_RECEIPT)}
+        if scoped and previous.get('group_sha256') and not same_source:
+            raise ValueError('同步或重建须使用原分组稿，换版请用 --append-revision')
+
+        def save():
+            write_json(project / DELIVERY_RECEIPT, receipt)
+
+        workspace = None
+        receipt.update(target_url=url, target_project_id=project_id)
+        if scoped and not pending:
+            workspace = session.enter_context(open_workspace(host_browser, url, project_id))
+            previous = _sync_inventory(workspace, receipt, packet, source, required_faces)
         groups, unchanged_rows, prior = all_groups, {}, {}
-        if changed_only:
+        if changed_only and not scoped:
             groups, unchanged_rows, prior = _revision_scope(project, packet, previous)
             if not groups:
                 return {'ok': True, 'draft_count': len(all_groups), 'written_draft_count': 0,
                         'receipt_path': str(project / DELIVERY_RECEIPT)}
+        if scoped:
+            groups = [g for g in all_groups if (g['id'] in targets if targets else g['id'] not in previous['nodes'])]
+            if not groups:
+                save()
+                return {'ok': True, 'draft_count': len(previous['nodes']), 'written_draft_count': 0,
+                        'incomplete': previous.get('incomplete', {}), 'receipt_path': str(project / DELIVERY_RECEIPT)}
+            if targets and set(targets) - previous['nodes'].keys():
+                raise ValueError('待重建段缺少当前画布节点，请先 --sync-canvas 核对删留')
         prior_hashes = {m['reference'][1:]: m['sha256'] for g in prior.values() for m in g['materials']}
         prior_names = {g['node_name'] for g in prior.values()}
         materials = {m['reference'][1:]: m for group in groups for m in group['materials']}
         images = {key: m for key, m in materials.items() if _media_kind(m) == 'image'}
         reused_assets = {key for key in previous.get('assets', {}) if key in images and
                          (not changed_only or prior_hashes.get(key) == images[key]['sha256'])}
-        if append_revision and previous.get('group_sha256') != source['group_sha256']:
+        if scoped or (append_revision and previous.get('group_sha256') != source['group_sha256']):
             state = receipt.setdefault('recreation_pending', {
                 **source, 'changed_only': changed_only, 'nodes': {},
                 'assets': {key: node for key, node in previous.get('assets', {}).items() if key in reused_assets},
@@ -335,17 +749,25 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             reused_assets = set()
         if any(state.get(key) != value for key, value in source.items()):
             raise ValueError('原画布已绑定其他分组稿；请沿原修订和节点办理返修')
-        receipt.update(target_url=url, target_project_id=project_id)
-
-        def save():
-            write_json(project / DELIVERY_RECEIPT, receipt)
 
         plan = read_json(_checked_path(project, PLAN, packet['plan_sha256']))
         bundle = plan.get('product_pack') or {}
         pack_receipt = receipt.get('product_pack', {})
         if pack_receipt and pack_receipt.get('product_id') != bundle.get('product_id'):
             raise ValueError('原画布的产品包与本版分段不符')
-        workspace = session.enter_context(open_workspace(host_browser, url, project_id))
+        if workspace is None:
+            workspace = session.enter_context(open_workspace(host_browser, url, project_id))
+        if is_new_revision and not scoped:
+            live_nodes = canvas_nodes(workspace.read_canvas())
+            for group in groups:
+                old_id = previous.get('nodes', {}).get(group.get('previous_id', group['id']))
+                if old_id in live_nodes and video_generation_records(live_nodes[old_id]['data']):
+                    raise ValueError(f"{group['id']} 原节点已生成；先用新版分组稿 --sync-canvas，再用 "
+                                     "--rebuild-segment --use-canvas-prompt 回读手改正文另建")
+        if scoped:
+            state.update(rebuild_segments=targets, use_canvas_prompt=use_canvas_prompt)
+        if targets:
+            groups, old = _prepare_rebuild(project, workspace, packet, plan, groups, previous, state, use_canvas_prompt)
         page = workspace.page
         page.set_viewport_size({'width': 2480, 'height': 1660})
         page.get_by_role('button', name='适应视图', exact=True).wait_for(timeout=60000)
@@ -388,7 +810,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             raise ValueError('源素材卡的实际字节与分组稿不符')
         new_asset_ids = [state['assets'][k] for k in images if k not in existing_pack and k not in reused_assets]
         asset_y = 270
-        if changed_only and new_asset_ids:
+        if (changed_only or scoped) and new_asset_ids:
             moving = set(new_asset_ids) | set(state['nodes'].values())
             asset_y = max((float(n['position']['y']) + float(n.get('dimensions', {}).get('height') or 420)
                            for n in nodes.values() if n['id'] not in moving), default=asset_y) + 220
@@ -402,7 +824,9 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         for group in groups:
             was_known = group['id'] in state['nodes']
             name, key = group['node_name'], group['id']
-            if name in prior_names:
+            if targets:
+                name = state['rebuild_names'][key]
+            elif name in prior_names:
                 name += '｜' + source['group_sha256'][:12]
             ident = _reuse_or_create(ui, state, 'nodes', key, name,
                                      lambda x, y: ui._new_node(x, y, menu_name='视频',
@@ -421,6 +845,16 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
                          default=base_y) + 220
         draft_positions = {state['nodes'][g['id']]: (720 + 370 * (i % 4), base_y + 470 * (i // 4))
                            for i, g in enumerate(groups)}
+        placement_graph = canvas_nodes(workspace.read_canvas())
+        for ident in state['nodes'].values():
+            _video_data(placement_graph[ident])
+        if targets:
+            moving = set(state['nodes'].values())
+            right = max(float(n['position']['x']) + float(n.get('dimensions', {}).get('width') or 420)
+                        for ident, n in placement_graph.items() if ident not in moving)
+            draft_positions = {state['nodes'][g['id']]: (right + 220 + i * 550,
+                               placement_graph[previous['nodes'][g['id']]]['position']['y'])
+                               for i, g in enumerate(groups)}
         _position(ui, draft_positions)
         _wire_image_slots(ui, groups, state)
         for group in groups:
@@ -430,6 +864,8 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         graph = workspace.read_canvas()
         staged = deepcopy(graph)
         observed = _nodes(graph)
+        if use_canvas_prompt and any(observed.get(node['id'], {}).get('data') != node['data'] for node in old):
+            raise ValueError('重建期间原节点正文或素材发生变化，请用相同参数重试')
         next_nodes = _nodes(staged)
         slots = workspace.digest_slots([observed[ident] for ident in state['nodes'].values()])
         for group in groups:
@@ -451,9 +887,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             cert = node['data'].get('faceCertification')
             if not _valid_face_certificate(cert, _image_output_path(node), images[key]['sha256']):
                 raise ValueError(f'刷新后人物源卡缺本图认证：{key}')
-        models = {'reference': ('Seedance 2.5', {'providerId': _SEEDANCE_MODEL[0],
-                                                'modelId': _SEEDANCE_MODEL[1],
-                                                'mode': _SEEDANCE_REFERENCE_MODES})}
+        models = _reference_models()
         rows = []
         for group in groups:
             ident = state['nodes'][group['id']]
@@ -476,11 +910,19 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         _fit(ui)
         rb_rel = (DELIVERY_RECEIPT.parent / '草稿回读' / f"recreation-{source['group_sha256'][:12]}").as_posix()
         shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_rel / 'screenshots')
-        if changed_only:
+        if changed_only and not scoped:
             new_rows = {row['source_segment_id']: row for row in rows}
             rows = [new_rows.get(group['id']) or unchanged_rows[group['id']] for group in all_groups]
             state['nodes'] = {row['source_segment_id']: row['node_id'] for row in rows}
             state['assets'] = {**previous['assets'], **state['assets']}
+        if scoped:
+            refreshed = {row['source_segment_id']: row for row in previous.get('rows', []) + rows}
+            rows = [refreshed[g['id']] for g in all_groups if g['id'] in refreshed]
+            state['nodes'] = {**previous['nodes'], **state['nodes']}
+            state['assets'] = {**previous['assets'], **state['assets']}
+            state['retired_nodes'] = sorted(set(previous.get('retired_nodes', [])) |
+                                            {previous['nodes'][key] for key in targets})
+            state['incomplete'] = {k: v for k, v in previous.get('incomplete', {}).items() if k not in refreshed}
         label_map = (
             {v: k for k, v in state['assets'].items()}
             | {v: k for k, v in state['nodes'].items()}
@@ -493,15 +935,20 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             label_map=label_map,
             capture_dir=shot_dir,
         )
+        if digest(group_path) != source['group_sha256'] or digest(project / PLAN) != packet['plan_sha256']:
+            raise ValueError('草稿写入期间本地分组稿或分段计划已变更，保留待核节点')
         state.update(phase='after_refresh', rows=rows, readback_path=rb_rel, screenshots=layout_report['screenshots'])
+        if scoped and len(rows) != len(all_groups):
+            state['phase'] = 'canvas_synced'
         if is_new_revision:
             state['append_revision'] = True
-            state['previous'] = previous
+            if not scoped:
+                state['previous'] = previous
             for key in ('face_certification', 'film_png_certification_attempt', 'product_image_size_repair', 'scoped_product_still_revision'):
                 if key in previous:
                     state[key] = previous[key]
             receipt['recreation'] = receipt.pop('recreation_pending')
-        receipt['phase'] = 'after_refresh'
+        receipt['phase'] = state['phase']
         receipt['plan_sha256'] = packet['plan_sha256']
         if bundle:
             packaging = {
@@ -513,13 +960,17 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             }
         receipt['segments'] = _product_delivery_rows(packet, rows, receipt.get('product_pack', {}).get('packaging', {}))
         receipt.setdefault('video_draft_preparation', {}).update(
-            status='saved_and_read_back', written_video_nodes=len(groups))
+            status='saved_and_read_back' if state['phase'] == 'after_refresh' else 'canvas_synced',
+            written_video_nodes=len(rows))
         receipt['video_draft_preparation'].pop('blocker', None)
         save()
         return {
             'ok': True,
             'draft_count': len(rows),
             'written_draft_count': len(groups),
+            'phase': state['phase'],
+            'incomplete': state.get('incomplete', {}),
+            'missing_groups': [g['id'] for g in all_groups if g['id'] not in state['nodes']],
             'receipt_path': str(project / DELIVERY_RECEIPT),
             'min_gap_px': layout_report['min_gap_px'],
             'screenshots': layout_report['screenshots'],
@@ -532,12 +983,8 @@ def verify_recreation_canvas(project, group_path=None, *, host_browser, capture_
     state = receipt.get('recreation')
     if not isinstance(state, dict) or not state.get('nodes'):
         raise ValueError('未找到已写入画布的复刻草稿回执（receipt.recreation），请先运行 write-recreation')
-    kickoff = load_kickoff(project) or {}
-    canvas = kickoff.get('canvas') if isinstance(kickoff.get('canvas'), dict) else {}
-    url = receipt.get('target_url') or canvas.get('target_url')
-    project_id = receipt.get('target_project_id') or canvas.get('target_project_id')
-    if not url or not project_id:
-        raise ValueError('缺少画布 target_url 或 target_project_id')
+    canvas = _inventory_canvas(project, receipt, {})
+    url, project_id = canvas['target_url'], canvas['target_project_id']
     rb_rel = state.get('readback_path') or (DELIVERY_RECEIPT.parent / '草稿回读' / 'verify-recreation').as_posix()
     shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_rel / 'screenshots')
     label_map = (
@@ -584,6 +1031,8 @@ def _product_delivery_rows(packet, observed, packaging):
     by_id = {row['source_segment_id']: row for row in observed}
     output = {}
     for group in packet['groups']:
+        if group['id'] not in by_id:
+            continue
         actual = by_id[group['id']]
         identities = dict(zip(group['reference_keys'], actual['ordered_media'], strict=True))
         for source_id in group['source_segment_ids']:

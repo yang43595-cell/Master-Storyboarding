@@ -615,18 +615,34 @@ def resolve_creation_cli(argv):
 
 
 def write_recreation_cli(argv):
+    from scripts.core.redframe_recreation import CanvasInventoryConflict
+
     parser = argparse.ArgumentParser(description='按本项目已采用编导稿与复刻分组写入并回读红帧草稿（自动等待缩略图查重叠并拍三张验收图，不点击生成）')
     parser.add_argument('--project', type=Path, required=True)
-    parser.add_argument('--groups', type=Path, help='复刻分组稿相对路径（--verify-only 时可省略，默认从回执读取）')
+    parser.add_argument('--groups', type=Path, help='复刻分组稿相对路径；对齐或重建默认读取回执中的分组稿')
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--verify-only', action='store_true', help='只读打开画布等待缩略图加载、核验零重叠并输出全景/素材/草稿三张验收图')
     parser.add_argument('--capture-dir', type=Path, help='可选：验收截图输出目录（默认写入草稿回读目录 screenshots/）')
     parser.add_argument('--append-revision', action='store_true')
     parser.add_argument('--changed-only', action='store_true')
+    parser.add_argument('--sync-canvas', action='store_true', help='只读画布实况，同步本地素材卡和活跃草稿回执')
+    parser.add_argument('--rebuild-segment', action='append', nargs='+', metavar='SEG_ID',
+                        help='在旁侧另建指定段的干净草稿；支持空格、逗号和重复传参')
+    parser.add_argument('--use-canvas-prompt', action='store_true', help='重建前从当前节点读取最新正文及原生引用')
     args = parser.parse_args(argv)
     try:
+        rebuild = [key.strip() for batch in args.rebuild_segment or [] for item in batch for key in item.split(',')]
+        if '' in rebuild or (args.use_canvas_prompt and not rebuild):
+            raise ValueError('--use-canvas-prompt 须配合非空 --rebuild-segment')
+        if (args.sync_canvas or rebuild) and (args.verify_only or args.append_revision or args.changed_only):
+            raise ValueError('同步或重建不能与截图复验、追加修订混用')
+        if args.sync_canvas and rebuild:
+            raise ValueError('--sync-canvas 与 --rebuild-segment 请分开执行')
+        if args.preflight and args.verify_only:
+            raise ValueError('--preflight 与 --verify-only 请选择一项')
         from scripts.core.redframe_recreation import (
             _revision_scope,
+            selected_rebuild_groups,
             recreation_groups,
             verify_recreation_canvas,
             write_recreation,
@@ -645,14 +661,20 @@ def write_recreation_cli(argv):
                 capture_dir=capture_dir,
             )
         else:
-            if not args.groups:
+            if not args.groups and (rebuild or (args.sync_canvas and args.preflight)):
+                receipt = load_draft_receipt(project)
+                state = receipt.get('recreation_pending') or receipt.get('recreation') or {}
+                args.groups = state.get('group_path') or '06_视频/红帧分组稿_1比1.json'
+            if not args.groups and not args.sync_canvas:
                 raise ValueError('非 --verify-only 模式须指定 --groups（如 06_视频/红帧分组稿_1比1.json）')
-            group_path = project / args.groups
+            group_path = project / args.groups if args.groups else None
             if args.preflight:
-                packet, canvas = recreation_groups(project, group_path)
+                packet, canvas = recreation_groups(project, group_path, for_write=True)
                 result = {'ok': True, 'draft_count': len(packet['groups']), 'target_url': canvas['target_url']}
+                if rebuild or args.sync_canvas:
+                    result.update(mode='local_preflight', rebuild_groups=selected_rebuild_groups(packet['groups'], rebuild),
+                                  canvas_observed=False)
                 if args.changed_only:
-                    from scripts.core.draft_delivery import load_draft_receipt
                     if not args.append_revision:
                         raise ValueError('局部另建须使用 --append-revision')
                     changed, _, _ = _revision_scope(project, packet, load_draft_receipt(project).get('recreation', {}))
@@ -668,10 +690,14 @@ def write_recreation_cli(argv):
                     host_browser=task_browser,
                     append_revision=args.append_revision,
                     changed_only=args.changed_only,
+                    sync_canvas=args.sync_canvas, rebuild_segments=rebuild, use_canvas_prompt=args.use_canvas_prompt,
                     capture_dir=capture_dir,
                 )
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    except CanvasInventoryConflict as exc:
+        print(json.dumps({'ok': False, 'error': str(exc), 'conflicts': exc.conflicts}, ensure_ascii=False))
+        return 2
     except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError) as exc:
         print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
         return 2

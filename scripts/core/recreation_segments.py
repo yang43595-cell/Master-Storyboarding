@@ -13,6 +13,7 @@ from .recreation_assets import segment_asset_problems
 from .media_types import MEDIA_EXTENSIONS
 from .product_reference_pack import resolve_product_pack
 from .project_kickoff import load_kickoff
+from .prompt_body import reference_aliases, submitted_body_issues
 
 PLAN = Path("01_原始资料/复刻分段.json")
 PROMPTS = Path("06_视频/复刻视频提示词.json")
@@ -36,6 +37,71 @@ def checked_file(root, item, hashes):
 def segment_reference_keys(segment):
     motion = segment.get("motion")
     return [*([motion] if motion else []), *segment.get("technique_refs", []), *segment["appearance"]]
+
+
+def require_action_chain(segment, plan):
+    sid = segment["id"]
+    chain = segment.get("causal_action_chain")
+    if not isinstance(chain, list) or not chain:
+        raise ValueError(f"{sid} 缺少原片因果动作链 causal_action_chain")
+    triggered = []
+    for beat in chain:
+        if (not isinstance(beat, dict)
+                or any(not isinstance(beat.get(k), str) or not beat[k].strip() for k in ("action", "observer"))
+                or not isinstance(beat.get("dialogue_ids"), list)):
+            raise ValueError(f"{sid} 因果动作链须逐项登记动作、目击者及触发的对白编号（无对白填 []）")
+        triggered.extend(beat["dialogue_ids"])
+    if triggered != segment["dialogue_ids"]:
+        raise ValueError(f"{sid} 因果动作链对白编号须与分段顺序一致")
+    if segment["mode"] == "product":
+        if (not isinstance(segment.get("target_product_action"), str) or not segment["target_product_action"].strip()
+                or segment.get("motion") not in (plan.get("product_pack") or {}).get("operations", [])):
+            raise ValueError(f"{sid} 须写明目标商品真实使用动作并绑定同款实操")
+    if segment["mode"] in {"product", "product-display"} and type(segment.get("face_application")) is not bool:
+        raise ValueError(f"{sid} 须标明是否上脸 face_application")
+    if segment.get("face_application") and segment.get("face_state_ref") not in segment["appearance"]:
+        raise ValueError(f"{sid} 上脸段须引用专属膜态素材卡 face_state_ref")
+
+
+def require_recreation_body(sid, prompt, keys, dialogue_ids, lines, *, inventory_only=False):
+    if not isinstance(prompt, str) or (not inventory_only and prompt.splitlines()[:1] != ["### 素材职责"]):
+        raise ValueError(f"{sid} 正文首行须为 ### 素材职责")
+    issues = [] if inventory_only else submitted_body_issues(prompt)
+    if issues:
+        raise ValueError(f"{sid} 正文未过门禁：" + "；".join(issues))
+    tags = reference_aliases(keys).findall(prompt)
+    if prompt.count("@") != len(tags) or set(tags) != {"@" + key for key in keys}:
+        raise ValueError(f"{sid} 的正文引用缺失或超出本组")
+    cursor = 0
+    for did in dialogue_ids:
+        line = lines.get(did)
+        index = prompt.find(line, cursor) if line else -1
+        if index < 0:
+            raise ValueError(f"{sid} 未按原文和顺序保留 {did}")
+        cursor = index + len(line)
+
+
+def validate_prompt_sources(source, plan, narrative, *, inventory_only=False):
+    rows = source.get("segments")
+    if not isinstance(rows, list) or [r["id"] for r in rows] != [s["id"] for s in plan["segments"]]:
+        raise ValueError("源提示词须逐段同序完整覆盖复刻分段")
+    lines = {row["dialogue_id"]: row["text"] for row in narrative["dialogues"]}
+    for row, seg in zip(rows, plan["segments"], strict=True):
+        require_recreation_body(seg["id"], row["prompt"], segment_reference_keys(seg), seg["dialogue_ids"],
+                                lines, inventory_only=inventory_only)
+        if not inventory_only:
+            require_segment_action(seg, plan, row["prompt"])
+
+
+def require_segment_action(segment, plan, prompt):
+    require_action_chain(segment, plan)
+    if segment["mode"] == "product" and segment["target_product_action"] not in prompt:
+        raise ValueError(f"{segment['id']} 正文缺少已核目标商品动作")
+
+
+def segment_basis(entry, plan, segment):
+    return sha256_json([entry["checksum"], plan["fps"], segment,
+                        [plan["references"][k] for k in segment_reference_keys(segment)]])
 
 
 def _require_plan_source(plan, entry):
@@ -450,9 +516,7 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
                     step["reason"] = "按计划资产用途先写本地提示词，资产补齐后挂图"
                 if sid in written:
                     prompt, previous_basis = written[sid]
-                    basis = sha256_json(
-                        [entry["checksum"], fps, row, [refs[k] for k in segment_reference_keys(row)]]
-                    )
+                    basis = segment_basis(entry, plan, row)
                     if previous_basis is not None and previous_basis != basis:
                         if allow_pending_assets:
                             step["reason"] = "沿用本地稿，核对本段补挂素材并更新交稿依据"
@@ -472,8 +536,8 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
             except (OSError, KeyError, ValueError) as exc:
                 step.update(status="waiting", reason=str(exc))
         steps.append(step)
-    if not ids or cursor != plan["end_frame"] or sorted(lines) != sorted(dialogue):
-        raise ValueError("复刻段未覆盖选定全片或对白遗漏、重复")
+    if not ids or cursor != plan["end_frame"] or lines != list(dialogue):
+        raise ValueError("复刻段未覆盖选定全片或对白遗漏、重复、顺序不符")
     if any(basis is None and sid not in ids for sid, (_, basis) in written.items()):
         raise ValueError("提示词含无来源段号")
     return group_steps(steps + deliveries)

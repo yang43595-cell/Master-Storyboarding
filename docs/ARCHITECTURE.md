@@ -31,7 +31,7 @@ Step 1 [共享上游]: creative-director (narrative_package.py) ──► 02_编
    │       ──► voiceover-to-video-script (video_prompt_package.py + redframe_draft.py / core.redframe_creative)
    │
    └──► [Branch B: depth-guided-recreation — 1:1 深度复刻]
-           depth-guided-recreation (prepare_depth_clips.py, core.recreation_segments, core.recreation_assets)
+           depth-guided-recreation (recreation_package.py, prepare_depth_clips.py, core.recreation_segments, core.recreation_assets)
            ├── 就绪段 ──► voiceover-to-video-script (video_prompt_package.py + redframe_draft.py / core.redframe_recreation)
            └── 改戏段 ──► return_director_segment.py ──► storyboard-planner (director_package.py) ──► 视频交付
 ```
