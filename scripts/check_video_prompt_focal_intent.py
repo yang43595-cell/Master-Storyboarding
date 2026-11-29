@@ -28,7 +28,11 @@ SEGMENT_RE = re.compile(
 )
 BODY_HEADING_RE = re.compile(r"^###[ \t]+(?:提交正文|提示词|模型正文)(?:[ \t]*[（(][^\n]*)?[ \t]*$", re.MULTILINE)
 SUBHEADING_RE = re.compile(r"^###[ \t]+(?P<title>[^\n]+)", re.MULTILINE)
-MODEL_PARTS = {"素材职责", "公共条件", "连续视听正文"}
+MODEL_PARTS = {
+    "素材职责", "公共条件", "连续视听正文",
+    "格式与风格", "素材分工", "分镜正文", "声音", "约束",
+}
+ACTION_PARTS = {"连续视听正文", "分镜正文"}
 CODE_BLOCK_RE = re.compile(r"^```(?:text|txt)?[ \t]*\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 FOCAL_RE = re.compile(r"广角|中长焦|长焦|标准(?:焦段|镜头|倾向)|焦段倾向[：:][ \t]*标准")
 PURPOSE_LABEL_RE = re.compile(r"光学目的[：:][ \t]*\S[^\n]*")
@@ -72,7 +76,7 @@ def _segments(text: str) -> list[tuple[str, str, str]]:
                         break
                     stop = subheadings[j + 1].start() if j + 1 < len(subheadings) else len(section)
                     content = _body_text(section[current.end():stop])
-                    if title == "连续视听正文":
+                    if title in ACTION_PARTS:
                         has_action = bool(content)
                     parts.append(content)
                 body = "\n\n".join(parts).strip() if has_action else ""
