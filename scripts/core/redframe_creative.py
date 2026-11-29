@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
@@ -42,7 +43,7 @@ from .redframe_draft_ui import (
     verify_and_capture_layout,
     wait_for_images_loaded,
 )
-from .redframe_workspace import _image_output_path
+from .redframe_workspace import _image_output_path, _video_output_path
 
 
 def _aliases(names):
@@ -67,6 +68,55 @@ def _read_images_batched(ui, image_nodes: list[dict[str, Any]], batch_size: int 
             if row.get("status") == 200 and row.get("sha256"):
                 out[row["node_id"]] = row["sha256"]
     return out
+
+
+def _read_videos_batched(ui, video_nodes: list[dict[str, Any]], batch_size: int = 8) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for i in range(0, len(video_nodes), batch_size):
+        for row in ui.workspace.digest_video_outputs(video_nodes[i:i + batch_size]):
+            if row.get("status") == 200 and row.get("sha256"):
+                out[row["node_id"]] = row["sha256"]
+    return out
+
+
+def _mp4_dimensions(path: str | Path) -> tuple[int, int]:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return (720, 1280)
+
+    def walk(buf: bytes, start: int, end: int) -> tuple[int, int] | None:
+        pos = start
+        while pos + 8 <= end:
+            size, btype = struct.unpack(">I4s", buf[pos:pos + 8])
+            hdr = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = struct.unpack(">Q", buf[pos + 8:pos + 16])[0]
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                break
+            if btype in (b"moov", b"trak", b"mdia"):
+                found = walk(buf, pos + hdr, pos + size)
+                if found:
+                    return found
+            elif btype == b"tkhd" and size >= hdr + 84:
+                ver = buf[pos + hdr]
+                off = pos + hdr + (88 if ver == 1 else 76)
+                mat_off = pos + hdr + (52 if ver == 1 else 40)
+                if off + 8 <= pos + size:
+                    w_fp, h_fp = struct.unpack(">II", buf[off:off + 8])
+                    w, h = w_fp >> 16, h_fp >> 16
+                    if w > 0 and h > 0:
+                        a, b = struct.unpack(">ii", buf[mat_off:mat_off + 8])
+                        return (h, w) if (a == 0 and b != 0) else (w, h)
+            pos += size
+        return None
+
+    return walk(raw, 0, len(raw)) or (720, 1280)
 
 
 def _digest_slots_batched(workspace, draft_nodes: list[dict[str, Any]], batch_size: int = 6) -> dict[str, list[dict[str, Any]]]:
@@ -219,10 +269,49 @@ def _image_card_sizes(images: dict[str, dict[str, Any]], asset_id_map: dict[str,
         except (OSError, ValueError):
             iw, ih = 3, 4
         ratio = (iw / ih) if ih else 1.0
-        est_w = max(360.0, round(270.0 * ratio + 36.0, 1))
-        est_h = max(480.0, round(300.0 + (200.0 if ih >= iw else 160.0), 1))
+        est_w = max(198.0, round(240.0 * ratio + 18.0, 1))
+        sizes[ident] = (est_w, 360.0)
+    return sizes
+
+
+def _video_card_sizes(videos: dict[str, dict[str, Any]], video_id_map: dict[str, str]) -> dict[str, tuple[float, float]]:
+    sizes: dict[str, tuple[float, float]] = {}
+    for key, mat in videos.items():
+        ident = video_id_map.get(key)
+        if not ident:
+            continue
+        vw, vh = _mp4_dimensions(mat["abs_path"])
+        ratio = (vw / vh) if vh else 0.5625
+        est_w = max(198.0, round(240.0 * ratio + 18.0, 1))
+        est_h = 520.0 if vh >= vw else 400.0
         sizes[ident] = (est_w, est_h)
     return sizes
+
+
+def _fallback_node_size(node: dict[str, Any]) -> tuple[float, float]:
+    ntype = node.get("type")
+    data = node.get("data") or {}
+    label = str(data.get("label") or "").lower()
+    if ntype == "remote-videoGenerationNode":
+        return (220.0, 242.0)
+    if ntype == "remote-videoNode":
+        return (198.0, 520.0)
+    if ntype == "remote-imageGenerationNode":
+        ratio_s = str(data.get("ratio") or "")
+        if ratio_s == "4:3" or "outfit" in label:
+            return (338.0, 410.0)
+        if ratio_s == "16:9":
+            return (445.0, 410.0)
+        if ratio_s == "1:1":
+            return (258.0, 410.0)
+        if ratio_s == "9:16" or label.startswith("sup-"):
+            return (220.0, 450.0)
+        return (220.0, 410.0)
+    if "outfit" in label:
+        return (338.0, 360.0)
+    if "head" in label:
+        return (198.0, 360.0)
+    return (240.0, 360.0)
 
 
 def _layout_module_rows(
@@ -231,10 +320,10 @@ def _layout_module_rows(
     *,
     start_x: float = 720.0,
     start_y: float = 50.0,
-    min_w: float = 360.0,
-    min_h: float = 480.0,
-    gap_x: float = 90.0,
-    gap_y: float = 110.0,
+    min_w: float = 220.0,
+    min_h: float = 242.0,
+    gap_x: float = 36.0,
+    gap_y: float = 40.0,
     size_hints: dict[str, tuple[float, float]] | None = None,
 ) -> tuple[dict[str, tuple[float, float]], float]:
     positions: dict[str, tuple[float, float]] = {}
@@ -246,10 +335,11 @@ def _layout_module_rows(
         cur_x = start_x
         row_h = min_h
         for nid in row_ids:
-            dims = (nodes.get(nid) or {}).get("dimensions") or {}
+            node = nodes.get(nid) or {}
+            fb_w, fb_h = _fallback_node_size(node)
             hw, hh = hints.get(nid, (0.0, 0.0))
-            w = max(min_w, float(dims.get("width") or 0.0), float(hw))
-            h = max(min_h, float(dims.get("height") or 0.0), float(hh))
+            w = max(min_w, fb_w, float(hw))
+            h = max(min_h, fb_h, float(hh))
             positions[nid] = (round(cur_x, 1), round(cur_y, 1))
             cur_x += w + gap_x
             row_h = max(row_h, h)
@@ -258,30 +348,224 @@ def _layout_module_rows(
 
 
 def _asset_bucket(key: str, mat: dict[str, Any]) -> str:
+    if mat.get("product_reference_id") or key.startswith("PROD-"):
+        return "prop"
+    if mat.get("artifact_id") or key.startswith(("SUP-", "VS-")):
+        return "storyboard"
     role = str(mat.get("role") or "")
     roles = set(mat.get("roles") or []) | ({role} if role else set())
-    if key.startswith(("AST-ENV-", "SUP-")) or (roles & {"layout", "state_reference"}):
-        return "scene"
     if (
         key.startswith(("AST-CH-", "F1-", "F2-", "M1-"))
-        or ("identity" in roles)
+        or bool(roles & {"character", "identity"})
         or ("FILM-LOOK" in key)
     ):
         return "character"
+    if key.startswith("AST-ENV-") or ("SCENE" in key) or bool(roles & {"environment", "scene", "layout"}):
+        return "scene"
+    if "state_reference" in roles:
+        return "storyboard"
     return "prop"
 
 
+def _card_display_name(key: str, mat: dict[str, Any], media_kind: str = "image") -> str:
+    clean = key.removeprefix("PROD-")
+    if media_kind == "video":
+        return f"动作·{clean}"
+    bucket = _asset_bucket(key, mat)
+    prefix = {
+        "character": "人物",
+        "scene": "场景",
+        "storyboard": "分镜",
+        "prop": "产品",
+    }[bucket]
+    return f"{prefix}·{clean}"
+
+
+def _draft_columns(count: int) -> int:
+    if count <= 2:
+        return max(1, count)
+    if count <= 6:
+        return 3
+    if count <= 12:
+        return 4
+    return 5
+
+
 def _group_asset_rows(images: dict[str, dict[str, Any]], asset_id_map: dict[str, str]) -> list[list[str]]:
+    char_ids = list(dict.fromkeys(asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "character"))
+    scene_ids = list(dict.fromkeys(asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "scene"))
+    prop_ids = list(dict.fromkeys(asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "prop"))
+    sb_ids = list(dict.fromkeys(asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "storyboard"))
+    prop_cols = 2 if len(prop_ids) <= 4 else 3
     buckets: list[tuple[int, list[str]]] = [
-        (4, [asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "character"]),
-        (4, [asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "scene"]),
-        (3, [asset_id_map[k] for k, m in images.items() if _asset_bucket(k, m) == "prop"]),
+        (2, char_ids),
+        (2, scene_ids),
+        (prop_cols, prop_ids),
+        (2, sb_ids),
     ]
     rows: list[list[str]] = []
     for cols, ids in buckets:
         for i in range(0, len(ids), cols):
             rows.append(ids[i:i + cols])
     return rows
+
+
+def _layout_five_zones(
+    graph: dict[str, Any],
+    *,
+    char_ids: list[str],
+    scene_ids: list[str],
+    prop_image_ids: list[str],
+    action_video_ids: list[str],
+    storyboard_ids: list[str],
+    draft_ids: list[str],
+    size_hints: dict[str, tuple[float, float]] | None = None,
+    start_x: float = 120.0,
+    top_y: float = 400.0,
+) -> tuple[dict[str, tuple[float, float]], list[str]]:
+    """Arrange canvas left-to-right: Character -> Environment -> Product/Action -> Storyboard -> Video Drafts."""
+    nodes = _nodes(graph)
+    edges = graph.get("edges") or []
+    hints = size_hints or {}
+    c_ids = list(dict.fromkeys(char_ids))
+    s_ids = list(dict.fromkeys(scene_ids))
+    p_ids = list(dict.fromkeys(prop_image_ids))
+    v_ids = list(dict.fromkeys(action_video_ids))
+    sb_ids = list(dict.fromkeys(storyboard_ids))
+    d_ids = list(dict.fromkeys(draft_ids))
+    explicit = set(c_ids) | set(s_ids) | set(p_ids) | set(v_ids) | set(sb_ids) | set(d_ids)
+
+    head_gen_ids = sorted(
+        (nid for nid, n in nodes.items()
+         if nid not in explicit and n.get("type") == "remote-imageGenerationNode"
+         and "HEAD" in str(_label(n) or "").upper()),
+        key=lambda nid: str(_label(nodes[nid]) or nid),
+    )
+    outfit_gen_ids = sorted(
+        (nid for nid, n in nodes.items()
+         if nid not in explicit and n.get("type") == "remote-imageGenerationNode"
+         and "OUTFIT" in str(_label(n) or "").upper()),
+        key=lambda nid: str(_label(nodes[nid]) or nid),
+    )
+    gen_set = set(head_gen_ids) | set(outfit_gen_ids)
+    out_targets: dict[str, set[str]] = {}
+    for e in edges:
+        src, tgt = e.get("source"), e.get("target")
+        if src and tgt:
+            out_targets.setdefault(src, set()).add(tgt)
+
+    tpl_ids = sorted(
+        (nid for nid, n in nodes.items()
+         if nid not in explicit and n.get("type") == "remote-imageNode"
+         and bool(out_targets.get(nid)) and out_targets[nid] <= gen_set),
+        key=lambda nid: (0 if "head" in str(_label(nodes[nid]) or "").lower() else 1, str(_label(nodes[nid]) or nid)),
+    )
+    sb_set = set(sb_ids)
+    extra_prop_ids = sorted(
+        (nid for nid, n in nodes.items()
+         if nid not in explicit and nid not in set(tpl_ids)
+         and n.get("type") == "remote-imageNode"
+         and bool(out_targets.get(nid, set()) & sb_set)),
+        key=lambda nid: str(_label(nodes[nid]) or nid),
+    )
+    all_managed = explicit | gen_set | set(tpl_ids) | set(extra_prop_ids)
+    history_ids = sorted(
+        (nid for nid in nodes if nid not in all_managed),
+        key=lambda nid: str(_label(nodes[nid]) or nid),
+    )
+
+    eff_y = top_y
+    positions: dict[str, tuple[float, float]] = {}
+
+    def place_grid(ids: list[str], cols: int, gx: float, gy: float, x0: float, y0: float) -> tuple[float, float]:
+        if not ids:
+            return x0, y0
+        max_r = x0
+        cur_y = y0
+        for r_idx in range(0, len(ids), cols):
+            row = ids[r_idx:r_idx + cols]
+            cx = x0
+            row_h = 0.0
+            for nid in row:
+                fb_w, fb_h = _fallback_node_size(nodes.get(nid) or {})
+                hw, hh = hints.get(nid, (0.0, 0.0))
+                w = max(fb_w, float(hw))
+                h = max(fb_h, float(hh))
+                positions[nid] = (round(cx, 1), round(cur_y, 1))
+                max_r = max(max_r, cx + w)
+                cx += w + gx
+                row_h = max(row_h, h)
+            cur_y += row_h + gy
+        return max_r, cur_y - gy
+
+    INTRA_X, INTRA_Y = 36.0, 40.0
+    SUB_X, ZONE_X = 64.0, 140.0
+    band_left = -1200.0 if (tpl_ids or gen_set) else start_x
+    cur_x = band_left
+    main_bottom = eff_y
+
+    # Zone 1: Character generation chain (Template -> Headshot -> Outfit) + 1x4 Character Boards (2 per row)
+    z1_touched = False
+    for chain_col, after_gap in ((tpl_ids, INTRA_X), (head_gen_ids, INTRA_X), (outfit_gen_ids, 48.0)):
+        if chain_col:
+            r_edge, b_edge = place_grid(chain_col, 1, INTRA_X, INTRA_Y, cur_x, eff_y)
+            cur_x = r_edge + after_gap
+            main_bottom = max(main_bottom, b_edge)
+            z1_touched = True
+    if c_ids:
+        r_edge, b_edge = place_grid(c_ids, 2, INTRA_X, INTRA_Y, cur_x, eff_y)
+        cur_x = r_edge
+        main_bottom = max(main_bottom, b_edge)
+        z1_touched = True
+    elif z1_touched:
+        cur_x -= 48.0
+    if z1_touched:
+        cur_x += ZONE_X
+
+    # Zone 2: Environment assets (2 per row)
+    if s_ids:
+        r_edge, b_edge = place_grid(s_ids, 2, INTRA_X, INTRA_Y, cur_x, eff_y)
+        cur_x = r_edge + ZONE_X
+        main_bottom = max(main_bottom, b_edge)
+
+    # Zone 3: Product stills / props + Action/Application reference videos
+    all_props = p_ids + extra_prop_ids
+    z3_right = cur_x
+    if all_props:
+        p_cols = 2 if len(all_props) <= 6 else 3
+        r_stills, b_edge = place_grid(all_props, p_cols, INTRA_X, INTRA_Y, cur_x, eff_y)
+        z3_right = r_stills
+        main_bottom = max(main_bottom, b_edge)
+        vid_x = r_stills + SUB_X
+    else:
+        vid_x = cur_x
+    if v_ids:
+        v_cols = 2 if len(v_ids) <= 4 else 3
+        r_vids, b_edge = place_grid(v_ids, v_cols, INTRA_X, INTRA_Y, vid_x, eff_y)
+        z3_right = max(z3_right, r_vids)
+        main_bottom = max(main_bottom, b_edge)
+    if all_props or v_ids:
+        cur_x = z3_right + ZONE_X
+
+    # Zone 4: Storyboard supplements (2 per row)
+    if sb_ids:
+        r_edge, b_edge = place_grid(sb_ids, 2, INTRA_X, INTRA_Y, cur_x, eff_y)
+        cur_x = r_edge + ZONE_X
+        main_bottom = max(main_bottom, b_edge)
+
+    # Zone 5: Video generation draft nodes (flexible columns by segment count)
+    if d_ids:
+        _, b_edge = place_grid(d_ids, _draft_columns(len(d_ids)), 60.0, 78.0, cur_x, eff_y)
+        main_bottom = max(main_bottom, b_edge)
+
+    managed_assets = [nid for nid in positions if nid not in set(d_ids)]
+
+    # History / Superseded candidates: neatly parked below the main 5-zone band
+    if history_ids:
+        hist_y = round(main_bottom + 240.0, 1)
+        place_grid(history_ids, 4, 48.0, 56.0, band_left, hist_y)
+
+    return positions, managed_assets
 
 
 def write_creative(project: Path, *, host_browser, capture_dir: Path | None = None) -> dict[str, Any]:
@@ -299,13 +583,15 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         receipt = load_draft_receipt(project)
         receipt.update(target_url=url, target_project_id=project_id)
         state_key = f"creative_{packet['revision']}_{packet['prompt_sha256'][:8]}"
-        state = receipt.setdefault(state_key, {**source, "nodes": {}, "assets": {}})
+        state = receipt.setdefault(state_key, {**source, "nodes": {}, "assets": {}, "action_videos": {}})
+        state.setdefault("action_videos", {})
 
         def save():
             write_json(project / DELIVERY_RECEIPT, receipt)
 
         materials = {m["reference"][1:]: m for g in groups for m in g["materials"]}
         images = {k: m for k, m in materials.items() if _media_kind(m) == "image"}
+        action_videos = {k: m for k, m in materials.items() if _media_kind(m) == "video"}
         required_faces = {
             k for k, m in images.items()
             if m.get("requires_face_certification") and "无头" not in Path(m["abs_path"]).name
@@ -325,10 +611,16 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             for aid in v["assets"].values()
         }
         init_nodes = _nodes(workspace.read_canvas())
-        cand_img_nodes = [n for n in init_nodes.values() if n.get("type") == "remote-imageNode"]
+        cand_img_nodes = [
+            n for n in init_nodes.values()
+            if n.get("type") in {"remote-imageNode", "remote-imageGenerationNode"} and _image_output_path(n)
+        ]
         init_hashes = _read_images_batched(ui, cand_img_nodes) if cand_img_nodes else {}
         by_hash: dict[str, str] = {}
-        for n in sorted(cand_img_nodes, key=lambda x: (x["id"] not in prior_asset_ids, x["id"])):
+        for n in sorted(
+            cand_img_nodes,
+            key=lambda x: (x.get("type") != "remote-imageGenerationNode", x["id"] not in prior_asset_ids, x["id"]),
+        ):
             h = init_hashes.get(n["id"])
             if h and h not in by_hash:
                 by_hash[h] = n["id"]
@@ -336,15 +628,32 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         created_asset_labels: dict[str, str] = {}
         for key, mat in images.items():
             if key in state["assets"] and state["assets"][key] in init_nodes and init_hashes.get(state["assets"][key]) == mat["sha256"]:
-                print("已绑定源卡", key, state["assets"][key], flush=True)
+                aid = state["assets"][key]
+                marker = state.get("creating")
+                if isinstance(marker, dict) and (marker.get("field"), marker.get("key")) == ("assets", key):
+                    state.pop("creating", None)
+                    save()
+                    created_asset_labels[aid] = _card_display_name(key, mat, "image")
+                old_lbl = str(_label(init_nodes[aid]) or "")
+                if init_nodes[aid].get("type") == "remote-imageNode" and old_lbl.startswith("1:1参考｜"):
+                    created_asset_labels[aid] = _card_display_name(key, mat, "image")
+                print("已绑定源卡", key, aid, flush=True)
                 continue
-            if key not in state["assets"] and mat["sha256"] in by_hash:
-                state["assets"][key] = by_hash[mat["sha256"]]
+            if mat["sha256"] in by_hash:
+                aid = by_hash[mat["sha256"]]
+                state["assets"][key] = aid
+                marker = state.get("creating")
+                if isinstance(marker, dict) and (marker.get("field"), marker.get("key")) == ("assets", key):
+                    state.pop("creating", None)
+                    created_asset_labels[aid] = _card_display_name(key, mat, "image")
                 save()
-                print("复用同哈希源卡", key, state["assets"][key], flush=True)
+                old_lbl = str(_label(init_nodes[aid]) or "")
+                if init_nodes[aid].get("type") == "remote-imageNode" and old_lbl.startswith("1:1参考｜"):
+                    created_asset_labels[aid] = _card_display_name(key, mat, "image")
+                print("复用同哈希源卡", key, aid, flush=True)
                 continue
             was_known = key in state["assets"]
-            name = f"1:1参考｜{packet['revision']}｜{key}"
+            name = _card_display_name(key, mat, "image")
             ident = _reuse_or_create(
                 ui, state, "assets", key, name,
                 lambda x, y, p=Path(mat["abs_path"]): ui.upload_source(p, x, y),
@@ -353,6 +662,53 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             if not was_known:
                 created_asset_labels[ident] = name
             print("素材卡", key, ident, flush=True)
+
+        cand_vid_nodes = [
+            n for n in init_nodes.values()
+            if n.get("type") == "remote-videoNode" and _video_output_path(n)
+        ]
+        init_vid_hashes = _read_videos_batched(ui, cand_vid_nodes) if cand_vid_nodes else {}
+        vid_by_hash: dict[str, str] = {}
+        for n in sorted(cand_vid_nodes, key=lambda x: x["id"]):
+            h = init_vid_hashes.get(n["id"])
+            if h and h not in vid_by_hash:
+                vid_by_hash[h] = n["id"]
+
+        for key, mat in action_videos.items():
+            if (
+                key in state["action_videos"]
+                and state["action_videos"][key] in init_nodes
+                and init_vid_hashes.get(state["action_videos"][key]) == mat["sha256"]
+            ):
+                vid = state["action_videos"][key]
+                marker = state.get("creating")
+                if isinstance(marker, dict) and (marker.get("field"), marker.get("key")) == ("action_videos", key):
+                    state.pop("creating", None)
+                    save()
+                    created_asset_labels[vid] = _card_display_name(key, mat, "video")
+                print("已绑定动作视频卡", key, vid, flush=True)
+                continue
+            if mat["sha256"] in vid_by_hash:
+                vid = vid_by_hash[mat["sha256"]]
+                state["action_videos"][key] = vid
+                marker = state.get("creating")
+                if isinstance(marker, dict) and (marker.get("field"), marker.get("key")) == ("action_videos", key):
+                    state.pop("creating", None)
+                    created_asset_labels[vid] = _card_display_name(key, mat, "video")
+                save()
+                print("复用同哈希动作视频卡", key, vid, flush=True)
+                continue
+            was_known = key in state["action_videos"]
+            name = _card_display_name(key, mat, "video")
+            ident = _reuse_or_create(
+                ui, state, "action_videos", key, name,
+                lambda x, y, p=Path(mat["abs_path"]): ui.upload_video_source(p, x, y),
+                save, expected_hash=mat["sha256"], reload_after_rename=False, expected_media="video",
+            )
+            if not was_known:
+                created_asset_labels[ident] = name
+            print("动作视频卡", key, ident, flush=True)
+
         if created_asset_labels:
             graph = workspace.read_canvas()
             staged_assets = deepcopy(graph)
@@ -364,56 +720,35 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
 
         graph = workspace.read_canvas()
         nodes = _nodes(graph)
-        image_checks = _read_images_batched(ui, [nodes[state["assets"][k]] for k in images])
-        if any(image_checks.get(state["assets"][k]) != m["sha256"] for k, m in images.items()):
-            raise ValueError("源素材卡的实际字节与视频提示词不符")
+        if images:
+            image_checks = _read_images_batched(ui, [nodes[state["assets"][k]] for k in images])
+            if any(image_checks.get(state["assets"][k]) != m["sha256"] for k, m in images.items()):
+                raise ValueError("源素材卡的实际字节与视频提示词不符")
+        if action_videos:
+            video_checks = _read_videos_batched(ui, [nodes[state["action_videos"][k]] for k in action_videos])
+            if any(video_checks.get(state["action_videos"][k]) != m["sha256"] for k, m in action_videos.items()):
+                raise ValueError("动作视频卡的实际字节与视频提示词不符")
 
-        new_images = {k: m for k, m in images.items() if state["assets"][k] not in prior_asset_ids}
-        own_ids = {state["assets"][k] for k in new_images} | set(state["nodes"].values())
-        other_nodes = [n for n in nodes.values() if n["id"] not in own_ids]
-        asset_rows = _group_asset_rows(new_images, state["assets"]) if new_images else []
-        asset_size_hints = _image_card_sizes(new_images, state["assets"]) if new_images else {}
-        est_total_h = (
-            len(asset_rows) * 610.0
-            + (180.0 if asset_rows else 0.0)
-            + math.ceil(len(groups) / 4) * 810.0
+        char_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "character"]
+        scene_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "scene"]
+        prop_image_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "prop"]
+        storyboard_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "storyboard"]
+        action_video_ids = [state["action_videos"][k] for k in action_videos]
+        size_hints = _image_card_sizes(images, state["assets"]) | _video_card_sizes(action_videos, state["action_videos"])
+
+        pre_positions, _ = _layout_five_zones(
+            graph,
+            char_ids=char_ids,
+            scene_ids=scene_ids,
+            prop_image_ids=prop_image_ids,
+            action_video_ids=action_video_ids,
+            storyboard_ids=storyboard_ids,
+            draft_ids=[state["nodes"][g["id"]] for g in groups if g["id"] in state["nodes"]],
+            size_hints=size_hints,
         )
-        if other_nodes:
-            other_min_y = min(float(n["position"]["y"]) for n in other_nodes)
-            other_max_y = max(
-                float(n["position"]["y"]) + float(n.get("dimensions", {}).get("height") or 480)
-                for n in other_nodes
-            )
-            other_max_x = max(
-                float(n["position"]["x"]) + float(n.get("dimensions", {}).get("width") or 440)
-                for n in other_nodes
-            )
-            if (other_max_y + 220.0 + est_total_h - other_min_y) > 7200.0:
-                module_x = round(other_max_x + 420.0, 1)
-                mid_y = (other_min_y + other_max_y) / 2.0
-                asset_y = round(max(other_min_y, mid_y - est_total_h / 2.0), 1)
-            else:
-                module_x = 720.0
-                asset_y = other_max_y + 220.0
-        else:
-            module_x = 720.0
-            asset_y = 50.0
-        if new_images:
-            asset_positions, after_assets_y = _layout_module_rows(
-                nodes,
-                asset_rows,
-                start_x=module_x,
-                start_y=asset_y,
-                min_w=360.0,
-                min_h=480.0,
-                gap_x=90.0,
-                gap_y=110.0,
-                size_hints=asset_size_hints,
-            )
-            _position(ui, asset_positions)
+        if pre_positions:
+            _position(ui, pre_positions)
             _fit(ui)
-        else:
-            after_assets_y = asset_y - 180.0
 
         attempts = receipt.setdefault("face_certification_attempts", {})
         for key in sorted(required_faces):
@@ -440,19 +775,17 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
                 workspace.write_canvas(graph, staged_nodes)
             _reload(ui)
 
-        nodes_now = _nodes(workspace.read_canvas())
+        graph_now = workspace.read_canvas()
         draft_id_list = [state["nodes"][g["id"]] for g in groups]
-        draft_rows = [draft_id_list[i:i + 4] for i in range(0, len(draft_id_list), 4)]
-        base_y = after_assets_y + 180.0
-        draft_positions, _ = _layout_module_rows(
-            nodes_now,
-            draft_rows,
-            start_x=module_x,
-            start_y=base_y,
-            min_w=440.0,
-            min_h=680.0,
-            gap_x=110.0,
-            gap_y=130.0,
+        draft_positions, _ = _layout_five_zones(
+            graph_now,
+            char_ids=char_ids,
+            scene_ids=scene_ids,
+            prop_image_ids=prop_image_ids,
+            action_video_ids=action_video_ids,
+            storyboard_ids=storyboard_ids,
+            draft_ids=draft_id_list,
+            size_hints=size_hints,
         )
         _position(ui, draft_positions)
         _wire_image_slots(ui, groups, state)
@@ -474,25 +807,30 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             workspace.write_canvas(graph, staged)
         _reload(ui)
 
-        post_nodes = _nodes(workspace.read_canvas())
-        final_draft_positions, _ = _layout_module_rows(
-            post_nodes,
-            draft_rows,
-            start_x=module_x,
-            start_y=base_y,
-            min_w=440.0,
-            min_h=680.0,
-            gap_x=110.0,
-            gap_y=130.0,
+        post_graph = workspace.read_canvas()
+        final_positions, managed_assets = _layout_five_zones(
+            post_graph,
+            char_ids=char_ids,
+            scene_ids=scene_ids,
+            prop_image_ids=prop_image_ids,
+            action_video_ids=action_video_ids,
+            storyboard_ids=storyboard_ids,
+            draft_ids=draft_id_list,
+            size_hints=size_hints,
         )
-        _position(ui, final_draft_positions)
+        _position(ui, final_positions)
 
         graph = workspace.read_canvas()
         obs_nodes = _nodes(graph)
         slots = _digest_slots_batched(workspace, [obs_nodes[i] for i in state["nodes"].values()])
-        checked = _read_images_batched(ui, [obs_nodes[state["assets"][k]] for k in images])
-        if any(checked.get(state["assets"][k]) != m["sha256"] for k, m in images.items()):
-            raise ValueError("刷新后图片源卡字节变化")
+        if images:
+            checked = _read_images_batched(ui, [obs_nodes[state["assets"][k]] for k in images])
+            if any(checked.get(state["assets"][k]) != m["sha256"] for k, m in images.items()):
+                raise ValueError("刷新后图片源卡字节变化")
+        if action_videos:
+            checked_v = _read_videos_batched(ui, [obs_nodes[state["action_videos"][k]] for k in action_videos])
+            if any(checked_v.get(state["action_videos"][k]) != m["sha256"] for k, m in action_videos.items()):
+                raise ValueError("刷新后动作视频卡字节变化")
         for key in sorted(required_faces):
             node = obs_nodes[state["assets"][key]]
             if not _valid_face_certificate(node["data"].get("faceCertification"), _image_output_path(node), images[key]["sha256"]):
@@ -549,14 +887,21 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         observed_sha = sha256_json(observed_doc)
         rb_dir = DELIVERY_RECEIPT.parent / "草稿回读" / f"creative-{frozen_sha[:16]}"
         shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_dir / "screenshots")
+        managed_asset_set = set(managed_assets) | set(state["assets"].values()) | set(state["action_videos"].values())
         label_map = (
-            {v: k for k, v in state["assets"].items()}
+            {nid: str(_label(obs_nodes[nid]) or nid) for nid in managed_asset_set if nid in obs_nodes}
+            | {v: k for k, v in state["assets"].items()}
+            | {v: k for k, v in state["action_videos"].items()}
             | {v: k for k, v in state["nodes"].items()}
         )
-        wait_for_images_loaded(page, set(state["assets"].values()))
+        img_wait_ids = {
+            nid for nid in managed_asset_set
+            if (obs_nodes.get(nid) or {}).get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
+        }
+        wait_for_images_loaded(page, img_wait_ids)
         layout_report = verify_and_capture_layout(
             page,
-            asset_ids={state["assets"][k] for k in new_images} or set(state["assets"].values()),
+            asset_ids=managed_asset_set,
             draft_ids=set(state["nodes"].values()),
             label_map=label_map,
             capture_dir=shot_dir,
@@ -584,7 +929,13 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
                 "plan_sha256": frozen_sha,
                 "readback_path": rb_dir.as_posix(),
             }
-        state.update(phase="after_refresh", rows=rows, readback_path=rb_dir.as_posix(), screenshots=layout_report["screenshots"])
+        state.update(
+            phase="after_refresh",
+            rows=rows,
+            managed_assets=managed_assets,
+            readback_path=rb_dir.as_posix(),
+            screenshots=layout_report["screenshots"],
+        )
         save()
         return {
             "ok": True,
@@ -613,10 +964,6 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         raise ValueError(f"未找到修订 {packet['revision']} 已写入画布的草稿回执，请先运行 write-creative")
     rb_rel = state.get("readback_path") or (DELIVERY_RECEIPT.parent / "草稿回读" / f"verify-{packet['revision']}").as_posix()
     shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_rel / "screenshots")
-    label_map = (
-        {v: k for k, v in (state.get("assets") or {}).items()}
-        | {v: k for k, v in (state.get("nodes") or {}).items()}
-    )
     def _graph_signature(g: dict[str, Any]) -> tuple:
         ns = sorted(
             (n.get("id"), n.get("type"), round(float((n.get("position") or {}).get("x", 0)), 1),
@@ -631,11 +978,25 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         return (ns, es)
 
     with open_workspace(host_browser, url, project_id) as workspace:
-        before_sig = _graph_signature(workspace.read_canvas())
+        before_graph = workspace.read_canvas()
+        before_sig = _graph_signature(before_graph)
+        obs_nodes = _nodes(before_graph)
+        asset_ids = (
+            set(state.get("managed_assets") or [])
+            | set((state.get("assets") or {}).values())
+            | set((state.get("action_videos") or {}).values())
+        )
+        asset_ids = {nid for nid in asset_ids if nid in obs_nodes}
+        label_map = (
+            {nid: str(_label(obs_nodes[nid]) or nid) for nid in asset_ids}
+            | {v: k for k, v in (state.get("assets") or {}).items()}
+            | {v: k for k, v in (state.get("action_videos") or {}).items()}
+            | {v: k for k, v in (state.get("nodes") or {}).items()}
+        )
         page = workspace.page
         layout_report = verify_and_capture_layout(
             page,
-            asset_ids=set((state.get("assets") or {}).values()),
+            asset_ids=asset_ids,
             draft_ids=set((state.get("nodes") or {}).values()),
             label_map=label_map,
             capture_dir=shot_dir,

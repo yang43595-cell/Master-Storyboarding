@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import time
 
+from .prompt_body import reference_aliases as _aliases
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .redframe_image_ui import ImageUIError, RedframeImageUI, _ident
@@ -19,10 +20,6 @@ from .redframe_workspace import NativeTag, RedframeWorkspace, video_generation_r
 _SEEDANCE_MODEL = ['volcengineArkVideo', 'doubao-seedance-2-5-260628']
 _SEEDANCE_REFERENCE_MODE = ['imageReference:30', 'videoReference:10', 'audioReference:10']
 _SEEDANCE_REFERENCE_MODES = [list(mode) for mode in permutations(_SEEDANCE_REFERENCE_MODE)]
-
-
-def _aliases(keys):
-    return re.compile('|'.join(re.escape('@' + key) for key in sorted(keys, key=len, reverse=True)))
 
 
 def canvas_nodes(graph):
@@ -69,8 +66,8 @@ def _draft_data(node, node_id):
     return data
 
 
-def _native_content(ident, data, media, kinds, models, *, linked=False):
-    if data.get('outputs') != {}:
+def _native_content(ident, data, media, kinds, models, *, linked=False, read_source=False):
+    if not read_source and data.get('outputs') != {}:
         raise ValueError(f'{ident} 缺少草稿节点的空输出字段')
     mode = data['videoMode']
     model_name, capabilities = models[mode]
@@ -429,9 +426,14 @@ def _read_images(ui, image_nodes):
     return {row['node_id']: row['sha256'] for row in ui.workspace.digest_image_outputs(image_nodes)}
 
 
-def _collect(group, node_id, graph, image_ids, slots):
+def _read_videos(ui, video_nodes):
+    return {row['node_id']: row['sha256'] for row in ui.workspace.digest_video_outputs(video_nodes)}
+
+
+def _collect(group, node_id, graph, image_ids, slots, *, read_source=False):
     nodes = _nodes(graph)
-    data = _video_data(nodes[node_id])
+    node = nodes[node_id]
+    data = node['data'] if read_source and node['type'] == 'remote-videoGenerationNode' else _video_data(node)
     actual_edges = [e for e in graph['edges'] if e['target'] == node_id]
     refs = iter(slots)
     identities, ordered = [], []
@@ -507,21 +509,32 @@ def _configure(ui, group, ident, image_ids, project, canvas):
 
 
 def _rename_new_node(ui, ident, name, *, reload_page=True):
-    graph = ui.workspace.read_canvas()
-    updated = deepcopy(graph)
-    _nodes(updated)[ident]['data']['label'] = name
-    if updated != graph:
-        ui.workspace.write_canvas(graph, updated)
-        if reload_page:
-            _reload(ui)
+    for attempt in range(4):
+        graph = ui.workspace.read_canvas()
+        updated = deepcopy(graph)
+        _nodes(updated)[ident]['data']['label'] = name
+        if updated != graph:
+            try:
+                ui.workspace.write_canvas(graph, updated)
+            except Exception as exc:
+                if 'canvas_changed' in str(exc) and attempt < 3:
+                    ui.page.wait_for_timeout(600)
+                    continue
+                raise
+            if reload_page:
+                _reload(ui)
+        break
     if _label(_nodes(ui.workspace.read_canvas())[ident]) != name:
         raise ValueError(f'原生节点改名未保存：{ident}')
 
 
-def _reuse_or_create(ui, state, field, key, name, create, save, *, expected_hash=None, reload_after_rename=True):
+def _reuse_or_create(ui, state, field, key, name, create, save, *, expected_hash=None, reload_after_rename=True,
+                     expected_media='image'):
     graph = ui.workspace.read_canvas()
     nodes = _nodes(graph)
     registered = state[field]
+    expected_node_type = 'remote-videoNode' if expected_media == 'video' else 'remote-imageNode'
+    read_media = _read_videos if expected_media == 'video' else _read_images
     if key in registered:
         # A registered native ID must always be the exact original card/draft.
         ident = registered[key]
@@ -535,9 +548,19 @@ def _reuse_or_create(ui, state, field, key, name, create, save, *, expected_hash
         if not new_ids:
             raise ValueError(f'原节点创建结果未知，核实画布前不能再建：{name}')
         found = [ident for ident in new_ids if _label(nodes[ident]) == name]
+        observed_id = marker.get('observed_id')
+        if observed_id and observed_id in new_ids:
+            candidate = nodes[observed_id]
+            if expected_hash:
+                if read_media(ui, [candidate]).get(observed_id) != expected_hash:
+                    raise ValueError(f'创建中的素材字节变化：{name}')
+            else:
+                _video_data(candidate)
+            _rename_new_node(ui, observed_id, name, reload_page=reload_after_rename)
+            found = [observed_id]
         if not found and expected_hash and len(new_ids) == 1:
             ident, = new_ids
-            if nodes[ident]['type'] == 'remote-imageNode' and _read_images(ui, [nodes[ident]]).get(ident) == expected_hash:
+            if nodes[ident]['type'] == expected_node_type and read_media(ui, [nodes[ident]]).get(ident) == expected_hash:
                 _rename_new_node(ui, ident, name, reload_page=reload_after_rename)
                 found = [ident]
         if len(found) != 1:
@@ -552,10 +575,12 @@ def _reuse_or_create(ui, state, field, key, name, create, save, *, expected_hash
     state['creating'] = {'field': field, 'key': key, 'name': name, 'before_ids': sorted(nodes)}
     save()
     ident = create(*_empty_point(ui))
+    state['creating']['observed_id'] = ident
+    save()
     node = _nodes(ui.workspace.read_canvas())[ident]
     if expected_hash:
-        if _read_images(ui, [node]).get(ident) != expected_hash:
-            raise ValueError(f'上传图片的原件字节不符：{ident}')
+        if read_media(ui, [node]).get(ident) != expected_hash:
+            raise ValueError(f'上传素材的原件字节不符：{ident}')
     else:
         _video_data(node)
     _rename_new_node(ui, ident, name, reload_page=reload_after_rename)

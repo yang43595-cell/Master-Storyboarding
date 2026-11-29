@@ -258,6 +258,15 @@ def test_image_source_card_download_uses_native_output_path_and_bounded_transpor
     assert page.calls[0]['payload'] == {'slots': [{'path': 'assets/source/original.png', 'family': 'image'}]}
 
 
+def test_video_source_card_download_uses_native_output_path_and_bounded_transport():
+    page = PageReplies({'results': [{'status': 200, 'error': None, 'bytes': 84, 'sha256': 'b' * 64}]})
+    source = {'id': 'vid-src', 'type': 'remote-videoNode',
+              'data': {'outputs': {'video': {'value': {'url': 'assets/vid-src/action.mp4'}}}}}
+    result, = RedframeWorkspace(page, 'project').digest_video_outputs([source])
+    assert (result['node_id'], result['path'], result['sha256']) == ('vid-src', 'assets/vid-src/action.mp4', 'b' * 64)
+    assert page.calls[0]['payload'] == {'slots': [{'path': 'assets/vid-src/action.mp4', 'family': 'video'}]}
+
+
 def test_image_source_card_cannot_download_another_nodes_file():
     page = PageReplies()
     source = {'id': 'source', 'type': 'remote-imageNode',

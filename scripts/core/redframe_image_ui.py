@@ -19,7 +19,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .redframe_workspace import (NativeTag, REDFRAME_ORIGIN, RedframeWorkspace, RedframeWorkspaceError,
-                                 _image_output_path, _retryable)
+                                 _image_output_path, _retryable, _video_output_path)
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
@@ -217,7 +217,8 @@ class RedframeImageUI:
         if save_baseline:
             save_baseline(sorted(before))
         self.page.mouse.click(x, y, button='right')
-        kind = 'remote-imageNode' if path else generation_kind
+        is_video_upload = bool(path and Path(path).suffix.lower() in {'.mp4', '.mov', '.webm'})
+        kind = ('remote-videoNode' if is_video_upload else 'remote-imageNode') if path else generation_kind
         try:
             menu = self.page.locator('[role="menu"]:visible')
             if path:
@@ -243,8 +244,12 @@ class RedframeImageUI:
                 found = [node for node in graph['nodes'] if node['id'] not in before and node.get('type') == kind]
                 if len(found) > 1:
                     raise ImageUIError('create image node', 'multiple new nodes; inspect original canvas', mutation_unknown=True)
-                return found[0]['id'] if found else None
-            return self._wait_canvas(created, 'create image node', timeout=60 if save_baseline else 10)
+                if not found:
+                    return None
+                if is_video_upload and _video_output_path(found[0]) is None:
+                    return None
+                return found[0]['id']
+            return self._wait_canvas(created, 'create image node', timeout=60 if (save_baseline or is_video_upload) else 10)
         except ImageUIError as exc:
             exc.previous_node_ids = sorted(before)
             raise
@@ -287,6 +292,12 @@ class RedframeImageUI:
                 image.load()
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise ValueError(f'cannot decode local reference image as PNG, JPEG or WebP: {path}') from exc
+        return self._new_node(x, y, path=path)
+
+    def upload_video_source(self, path, x, y):
+        path = Path(path).resolve()
+        if not path.is_file() or path.suffix.lower() not in {'.mp4', '.mov', '.webm'} or path.stat().st_size == 0:
+            raise ValueError('expected an existing local reference video')
         return self._new_node(x, y, path=path)
 
     def ensure_face_certification(self, node_id, sha256, attempts, save, *, expected_url=None):

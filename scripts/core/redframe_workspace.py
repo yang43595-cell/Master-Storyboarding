@@ -424,6 +424,23 @@ class RedframeWorkspace:
         results = self._read('attachments', {'slots': slots}, slots=slots)
         return [{**record, **result} for record, result in zip(records, results)]
 
+    def digest_video_outputs(self, nodes):
+        """Read exact source-card video bytes through the existing bounded transport."""
+        records, slots, seen = [], [], set()
+        for node in nodes:
+            node_id = node.get('id') if isinstance(node, dict) else None
+            if (not isinstance(node_id, str) or not _ID.fullmatch(node_id) or node_id in seen
+                    or node.get('type') != 'remote-videoNode'):
+                raise ValueError('expected unique native source video nodes')
+            path = _video_output_path(node)
+            if path is None:
+                raise ValueError(f'source video has no native output: {node_id}')
+            seen.add(node_id)
+            records.append({'node_id': node_id, 'path': path})
+            slots.append({'path': path, 'family': 'video'})
+        results = self._read('attachments', {'slots': slots}, slots=slots)
+        return [{**record, **result} for record, result in zip(records, results)]
+
     def digest_slots(self, nodes):
         """Hash persisted attachment files directly, in the canvas's slot order."""
         out = {}
@@ -469,4 +486,10 @@ def _slot_path(path, node_id):
 def _image_output_path(node):
     image = node['data'].get('outputs', {}).get('image') or {}
     path = (image.get('value') or {}).get('url')
+    return path if _slot_path(path, node['id']) else None
+
+
+def _video_output_path(node):
+    video = node['data'].get('outputs', {}).get('video') or {}
+    path = (video.get('value') or {}).get('url')
     return path if _slot_path(path, node['id']) else None

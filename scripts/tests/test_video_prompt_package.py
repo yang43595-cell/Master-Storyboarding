@@ -400,11 +400,42 @@ def test_creative_asset_grouping_and_aspect_width_layout(tmp_path: Path) -> None
     }
     asset_map = {"F1-FACE": "n1", "AST-003@F2": "n2", "VS-OPEN": "n3", "PROD-BOX": "n4"}
     rows = rc._group_asset_rows(images, asset_map)
-    assert rows == [["n1", "n2"], ["n3"], ["n4"]]
+    assert rows == [["n1", "n2"], ["n4"], ["n3"]]
     hints = rc._image_card_sizes(images, asset_map)
-    assert hints["n2"][0] > 550.0
+    assert hints["n2"][0] > 480.0
     pos, _ = rc._layout_module_rows({}, [["n2", "n1"]], start_x=100.0, start_y=50.0, gap_x=90.0, size_hints=hints)
     assert pos["n1"][0] >= pos["n2"][0] + hints["n2"][0] + 90.0
+
+    # Five-zone left-to-right ordering: Character -> Environment -> Product/Action -> Storyboard -> Video Drafts
+    graph = {
+        "nodes": [
+            {"id": "n1", "type": "remote-imageNode", "data": {"label": "人物·F1-FACE"}},
+            {"id": "n2", "type": "remote-imageNode", "data": {"label": "人物·F2"}},
+            {"id": "s1", "type": "remote-imageNode", "data": {"label": "场景·餐客厅"}},
+            {"id": "n4", "type": "remote-imageNode", "data": {"label": "产品·BOX"}},
+            {"id": "v1", "type": "remote-videoNode", "data": {"label": "动作·01"}},
+            {"id": "n3", "type": "remote-imageGenerationNode", "data": {"label": "分镜·VS-OPEN", "ratio": "9:16"}},
+            {"id": "d1", "type": "remote-videoGenerationNode", "data": {"label": "SEG-01"}},
+            {"id": "old1", "type": "remote-imageGenerationNode", "data": {"label": "OLD-CANDIDATE"}},
+        ],
+        "edges": [],
+    }
+    z_pos, managed = rc._layout_five_zones(
+        graph,
+        char_ids=["n1", "n2"],
+        scene_ids=["s1"],
+        prop_image_ids=["n4"],
+        action_video_ids=["v1"],
+        storyboard_ids=["n3"],
+        draft_ids=["d1"],
+        size_hints=hints,
+    )
+    assert z_pos["n1"][0] < z_pos["n2"][0] < z_pos["s1"][0] < z_pos["n4"][0] < z_pos["v1"][0] < z_pos["n3"][0] < z_pos["d1"][0]
+    assert z_pos["old1"][1] > z_pos["n1"][1] + 300.0
+    assert set(managed) == {"n1", "n2", "s1", "n4", "v1", "n3"}
+    assert rc._card_display_name("PROD-BOX", images["PROD-BOX"], "image") == "产品·BOX"
+    assert rc._card_display_name("ACT-01", {}, "video") == "动作·ACT-01"
+    assert rc._draft_columns(9) == 4
 
 
 def test_supplement_shot_scope_gate_and_director_show_scene_and_verify_only_flag(tmp_path: Path) -> None:
