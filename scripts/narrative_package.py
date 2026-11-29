@@ -427,7 +427,7 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
         if active.get("status") == "awaiting_impact_confirmation":
             rc.confirm_impact(project, change_id=chg_id, approval_ref=getattr(args, "impact_ref", None) or f"chat://revision-impact/{chg_id}")
             active = rc.show_change(project).get("active_change") or {}
-        if active.get("status") == "awaiting_candidate":
+        if active.get("status") in {"awaiting_candidate", "awaiting_review", "awaiting_candidate_confirmation", "blocked"}:
             rc.record_candidate(project, change_id=chg_id, artifact_id=art_id, logical_id="narrative.package",
                                 artifact_type="narrative.package", candidate_path=pkg_rel, revision=rev, depends_on=[])
     sha = _sha256(pkg_path)

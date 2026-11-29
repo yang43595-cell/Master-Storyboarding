@@ -157,6 +157,10 @@ class RedframeImageUI:
         locator.wait_for(state='attached', timeout=self.timeout)
         return self._unique(locator, 'node locator')
 
+    def fit_view(self):
+        """Fit the canvas inside the task viewport."""
+        self._click(self.page.get_by_role('button', name='适应视图', exact=True), 'fit canvas')
+
     def focus(self, node_id):
         """One bounded fit attempt; do not loop through zoom/pan guesses."""
         self.close_dialog()
@@ -165,7 +169,7 @@ class RedframeImageUI:
         box = locator.bounding_box(timeout=self.timeout) if locator.count() == 1 else None
         viewport = self.page.viewport_size
         if not self._inside(box, viewport):
-            self._click(self.page.get_by_role('button', name='适应视图', exact=True), 'fit canvas')
+            self.fit_view()
             locator.wait_for(state='attached', timeout=self.timeout)
             self._unique(locator, 'node locator')
             box = locator.bounding_box(timeout=self.timeout)

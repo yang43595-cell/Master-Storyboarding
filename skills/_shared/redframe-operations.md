@@ -39,6 +39,7 @@
 | 点「生成图片」 | 必须点，只点一次 | `ui.submit_once(...)`（点前先把回执写盘，超时也不重点） |
 
 **新图一次跑完的顺序。** 打开会话 `image_browser_session(task_browser, project_id=..., canvas_url=...)` → `read_canvas()` 看有没有可复用的同图源卡（有就复用，没有才 `upload_source`）→ `resume_image_node` 建生成卡并 `rename` → `connect` 每张参考 → `write_prompt` → `configure` → `submit_once` → `query` → `read_output_bytes` 下载原件、核 SHA-256、写回本图回执 → 交执行者实看。整段放在同一个脚本、同一个后台会话里跑完，不拆成多次开浏览器。已有上一版回执的**返修**直接用上文 `python -m scripts.redframe_image_revision ... --apply` 一条命令。
+- **首次生新图统一 CLI**：直接运行 `python -m scripts.redframe_image_revision create --project "<项目>" --request <请求.json> --receipt <回执.json> --output <目标图> --apply`（返修传 `--previous`），严禁手写临时 Playwright 坐标脚本。
 
 **常见坑。** 不要传 `canvas_url` 给 `RedframeWorkspace`（它只收 `page` 和 `project_id`）；不要用 `/api/files/read` 或截取节点里 `<img>` 的地址下载（可能是缩略图），用 `read_output_bytes`；结果未知先 `query` 原节点，不重新点生成。
 

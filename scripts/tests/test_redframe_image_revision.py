@@ -166,3 +166,151 @@ def test_new_output_requires_explicit_parent_even_in_local_preview(tmp_path, mon
     with pytest.raises(ValueError, match='previous_target'):
         revision.main(args)
     assert not (tmp_path / '新候选.json').exists()
+
+
+@pytest.mark.parametrize('model_name,expected_code', [
+    ('Doubao Seedream 5.5', '["volcengineArkVideo","doubao-seedream-5-5-261028"]'),
+    ('Doubao Seedream 5.0 Pro', '["volcengineArkVideo","doubao-seedream-5-0-pro-260428"]'),
+])
+def test_create_preflight_resolves_models_and_checks_grant(tmp_path, monkeypatch, model_name, expected_code):
+    src = tmp_path / '参考.png'
+    src.write_bytes(b'src-bytes')
+    write_json(tmp_path / '制作请求.json', {
+        'target': 'SUP-01',
+        'output_path': '04_资产/新补图.png',
+        'prompt': '按参考构图生成清晰新图',
+        'source_files': ['参考.png'],
+        'settings': {'model': model_name, 'ratio': '9:16', 'size': '2K', 'count': 1},
+    })
+    kickoff = dict(
+        canvas=dict(platform='redframe', target_url='https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=c1',
+                    target_project_id='project1', aspect_ratio='9:16'),
+        image_generation=dict(provider='redframe', model=model_name, scope='required_assets_and_supplements'),
+    )
+    monkeypatch.setattr(revision, 'load_kickoff', lambda _: kickoff)
+    res = revision.main(['create', '--project', str(tmp_path), '--request', '制作请求.json', '--receipt', '回执.json'])
+    assert res == {
+        'ok': True, 'mode': 'preflight', 'target': 'SUP-01', 'output_path': '04_资产/新补图.png',
+        'source_count': 1, 'settings': {'model': expected_code, 'ratio': '9:16', 'size': '2K', 'count': 1},
+    }
+    assert not (tmp_path / '回执.json').exists()
+    kickoff['image_generation']['scope'] = 'required_asset_outputs'
+    with pytest.raises(ValueError, match='未覆盖'):
+        revision.main(['create', '--project', str(tmp_path), '--request', '制作请求.json', '--receipt', '回执.json'])
+
+
+@pytest.mark.parametrize('model_code,expected_text', [
+    ('["volcengineArkVideo","doubao-seedream-5-0-pro-260428"]', 'Seedream 5.0'),
+    ('["volcengineArkVideo","doubao-seedream-5-5-261028"]', 'Seedream 5.5'),
+])
+def test_configure_selects_seedream_variant_and_skips_matching_data(model_code, expected_text):
+    clicks = []
+    node_data = {'model': '["volcengineArkVideo","other"]', 'ratio': '9:16', 'size': '2K'}
+
+    class Locator:
+        def __init__(self, label):
+            self.label = label
+        def get_by_role(self, role, name=None, exact=False):
+            return Locator(name or role)
+        def filter(self, has_text):
+            return Locator(has_text)
+        def click(self):
+            clicks.append(self.label)
+            if self.label == expected_text:
+                node_data['model'] = model_code
+
+    ui = SimpleNamespace(
+        workspace=SimpleNamespace(read_canvas=lambda: {'nodes': [{'id': 'gen1', 'type': 'remote-imageGenerationNode', 'data': node_data}]}),
+        focus=lambda _: Locator('focus'),
+        page=SimpleNamespace(get_by_role=lambda role, **kw: Locator(role), keyboard=SimpleNamespace(press=lambda *_: None)),
+        _wait_canvas=lambda pred, *args, **kw: pred({'nodes': [{'id': 'gen1', 'type': 'remote-imageGenerationNode', 'data': node_data}]}),
+    )
+    settings = {'model': model_code, 'ratio': '9:16', 'size': '2K', 'count': 1}
+    revision.configure(ui, 'gen1', settings)
+    assert clicks == ['生成模型', expected_text]
+    clicks.clear()
+    revision.configure(ui, 'gen1', settings)
+    assert clicks == []
+
+
+def test_create_apply_fits_viewport_reuses_hashed_source_and_downloads_output(tmp_path, monkeypatch):
+    reused_src, new_src = tmp_path / '旧参考.png', tmp_path / '新参考.png'
+    reused_src.write_bytes(b'reused-bytes')
+    new_src.write_bytes(b'new-bytes')
+    write_json(tmp_path / '既有回执.json', {
+        'canvas_id': 'c1',
+        'image_submission': {'sources': {'node-reused': sha256_file(reused_src)}},
+    })
+    write_json(tmp_path / '制作请求.json', {
+        'image_targets': ['AST-CH-01@WIDE'],
+        'prompt': '生成角色广角图',
+        'source_files': ['旧参考.png', '新参考.png'],
+        'source_roles': ['角色参考', '道具参考'],
+        'source_assets': {'新参考.png': ['AST-CH-01', '大头照']},
+        'image_output_kinds': {'AST-CH-01@WIDE': '人物单图'},
+    })
+    monkeypatch.setattr(revision, 'load_kickoff', lambda _: dict(
+        canvas=dict(platform='redframe', target_url='https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=c1',
+                    target_project_id='project1', aspect_ratio='9:16'),
+        image_generation=dict(provider='redframe', model='Doubao Seedream 5.0 Pro', scope='required_asset_outputs'),
+    ))
+    buf = BytesIO()
+    Image.new('RGB', (48, 64)).save(buf, format='PNG')
+    out_png = buf.getvalue()
+    fit_calls, uploads, renames, ensured, connects = [], [], [], [], []
+    eval_calls = [0]
+    nodes = [
+        {'id': 'node-reused', 'type': 'remote-imageNode', 'data': {}},
+        {'id': 'gen-new', 'type': 'remote-imageGenerationNode', 'data': {'outputs': {'image': {'value': {'url': 'assets/gen-new/out.png'}}}}},
+    ]
+
+    def evaluate(script, arg=None):
+        if isinstance(arg, dict) and 'directory' in arg:
+            return base64.b64encode(out_png).decode()
+        eval_calls[0] += 1
+        return None if eval_calls[0] == 1 else [160, 220]
+
+    def upload_source(path, x, y):
+        assert 0 < x < 3000 and 0 < y < 2200
+        uploads.append((Path(path).name, x, y))
+        return 'node-uploaded'
+
+    def submit_once(node, *, settings, sources, prompt, receipt, save_receipt):
+        receipt['image_submission'] = dict(node_id=node, sources=sources, settings=settings)
+        save_receipt(receipt)
+
+    ui = SimpleNamespace(
+        page=SimpleNamespace(viewport_size={'width': 3000, 'height': 2200}, evaluate=evaluate, reload=lambda **_: None),
+        workspace=SimpleNamespace(directory='project1', read_canvas=lambda: {'nodes': nodes}),
+        fit_view=lambda: fit_calls.append('fit'),
+        upload_source=upload_source,
+        rename=lambda nid, label: renames.append((nid, label)),
+        ensure_asset_card=lambda p, ast, kind, nid, sha, r, s: ensured.append((ast, kind, nid, sha)),
+        resume_image_node=lambda r, save, x, y: r.setdefault('node_id', 'gen-new'),
+        connect=lambda s, t: connects.append((s, t)),
+        write_prompt=lambda nid, parts: 'prompt-body',
+        submit_once=submit_once,
+        query=lambda r, timeout: {'node_id': 'gen-new', 'status': 'output_observed', 'output': 'assets/gen-new/out.png'},
+        finish_asset_image=lambda p, r, s, output_kind: r['image_result'],
+        assert_target=lambda: None,
+    )
+
+    @contextmanager
+    def session(*args, **kwargs):
+        yield ui
+
+    monkeypatch.setattr(revision, 'image_browser_session', session)
+    monkeypatch.setattr(revision, 'new_card_point', lambda *_: (_ for _ in ()).throw(ValueError('viewport full')))
+    monkeypatch.setattr(revision, 'configure', lambda *_: None)
+
+    res = revision.main(['create', '--project', str(tmp_path), '--request', '制作请求.json',
+                         '--receipt', '新回执.json', '--output', '04_资产/新成图.png', '--apply'], host_browser=True)
+    assert res['ok'] is True and res['file']['path'] == '04_资产/新成图.png'
+    assert res['file']['dimensions'] == [48, 64]
+    assert (tmp_path / '04_资产/新成图.png').read_bytes() == out_png
+    assert fit_calls == ['fit']
+    assert uploads == [('新参考.png', 160, 220)]
+    assert renames == [('node-uploaded', '新参考'), ('gen-new', '新成图')]
+    assert ensured == [('AST-CH-01', '大头照', 'node-uploaded', sha256_file(new_src))]
+    assert connects == [('node-reused', 'gen-new'), ('node-uploaded', 'gen-new')]
+    assert read_json(tmp_path / '新回执.json')['file'] == res['file']

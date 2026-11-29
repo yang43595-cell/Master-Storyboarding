@@ -331,6 +331,14 @@ def confirm_impact(project: Path, *, change_id: str, approval_ref: str) -> dict[
         }, reason="confirm revision impact")
 
 
+_CANDIDATE_REFRESH_STATUSES = {
+    "awaiting_candidate",
+    "awaiting_review",
+    "awaiting_candidate_confirmation",
+    "blocked",
+}
+
+
 def record_candidate(
     project: Path,
     *,
@@ -352,14 +360,33 @@ def record_candidate(
     with project_lock(project):
         control = _load_control(project)
         change = _assert_active(control, change_id)
-        if change.get("status") != "awaiting_candidate":
+        if change.get("status") not in _CANDIDATE_REFRESH_STATUSES:
             raise RevisionControlError("当前变更案不接受候选")
+        if change.get("tier") != "T0" and change.get("impact_gate") not in {"confirmed", "authorized"}:
+            raise RevisionControlError("当前变更案尚未完成影响确认，不能登记候选")
         if logical_id not in {item["logical_id"] for item in change.get("targets") or []}:
+            raise RevisionControlError("候选不属于活动变更案的目标产物")
+        prior_receipt = change.get("candidate_receipt")
+        if isinstance(prior_receipt, dict) and prior_receipt.get("logical_id") != logical_id:
             raise RevisionControlError("候选不属于活动变更案的目标产物")
         manifest = load_manifest(project)
         _assert_manifest_head(change, manifest)
-        if any(item.get("artifact_id") == artifact_id for item in manifest.get("artifacts") or []):
-            raise RevisionControlError(f"候选 artifact_id 已存在：{artifact_id}")
+        existing_cand = next(
+            (item for item in (manifest.get("artifacts") or []) if item.get("artifact_id") == artifact_id),
+            None,
+        )
+        if existing_cand is not None:
+            can_refresh = (
+                isinstance(prior_receipt, dict)
+                and prior_receipt.get("artifact_id") == artifact_id
+                and existing_cand.get("status") == "candidate"
+                and existing_cand.get("user_approved") is False
+                and "agent_acceptance" not in existing_cand
+                and existing_cand.get("logical_id") == logical_id
+                and existing_cand.get("type") == artifact_type
+            )
+            if not can_refresh:
+                raise RevisionControlError(f"候选 artifact_id 已存在：{artifact_id}")
         source, relative = _within_project(project, candidate_path)
         baseline_ref = next(item for item in change["targets"] if item["logical_id"] == logical_id)
         prior_item = next(item for item in manifest["artifacts"] if item.get("artifact_id") == baseline_ref["artifact_id"])
@@ -371,6 +398,11 @@ def record_candidate(
             if isinstance(payload, dict) and 'revision' in payload and payload['revision'] != revision:
                 raise RevisionControlError('候选 JSON revision 与登记修订不一致')
         checksum = sha256_file(source)
+        base_manifest_sha = (
+            prior_receipt.get("base_manifest_sha256")
+            if isinstance(prior_receipt, dict) and prior_receipt.get("base_manifest_sha256")
+            else change["manifest_sha256"]
+        )
         receipt = {
             "artifact_id": artifact_id,
             "logical_id": logical_id,
@@ -378,11 +410,11 @@ def record_candidate(
             "revision": revision,
             "bytes": source.stat().st_size,
             "sha256": checksum,
-            "base_manifest_sha256": change["manifest_sha256"],
+            "base_manifest_sha256": base_manifest_sha,
             "recorded_at": utc_now(),
         }
         effective_depends_on = list(depends_on) if depends_on is not None else list(prior_item.get("depends_on", []))
-        manifest.setdefault("artifacts", []).append({
+        cand_entry = {
             "artifact_id": artifact_id,
             "logical_id": logical_id,
             "type": artifact_type,
@@ -393,13 +425,25 @@ def record_candidate(
             "checksum": checksum,
             "revision_managed": True,
             "user_approved": False,
-            "created_at": utc_now(),
+            "created_at": existing_cand.get("created_at", utc_now()) if existing_cand is not None else utc_now(),
             **copy.deepcopy(artifact_metadata or {}),
-        })
+        }
+        if existing_cand is not None:
+            existing_cand.clear()
+            existing_cand.update(cand_entry)
+            target_item = existing_cand
+        else:
+            manifest.setdefault("artifacts", []).append(cand_entry)
+            target_item = manifest["artifacts"][-1]
         change["candidate_receipt"] = receipt
+        change["review"] = None
+        if "reviews" in change:
+            change["reviews"] = {}
+        change.pop("candidate_confirmation", None)
+        change.pop("candidate_acceptance", None)
         if logical_id == "storyboard.package" and change.get("tier") != "T0":
             edges = unchanged_director_edges(project, manifest, load_project_state(project),
-                                             prior_item, manifest["artifacts"][-1])
+                                             prior_item, target_item)
             change["frozen_logical_ids"] = sorted(dependency_closure(manifest, {logical_id}, unchanged_edges=edges))
         change["manifest_sha256"] = _manifest_digest(manifest)
         change["status"] = "awaiting_candidate_confirmation" if change.get("tier") == "T0" else "awaiting_review"

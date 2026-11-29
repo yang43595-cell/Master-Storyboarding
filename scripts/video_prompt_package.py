@@ -895,8 +895,11 @@ def cmd_register(args: argparse.Namespace) -> int:
     checksum = _sha256(pkg_path)
     active = rc.show_change(project).get("active_change")
     chg_id = getattr(args, "change_id", None) or (
-        active["change_id"] if isinstance(active, dict) and active.get("status") == "awaiting_candidate"
-        and any(t.get("logical_id") == "video.prompt" for t in (active.get("targets") or [])) else None
+        active["change_id"]
+        if isinstance(active, dict)
+        and active.get("status") in {"awaiting_candidate", "awaiting_review", "awaiting_candidate_confirmation", "blocked"}
+        and any(t.get("logical_id") == "video.prompt" for t in (active.get("targets") or []))
+        else None
     )
     if chg_id:
         rc.record_candidate(

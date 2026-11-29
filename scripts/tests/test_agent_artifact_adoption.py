@@ -510,3 +510,35 @@ def test_director_revision_preserves_only_unchanged_supplement_scope(tmp_path, c
         assert not asset_refs.require_references(tmp_path, ['S01-010'], ['S01-010'])[0]
     assert (tmp_path / 'agent-S01-010.json').read_bytes() == old_receipt
     assert load_project_state(tmp_path)['user_confirmations'] == before_state['user_confirmations']
+
+
+def test_second_record_candidate_refreshes_receipt_clears_review_and_rejects_stale_self_check(tmp_path):
+    old_check, _ = ready_revision(tmp_path, confirm=False)
+    old_receipt = rc.show_change(tmp_path)['active_change']['candidate_receipt']
+    rc.record_review(tmp_path, change_id='SYNTHETIC-REV', verdict='approved', report_ref='old-review.md')
+    assert rc.show_change(tmp_path)['active_change']['review'] is not None
+
+    board_path = tmp_path / 'B2.json'
+    updated_board = json.loads(board_path.read_text(encoding='utf-8'))
+    updated_board['scenes'][0]['shots'][0]['rhythm'] = 'Refreshed candidate rhythm'
+    write_json(board_path, updated_board)
+
+    rc.record_candidate(tmp_path, change_id='SYNTHETIC-REV', artifact_id='B2',
+                        logical_id='storyboard.package', artifact_type='storyboard.package',
+                        candidate_path=board_path.name, revision='R02')
+    active = rc.show_change(tmp_path)['active_change']
+    assert active['candidate_receipt']['sha256'] == artifacts.digest(board_path) != old_receipt['sha256']
+    assert active['candidate_receipt']['bytes'] == board_path.stat().st_size
+    assert active['review'] is None
+    assert active.get('reviews', {}) == {}
+    assert active['status'] == 'awaiting_review'
+
+    with pytest.raises(ValueError):
+        rc.confirm_agent_candidate(tmp_path, change_id='SYNTHETIC-REV', report_path=str(old_check))
+
+    refreshed = next(item for item in artifacts.load_manifest(tmp_path)['artifacts'] if item['artifact_id'] == 'B2')
+    new_check = report(tmp_path, refreshed, name='self-check-R02-v2.json')
+    rc.confirm_agent_candidate(tmp_path, change_id='SYNTHETIC-REV', report_path=str(new_check))
+    rc.commit_change(tmp_path, change_id='SYNTHETIC-REV')
+    adopted = next(item for item in artifacts.load_manifest(tmp_path)['artifacts'] if item['artifact_id'] == 'B2')
+    assert adopted['status'] == 'current' and adopted['checksum'] == artifacts.digest(board_path)

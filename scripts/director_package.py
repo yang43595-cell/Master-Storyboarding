@@ -541,8 +541,11 @@ def register(root, out, artifact_id, change_id=None):
         raise ValueError("全片严格校验未通过：" + (checked.stderr.strip().splitlines() or ["未知错误"])[-1])
     active = rc.show_change(root).get("active_change")
     chg_id = change_id or (
-        active["change_id"] if isinstance(active, dict) and active.get("status") == "awaiting_candidate"
-        and any(t.get("logical_id") == "storyboard.package" for t in (active.get("targets") or [])) else None
+        active["change_id"]
+        if isinstance(active, dict)
+        and active.get("status") in {"awaiting_candidate", "awaiting_review", "awaiting_candidate_confirmation", "blocked"}
+        and any(t.get("logical_id") == "storyboard.package" for t in (active.get("targets") or []))
+        else None
     )
     rel_p = path.relative_to(root).as_posix()
     if chg_id:

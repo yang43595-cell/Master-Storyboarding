@@ -21,6 +21,7 @@ _STAGE_CORE_DOCS: dict[str, list[str]] = {
 _STAGE_REMINDERS: dict[str, list[str]] = {
     "creative-director": [
         "零跳转直做：读完 core_docs 与 product_docs 即刻动笔，严禁预读底部备查链接、schemas/*.json 或 scripts/*.py",
+        "多图带题核图：01_原始资料截图 >6 张时禁在写稿主上下文连读大图，先读纯文字列《定向核图考卷》派只读子代理（每批 ≤6 张）回文字结论，仅抽检 1～2 张疑点原图",
         "防断连硬红线：每回合只写 1–2 个段落 JSON（≤100 行）并立即调用 narrative_package.py put-paragraph 落盘",
     ],
     "asset-image-assistant": [
