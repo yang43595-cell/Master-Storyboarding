@@ -1,0 +1,215 @@
+"""Plan complete Seedance segments on existing director shot boundaries."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from math import inf, isfinite
+import re
+
+
+ELLIPSIS = re.compile(r"时间(?:省略|略过)|(?:略过|跳过|省略).{0,12}(?:时间|静待|分钟|小时)|(?:等待|静待|静置|静敷|过了)约?\s*[\d一二三四五六七八九十半几两N]+\s*(?:分钟|小时)|[\d一二三四五六七八九十半几两]+(?:分钟|小时)后")
+MOTION = re.compile(r"动接动|动作匹配|匹配动作|连续.{0,5}(?:动势|动作)|动作延续|延续.{0,4}动作|借.{0,12}起幅|顺.{0,18}动作切|沿.{0,12}方向横接|顺.{0,10}笔触匹配|借.{0,12}动势顺切")
+PRODUCT_ACTION = re.compile(r"配料|掰管|挤料|搅拌|蘸取|刷涂|涂抹|薄涂")
+COST = {"time_ellipsis": 0, "state_change": 1, "reaction_landed": 2,
+        "event_complete": 2, "sentence_end": 11, "shot_boundary": 16,
+        "action_continues": 65, "question_answer": 65, "interruption": 65}
+
+
+@dataclass(frozen=True)
+class Boundary:
+    reason: str
+    source: str = "inferred"
+
+    @property
+    def mandatory(self):
+        return self.reason in {"time_ellipsis", "state_change"}
+
+
+def shot_seconds(shot, default=0.0):
+    raw = shot.get("duration_seconds")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    match = re.search(r"(\d+(?:\.\d+)?)\s*秒", shot.get("rhythm", ""))
+    return float(match[1]) if match else default
+
+
+def _opens_after_wait(action):
+    opening = re.split(r"[，。；,;→]", action, maxsplit=1)[0]
+    return bool(ELLIPSIS.match(opening) and "后" in opening)
+
+
+def ellipsis_source(left, right):
+    """Locate the director quote on the correct side of the outgoing edit."""
+    cut = left.get("cut", {})
+    for container, name in ((cut, "cut.cut_hints"), (left, "cut_hints")):
+        hints = container.get("cut_hints", [])
+        if "time_ellipsis" in hints:
+            return left, f"{name}.{hints.index('time_ellipsis')}", "time_ellipsis"
+    for field in ("handoff", "exit"):
+        if ELLIPSIS.search(cut.get(field, "")):
+            return left, "cut." + field, cut[field]
+    action = right.get("action", "")
+    if _opens_after_wait(action):
+        return right, "action", action
+    action = left.get("action", "")
+    if ELLIPSIS.search(action) and not _opens_after_wait(action):
+        return left, "action", action
+    return None
+
+
+def classify_boundary(left, right, state_change=False):
+    cut = left.get("cut", {})
+    hints = [*cut.get("cut_hints", []), *left.get("cut_hints", [])]
+    for reason, inferred in (("time_ellipsis", ellipsis_source(left, right)),
+                             ("state_change", state_change)):
+        if reason in hints or inferred:
+            return Boundary(reason, "explicit" if reason in hints else "inferred")
+    known = [h for h in hints if h in COST]
+    if known:
+        # A declared dependency takes precedence over a soft landing cue.
+        protected = [h for h in known if COST[h] >= 65]
+        return Boundary(min(protected or known, key=COST.get), "explicit")
+    handoff = cut.get("handoff", "")
+    ending = cut.get("exit", "")
+    if MOTION.search(handoff):
+        return Boundary("action_continues")
+    if re.search("抢切|打断|支吾|卡壳|悬停", ending + handoff):
+        return Boundary("interruption")
+    lines = left.get("audio", {}).get("dialogue", [])
+    last = lines[-1] if lines else {}
+    words = last.get("text", "") if isinstance(last, dict) else str(last)
+    if right.get("audio", {}).get("dialogue") and re.search(r"[?？]|反问|问句", words + ending):
+        return Boundary("question_answer")
+    landed = ending + " " + left.get("action", "")
+    if re.search("收势|反应落定|无声.{0,5}落定", landed):
+        return Boundary("reaction_landed")
+    if re.search("收束|收尾|完成|结束|落定|告一段落", landed):
+        return Boundary("event_complete")
+    return Boundary("sentence_end" if lines else "shot_boundary")
+
+
+def product_refs(shot, catalog=()):
+    """Resolve director action keys to clip IDs. Retain unresolved keys for budgeting."""
+    refs = set()
+    for visual in shot.get("required_visuals", []):
+        action = visual.get("action_reference") or {}
+        ref = action.get("reference_id")
+        key = action.get("action_key")
+        if ref:
+            refs.add("PROD:" + ref.removeprefix("PROD:"))
+        elif key:
+            matches = {"PROD:" + entry["id"] for entry in catalog
+                       if entry.get("action_key") == key and entry.get("role") in {"action", "technique"}}
+            refs.update(matches or {key})
+    return refs
+
+
+def _duration_cost(seconds, target, product):
+    low, high = (12, 20) if product else (18, 28)
+    ideal = min(16, target) if product else target
+    return (5 + ((seconds - ideal) / 7) ** 2
+            + max(0, low - seconds) * 0.4 + max(0, seconds - high) ** 2
+            + max(0, 6 - seconds) * 5)
+
+
+def plan_segments(storyboard, *, supplements=(), product_catalog=(), target_duration=25.0, max_duration=30.0):
+    if not (isfinite(target_duration) and target_duration > 0 and 4 <= max_duration <= 30):
+        raise ValueError("分段软目标须为正数，有效上限须在 4–30 秒内")
+    shots = []
+    scene_ids = []
+    states = defaultdict(dict)
+    conflicts = set()
+
+    def bind_state(sid, key, state_id):
+        if states[sid].setdefault(key, state_id) != state_id:
+            conflicts.add(sid)
+
+    for scene in storyboard.get("scenes", []):
+        scene_shots = scene.get("shots", [])
+        shots.extend(scene_shots)
+        scene_ids.extend([scene["scene_id"]] * len(scene_shots))
+        for state in scene.get("scene_states", []):
+            for sid in state["source_shot_ids"]:
+                bind_state(sid, ("scene", state["entity_id"]), state["state_id"])
+    for entry in supplements:
+        evidence = entry.get("quality_evidence") or {}
+        for use in evidence.get("uses", []):
+            if "state_reference" in use.get("roles", []) and use.get("state_id"):
+                for sid in use.get("source_shot_ids", []):
+                    for entity in use.get("entity_ids", []):
+                        bind_state(sid, ("supplement", entity), use["state_id"])
+
+    durations = [shot_seconds(s) for s in shots]
+    diagnostics = [{"shot_id": sid, "reason": "conflicting_visual_states"} for sid in sorted(conflicts)]
+    for shot, seconds in zip(shots, durations):
+        if not isfinite(seconds) or not 0 < seconds <= max_duration:
+            diagnostics.append({"shot_id": shot["shot_id"], "reason": "shot_exceeds_max_duration"
+                                if seconds > max_duration else "invalid_shot_duration"})
+    if diagnostics:
+        return {"segments": [], "diagnostics": diagnostics}
+
+    shot_states = [states[s["shot_id"]] for s in shots]
+    boundaries = []
+    for i, (left, right) in enumerate(zip(shots, shots[1:])):
+        before, after = shot_states[i:i + 2]
+        conflict = any(before[k] != after[k] for k in before.keys() & after.keys())
+        boundaries.append(classify_boundary(left, right, conflict))
+    boundaries.append(Boundary("event_complete"))
+    references = [product_refs(s, product_catalog) for s in shots]
+    operations = [len(PRODUCT_ACTION.findall(s.get("action", ""))) for s in shots]
+
+    # best[end] is the least cost of a complete prefix, including its outgoing cut.
+    n = len(shots)
+    best = [0.0] + [inf] * n
+    previous = [None] * (n + 1)
+    for start in range(n):
+        if best[start] == inf:
+            continue
+        seconds, actions = 0.0, 0
+        refs, active_states = set(), {}
+        for i in range(start, n):
+            seconds = round(seconds + durations[i], 9)
+            if seconds > max_duration or any(k in active_states and active_states[k] != v
+                                            for k, v in shot_states[i].items()):
+                break
+            active_states.update(shot_states[i])
+            refs.update(references[i])
+            actions += operations[i]
+            boundary = boundaries[i]
+            if seconds >= 4:
+                # Internal edits per second and distinct action clips are soft costs only.
+                density = (i - start) / seconds
+                warnings = []
+                if density > 0.5:
+                    warnings.append("段内切点密度超过每秒 0.5 次")
+                if len(refs) > 4:
+                    warnings.append("产品动作视频超过 4 条")
+                cost = best[start] + _duration_cost(seconds, target_duration, bool(refs) or actions >= 2)
+                cost += max(0, density - 0.5) * 8 + max(0, len(refs) - 4) * 2
+                if i + 1 < n:
+                    cost += COST[boundary.reason]
+                    if scene_ids[i] != scene_ids[i + 1]:
+                        cost -= 1
+                    if boundary.source == "explicit" and COST[boundary.reason] < 65:
+                        cost -= 2
+                if cost < best[i + 1]:
+                    best[i + 1] = cost
+                    previous[i + 1] = (start, seconds, warnings)
+            if boundary.mandatory:
+                break
+
+    if best[n] == inf:
+        stuck = max(i for i, cost in enumerate(best) if cost < inf)
+        return {"segments": [], "diagnostics": [{"shot_id": shots[stuck]["shot_id"],
+                "reason": "no_legal_partition", "max_duration": max_duration,
+                "detail": "余下镜头无法在硬切点和相容状态范围内组成至少 4 秒的完整生成段"}]}
+    segments = []
+    end = n
+    while end:
+        start, seconds, warnings = previous[end]
+        boundary = boundaries[end - 1]
+        segments.append({"source_shots": [s["shot_id"] for s in shots[start:end]],
+                         "suggested_duration_seconds": seconds, "cut_reason": boundary.reason,
+                         "hint_source": boundary.source, "soft_warnings": warnings})
+        end = start
+    return {"segments": segments[::-1], "diagnostics": []}

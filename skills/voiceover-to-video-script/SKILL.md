@@ -17,6 +17,7 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
 
 1. **查看全局大纲、产品小抄与可用素材清单**：
    `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py outline --project "<项目>"`
+   按 `recommended_segments` 或 `plan-acts` 取连续镜号。Seedance 2.5 每段 4–30 秒，同地点顺承短场可跨场合段。文戏以约 25 秒为软目标，密集产品实操约 16 秒。在刷涂完成→等待成膜等时间省略或互斥视觉状态处切开。禁止按镜头条数或旧 15 秒上限切碎。
 2. **初始化 v2.0 提示词包**（绑定当前导演包与红帧能力取证 JSON；>6 段长片可先跑 `plan-acts` 并发写稿）：
    `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py init --project "<项目>" --revision R07 --output 06_视频/R07_视频提示词.json --capability-evidence 06_视频/红帧Seedance25原生模型能力取证.json`
 3. **按段取源并逐段落盘**（每回合最多写 1–2 个生成段 JSON）：

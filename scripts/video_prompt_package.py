@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -30,6 +30,7 @@ if __package__:
     from .core.product_reference_pack import resolve_product_pack
     from .core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
     from .core.quality_evidence import director_shot_audio, source_shot_ids, validate_required_visuals, validate_shot_durations
+    from .core.segment_planner import classify_boundary, ellipsis_source, plan_segments, product_refs, shot_seconds as _shot_seconds
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import revision_control as rc
@@ -49,6 +50,7 @@ else:
     from core.product_reference_pack import resolve_product_pack
     from core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
     from core.quality_evidence import director_shot_audio, source_shot_ids, validate_required_visuals, validate_shot_durations
+    from core.segment_planner import classify_boundary, ellipsis_source, plan_segments, product_refs, shot_seconds as _shot_seconds
     from core.stage_guidance import build_stage_guidance
 
 REPO = Path(__file__).resolve().parent.parent
@@ -65,16 +67,6 @@ def _load_json(path: Path) -> dict[str, Any]:
 def _save_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def _shot_seconds(shot: dict[str, Any], default: float = 1.0) -> float:
-    raw = shot.get("duration_seconds")
-    if isinstance(raw, (int, float)) and raw > 0:
-        return float(raw)
-    m = re.search(r"(\d+(?:\.\d+)?)\s*秒", str(shot.get("rhythm") or ""))
-    if m:
-        return max(0.5, float(m.group(1)))
-    return default
 
 
 def _current_entry(manifest: dict[str, Any], logical_id: str) -> dict[str, Any] | None:
@@ -288,6 +280,7 @@ def _refresh_scope_and_continuity(ctx: dict[str, Any], pkg: dict[str, Any]) -> N
     shot_by_id = ctx["shot_by_id"]
     shot_scene = ctx["shot_scene"]
     all_shot_ids = [s["shot_id"] for s in ctx["shots_ordered"]]
+    successors = dict(zip(all_shot_ids, all_shot_ids[1:]))
     covered: list[str] = []
     edit_cursor = 0.0
     for idx, seg in enumerate(segs):
@@ -300,7 +293,7 @@ def _refresh_scope_and_continuity(ctx: dict[str, Any], pkg: dict[str, Any]) -> N
         if idx > 0 and s_ids:
             prev = segs[idx - 1]
             prev_shots = list(prev.get("source_shots") or [])
-            if prev_shots:
+            if prev_shots and successors.get(prev_shots[-1]) == s_ids[0]:
                 prev_tail = prev_shots[-1]
                 curr_head = s_ids[0]
                 prev_sc = shot_scene[prev_tail]["scene_id"]
@@ -311,21 +304,27 @@ def _refresh_scope_and_continuity(ctx: dict[str, Any], pkg: dict[str, Any]) -> N
                 else:
                     prev_field, prev_exit = "action", str(shot_by_id[prev_tail].get("action") or "")[:36]
                 curr_act = str(shot_by_id[curr_head].get("action") or "")[:36]
+                left, right = shot_by_id[prev_tail], shot_by_id[curr_head]
+                boundary = classify_boundary(left, right)
+                continues = boundary.reason == "action_continues"
+                if continues and left.get("cut", {}).get("handoff"):
+                    prev_field, prev_exit = "cut.handoff", left["cut"]["handoff"]
                 if prev_sc != curr_sc and not isinstance(seg.get("cross_scene_continuity"), dict):
                     seg["cross_scene_continuity"] = {
                         "from_segment_id": prev["segment_id"],
-                        "decision": "new_action_or_time_jump",
-                        "basis": f"{prev_sc} 切换至 {curr_sc} 进入新场景事件",
+                        "decision": "action_continues" if continues else "new_action_or_time_jump",
+                        "basis": (left.get("cut", {}).get("handoff") or prev_exit),
                         "previous_source": {"shot_id": prev_tail, "field": prev_field, "quote": prev_exit},
                         "current_source": {"shot_id": curr_head, "field": "action", "quote": curr_act},
                     }
                 elif prev_sc == curr_sc:
                     if not isinstance(seg.get("same_scene_split"), dict):
+                        source, field, quote = ellipsis_source(left, right) or (left, prev_field, prev_exit)
                         seg["same_scene_split"] = {
                             "from_segment_id": prev["segment_id"],
-                            "reason": "event_complete",
-                            "evidence": f"{prev_sc} 前半段动作完成后切入后半段事件",
-                            "source_boundary": {"shot_id": prev_tail, "field": prev_field, "quote": prev_exit},
+                            "reason": "time_ellipsis" if boundary.reason == "time_ellipsis" else "event_complete",
+                            "evidence": quote,
+                            "source_boundary": {"shot_id": source["shot_id"], "field": field, "quote": quote},
                         }
                     if not isinstance(seg.get("physical_continuity"), dict):
                         seg["physical_continuity"] = {
@@ -411,6 +410,11 @@ def _sync_reconciliation(project: Path, manifest: dict[str, Any], pkg: dict[str,
         pkg.pop("segment_reconciliation", None)
 
 
+def _segment_plan(ctx, **limits):
+    return plan_segments(ctx["storyboard"], supplements=ctx["supplements"].values(),
+                         product_catalog=(ctx["product_pack"] or {}).get("references", []), **limits)
+
+
 def cmd_outline(args: argparse.Namespace) -> int:
     ctx = _context(Path(args.project).resolve())
     scenes_out = []
@@ -426,6 +430,7 @@ def cmd_outline(args: argparse.Namespace) -> int:
             "total_seconds": dur,
             "required_visual_clauses": req,
         })
+    plan = _segment_plan(ctx)
     print(json.dumps({
         "must_read": build_stage_guidance(ctx["project"], "voiceover-to-video-script"),
         "storyboard_revision": ctx["dir_entry"]["revision"],
@@ -434,6 +439,8 @@ def cmd_outline(args: argparse.Namespace) -> int:
         "adopted_supplements": sorted({str(v.get("artifact_id") or v.get("id")): str(v.get("path_or_url") or v.get("path")) for v in ctx["supplements"].values()}.items()),
         "product_files": [{"id": f["id"], "role": f.get("role"), "action_key": f.get("action_key"), "path": f["path"]} for f in (ctx["product_pack"] or {}).get("references", [])],
         "scenes": scenes_out,
+        "recommended_segments": plan["segments"],
+        "diagnostics": plan["diagnostics"],
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -441,7 +448,14 @@ def cmd_outline(args: argparse.Namespace) -> int:
 def cmd_plan_acts(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ctx = _context(project)
-    max_dur = float(args.target_duration)
+    target = float(args.target_duration)
+    maximum = getattr(args, "max_duration", None)
+    if maximum is None:
+        maximum = target if target < 18 else 30.0
+    plan = _segment_plan(ctx, target_duration=target, max_duration=maximum)
+    if plan["diagnostics"]:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 1
     supp_by_shot: dict[str, list[str]] = {}
     seen_supps = set()
     for v in ctx["supplements"].values():
@@ -449,27 +463,19 @@ def cmd_plan_acts(args: argparse.Namespace) -> int:
         if aid in seen_supps:
             continue
         seen_supps.add(aid)
-        for sid in (v.get("quality_evidence") or {}).get("source_shot_ids") or []:
+        for sid in ((v.get("quality_evidence") or {}).get("source_shot_ids")
+                    or (v.get("visual_supplement") or {}).get("source_shot_ids") or v.get("source_shot_ids") or []):
             supp_by_shot.setdefault(sid, []).append(aid)
 
     planned_segs: list[dict[str, Any]] = []
-    seg_idx = 0
-    for sc in ctx["storyboard"].get("scenes", []):
-        shots = sc.get("shots") or []
-        bucket: list[dict[str, Any]] = []
-        bucket_sec = 0.0
-        for sh in shots:
-            sh_sec = _shot_seconds(sh, 3.0)
-            if bucket and (len(bucket) >= 4 or bucket_sec + sh_sec > max_dur):
-                seg_idx += 1
-                planned_segs.append(_build_planned_seg(seg_idx, sc["scene_id"], bucket, supp_by_shot))
-                bucket = []
-                bucket_sec = 0.0
-            bucket.append(sh)
-            bucket_sec += sh_sec
-        if bucket:
-            seg_idx += 1
-            planned_segs.append(_build_planned_seg(seg_idx, sc["scene_id"], bucket, supp_by_shot))
+    for idx, segment in enumerate(plan["segments"], 1):
+        ids = segment["source_shots"]
+        shots = [ctx["shot_by_id"][sid] for sid in ids]
+        scene_ids = list(dict.fromkeys(ctx["shot_scene"][sid]["scene_id"] for sid in ids))
+        planned_segs.append({
+            **segment, **_planned_materials(shots, supp_by_shot, ctx["product_pack"]),
+            "segment_id": f"SEG-{idx:02d}", "scene_id": scene_ids[0], "scene_ids": scene_ids,
+        })
 
     for i, pseg in enumerate(planned_segs):
         pseg["seam_in"] = planned_segs[i - 1]["seam_out"] if i > 0 else "全片开场起幅"
@@ -500,29 +506,22 @@ def cmd_plan_acts(args: argparse.Namespace) -> int:
     return 0
 
 
-def _build_planned_seg(idx: int, scene_id: str, shots: list[dict[str, Any]], supp_by_shot: dict[str, list[str]]) -> dict[str, Any]:
+def _planned_materials(shots, supp_by_shot, product_pack):
     s_ids = [s["shot_id"] for s in shots]
-    dur = max(4, min(15, round(sum(_shot_seconds(s, 3.0) for s in shots))))
     asts = sorted({a for s in shots for a in (s.get("source_asset_requirement_ids") or [])})
     supps = sorted({sp for sid in s_ids for sp in supp_by_shot.get(sid, [])})
-    prods = []
+    catalog = (product_pack or {}).get("references", [])
+    prods = {ref for shot in shots for ref in product_refs(shot, catalog) if ref.startswith("PROD:")}
     req_clauses = []
     for s in shots:
         for rv in s.get("required_visuals") or []:
             if isinstance(rv, dict):
                 if rv.get("prompt_clause"):
                     req_clauses.append(str(rv["prompt_clause"]))
-                ar = rv.get("action_reference") or {}
-                if ar.get("reference_id"):
-                    prods.append(f"PROD:{ar['reference_id']}")
     tail = shots[-1]
     exit_txt = str((tail.get("cut") or {}).get("exit") or tail.get("action") or "")[:60]
     return {
-        "segment_id": f"SEG-{idx:02d}",
-        "scene_id": scene_id,
-        "source_shots": s_ids,
-        "suggested_duration_seconds": dur,
-        "suggested_materials": asts + supps + sorted(set(prods)),
+        "suggested_materials": asts + supps + sorted(prods),
         "required_visual_clauses": req_clauses,
         "seam_out": f"{tail['shot_id']} 尾态：{exit_txt}",
     }
@@ -583,7 +582,7 @@ def cmd_segment_source(args: argparse.Namespace) -> int:
         raise SystemExit(f"导演包中不存在镜头：{missing}")
     print(json.dumps({
         "shot_ids": shot_ids,
-        "suggested_duration_seconds": max(4, min(30, round(sum(_shot_seconds(s, 0.0) for s in shots)))),
+        "suggested_duration_seconds": round(sum(_shot_seconds(s, 0.0) for s in shots), 9),
         "asset_profiles": _build_asset_profiles(ctx, shot_ids),
         "shots": shots,
     }, ensure_ascii=False, indent=2))
@@ -716,13 +715,19 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
     for sid in source_shots:
         if sid not in ctx["shot_by_id"]:
             raise SystemExit(f"未知镜头 ID：{sid}")
-    duration = int(seg_in["duration_seconds"])
+    edit_seconds = float(seg_in["duration_seconds"])
+    # The canvas takes whole seconds. Keep the source edit and put any padding on the tail.
+    duration = math.ceil(edit_seconds)
     shot_durations = seg_in.get("shot_durations")
     if not shot_durations:
         raw_durs = [_shot_seconds(ctx["shot_by_id"][s], 1.0) for s in source_shots]
-        scale = duration / sum(raw_durs)
+        if any(not math.isfinite(d) or d <= 0 for d in raw_durs):
+            raise SystemExit(f"导演镜头时长无效：{source_shots}")
+        scale = edit_seconds / sum(raw_durs)
         shot_durations = [round(d * scale, 2) for d in raw_durs]
         shot_durations[-1] = round(duration - sum(shot_durations[:-1]), 2)
+    elif duration != edit_seconds and math.isclose(sum(shot_durations), edit_seconds):
+        shot_durations[-1] = round(shot_durations[-1] + duration - edit_seconds, 9)
     if len(shot_durations) != len(source_shots):
         raise SystemExit(f"shot_durations 长度 ({len(shot_durations)}) 必须与 source_shots ({len(source_shots)}) 一致")
     materials, ext_roots = _resolve_materials(ctx, list(seg_in.get("materials") or []), source_shots)
@@ -754,7 +759,7 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
         "source_shots": source_shots,
         "duration_seconds": duration,
         "shot_durations": shot_durations,
-        "target_edit_duration_seconds": float(seg_in.get("target_edit_duration_seconds") or duration),
+        "target_edit_duration_seconds": float(seg_in.get("target_edit_duration_seconds") or edit_seconds),
         "parameters": {
             "model": str(canvas.get("model") or "Seedance 2.5"),
             "aspect_ratio": str(canvas.get("aspect_ratio") or "9:16"),
@@ -984,10 +989,11 @@ def main(argv: list[str] | None = None) -> int:
     p_out.add_argument("--project", required=True)
     p_out.set_defaults(func=cmd_outline)
 
-    p_plan = sub.add_parser("plan-acts", help="自动按场景与时长预算生成锁死首尾接缝的多幕并行分段接口卡")
+    p_plan = sub.add_parser("plan-acts", help="自动按导演镜间切点与时长预算生成锁死首尾接缝的多幕并行分段接口卡")
     p_plan.add_argument("--project", required=True)
     p_plan.add_argument("--max-segments-per-act", type=int, default=8)
-    p_plan.add_argument("--target-duration", type=float, default=10.0)
+    p_plan.add_argument("--target-duration", type=float, default=25.0)
+    p_plan.add_argument("--max-duration", type=float, help="生成段上限，默认 30 秒；兼容短目标时可显式放宽至 30")
     p_plan.add_argument("--output", default="06_视频/分幕接口卡.json")
     p_plan.set_defaults(func=cmd_plan_acts)
 

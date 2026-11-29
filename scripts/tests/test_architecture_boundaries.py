@@ -69,6 +69,7 @@ L2_RULE_CONTRACT_MODULES = frozenset({
     "core.visual_asset_product_usage",
     "core.quality_rules",
     "core.boundary_rules",
+    "core.segment_planner",
     "core.delivery_files",
     "core.quality_evidence",
     "core.acceptance_rules",

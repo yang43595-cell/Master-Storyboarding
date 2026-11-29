@@ -840,6 +840,7 @@
         "audio": {
           "$ref": "#/$defs/audio"
         },
+        "cut_hints": {"$ref": "#/$defs/cutHints"},
         "cut": {
           "$ref": "#/$defs/cut"
         },
@@ -980,6 +981,11 @@
         }
       }
     },
+    "cutHints": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["time_ellipsis", "state_change", "reaction_landed", "event_complete", "sentence_end", "shot_boundary", "action_continues", "question_answer", "interruption"]}
+    },
     "cut": {
       "type": "object",
       "additionalProperties": false,
@@ -988,6 +994,7 @@
         "handoff"
       ],
       "properties": {
+        "cut_hints": {"$ref": "#/$defs/cutHints"},
         "exit": {
           "$ref": "#/$defs/nonEmptyString",
           "description": "怎么切走：切点（词句或动作）与切到什么。进入方式即上一镜的切走，不另写。"

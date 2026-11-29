@@ -149,15 +149,19 @@ def _local_dependency_payload(payload, review):
     return scoped
 
 
-def _source_boundary(record, boundary_shots, shots, *, allow_dialogue=False):
+def _source_boundary(record, boundary_shots, shots, *, allow_dialogue=False, split_reason=None):
     """Bind the rationale to an existing director field, never inferred prose."""
     _need(isinstance(record, dict), "拆段须引用准确导演边界")
     shot_id, field, quote = (record.get(k) for k in ("shot_id", "field", "quote"))
     _need(shot_id in boundary_shots and _text(field) and _text(quote),
           "拆段依据须定位两侧准确镜号、字段及原文")
     # Only existing action/rhythm/cut fields can substantiate a boundary.
-    _need(field.split(".")[0] in {"action", "take", "cut", "rhythm", "continuity", "audio"},
+    _need(field.split(".")[0] in {"action", "take", "cut", "cut_hints", "rhythm", "continuity", "audio"},
           "导演边界须引用动作、节奏、完整对白或剪辑字段")
+    if field.split(".")[0] == "cut_hints" or field.startswith("cut.cut_hints."):
+        _need(split_reason == quote == "time_ellipsis"
+              and re.fullmatch(r"(?:cut\.)?cut_hints\.\d+", field),
+              "拆段引用的镜间提示须与实际时间省略理由一致")
     if field.startswith("audio."):
         _need(allow_dialogue
               and re.fullmatch(r"audio\.dialogue\.\d+\.text", field),
@@ -645,7 +649,7 @@ def _validate(payload, storyboard, root, *, require_physical, delivery_platform,
         _need(reason in {"model_duration_exceeded", "execution_limit", "event_complete", "time_ellipsis"},
               "缺少真实承载限制或导演已有事件/时间边界的拆段理由")
         _source_boundary(split.get("source_boundary"), (before[-1], after[0]), shots,
-                         allow_dialogue=reason in {"model_duration_exceeded", "execution_limit"})
+                         allow_dialogue=reason in {"model_duration_exceeded", "execution_limit"}, split_reason=reason)
         if reason == "model_duration_exceeded":
             if capability is None:
                 capability = _model_capability(payload, root, read_evidence=read_evidence)
