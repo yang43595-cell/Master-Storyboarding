@@ -38,7 +38,7 @@ _STAGE_REMINDERS: dict[str, list[str]] = {
     "voiceover-to-video-script": [
         "按 recommended_segments 或 plan-acts 跨顺承短场合段：4–30 秒，文戏约 25 秒、密集实操约 16 秒；时间省略或互斥状态须切开",
         "零跳转直做：原创 v2.0 线只按 SKILL.md 顶部五步快速路径 + product_docs 执行，严禁预读 video-method.md（46KB）等旧版长手册",
-        "每回合最多写 1–2 个生成段；按 SKILL.md 无时间戳 Seedance 2.5 五段式模板（[格式与风格]/[素材分工]/[分镜正文]/[声音]/[约束]）精简直出，素材分工一句话定死不重复拼板套话，用 <音效> 标清声音；write-creative 自动完成等缩略图、查重叠与三张验收截图",
+        "每回合最多写 1–2 个生成段；按 SKILL.md 无时间戳 Seedance 2.5 五段式模板（[格式与风格]/[素材分工]/[分镜正文]/[声音]/[约束]）精简直出：所有 @图片k/@视频k 只在 [素材分工] 唯一出现一次，[分镜正文] 严禁重复 @ 防白底污染，必保句单次直出不双写；write-creative 自动完成等缩略图、查重叠与三张验收截图",
     ],
 }
 
