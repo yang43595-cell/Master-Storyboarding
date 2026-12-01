@@ -19,6 +19,9 @@ def scene(shots):
 @pytest.mark.parametrize(("framing", "tier"), [
     ("大远景", (0, "远景")), ("大全景", (1, "全景")), ("中全景", (2, "中景")),
     ("中景", (2, "中景")), ("中近景", (3, "近景")), ("过肩近景", (3, "近景")),
+    ("全身", (1, "全景")), ("腰上", (2, "中景")), ("膝上", (2, "中景")),
+    ("大半身", (2, "中景")), ("半身", (3, "近景")), ("胸上", (3, "近景")),
+    ("肩上", (3, "近景")), ("半身特写", (4, "特写")), ("高低差反打构图", None),
     ("面部特写", (4, "特写")), ("微距俯拍特写", (5, "微距")), ("固定机位", None),
 ])
 def test_framing_tiers(framing, tier):
@@ -82,7 +85,79 @@ def test_safe_boundaries(case):
         right["purpose"] = case
     else:
         left["cut_hints"] = [case]
-    assert scan_cross_segment_seam_issues(board, pair()) == []
+    segments = pair()
+    if case not in {"time_ellipsis", "state_change", "跨场"}:
+        warning, = scan_cross_segment_seam_issues(board, segments)
+        assert "双人站位" in warning and "Jump Cut" not in warning
+        anchor = {"artifact_id": "SUP-01", "entity_ids": ["AST-CH-A", "B"]}
+        segments[0]["materials"].append(anchor)
+        segments[1]["candidate_upload_order"].append(anchor)
+    assert scan_cross_segment_seam_issues(board, segments) == []
+
+
+def test_xiaoguan_v1_cross_scene_same_office_and_single_mask_sup(tmp_path):
+    from scripts.visual_stage_cli import _preview_segments
+
+    chars = ["AST-01", "AST-02", "AST-04"]
+    loc, bowl = "AST-06", "AST-09"
+    categories = {**dict.fromkeys(chars, "CHARACTER"), loc: "LOCATION", bowl: "PRODUCT"}
+    shots = [dict(shot(i, duration), source_asset_requirement_ids=[*chars, loc, bowl])
+             for i, duration in enumerate([25, 12, 12, 25])]
+    board = {"scenes": [{"scene_id": sc, "shots": rows} for sc, rows in
+                        zip(["S02", "S03", "S04"], [shots[:2], shots[2:3], shots[3:]])]}
+    ctx = dict(storyboard=board, asset_categories=categories, product_pack=None, confirmed_outputs={}, project=tmp_path)
+    ids = [s["shot_id"] for s in shots]
+
+    def registered(aid, entities):
+        return {"artifact_id": aid, "quality_evidence": {"source_shot_ids": ids,
+                "uses": [{"entity_ids": entities, "roles": ["state_reference"]}]}}
+
+    mask = registered("SUP-01-R02", [chars[-1], bowl])
+    preview = _preview_segments(ctx, [mask])
+    assert preview["planned_segments"][1]["scene_ids"] == ["S02", "S03"]
+    first, second = preview["recommended_seam_supplements"]
+    for rec in (first, second):
+        assert rec["room_chain_shot_ids"] == ids and rec["character_assets"] == chars
+    assert second["required_source_shot_ids"] == ids[1:]
+    anchor_id = "SUP-OFFICE-ANCHOR"
+    assert not _preview_segments(ctx, [registered(anchor_id, [*chars, loc])])["recommended_seam_supplements"]
+
+    segments = []
+    for i, part in enumerate(preview["planned_segments"]):
+        materials = [{"asset_id": c} for c in chars]
+        materials.extend([{"asset_id": bowl, "role": "character", "output_id": "BOWL-FOAM-HAND"},
+                          {"artifact_id": "SUP-01-R02", "entity_ids": [chars[-1], bowl]},
+                          {"artifact_id": f"SUP-SB{i+2:02}", "roles": ["layout"]}])
+        segments.append(dict(segment_id=part["segment_id"], source_shots=part["shot_ids"], materials=materials))
+
+    def warnings():
+        return scan_cross_segment_seam_issues(board, segments, asset_categories=categories)
+
+    alerts = warnings()
+    assert len(alerts) == 2 and all("双人站位" in w and bowl not in w for w in alerts)
+    for seg in segments:
+        seg["materials"].append({"artifact_id": anchor_id, "entity_ids": [*chars, loc]})
+    assert all("双人站位" not in w for w in warnings())
+    segments[1]["materials"] = [m for m in segments[1]["materials"]
+                                if m.get("asset_id") != chars[-1] and chars[-1] not in m.get("entity_ids", [])]
+    assert any("漏挂" in w and chars[-1] in w for w in warnings())
+    segments[1]["departed_character_ids"] = [chars[-1]]
+    assert all("漏挂" not in w for w in warnings())
+
+
+def test_xianqi_v1_axis_change_without_anchor_still_warns():
+    assets = ["AST-CH-02", "AST-CH-03", "AST-LOC-03"]
+    left, right = [dict(shot(i, framing=frame), shot_id=sid, source_asset_requirement_ids=assets)
+                   for i, (sid, frame) in enumerate([("S02-003", "双人中景"), ("S02-004", "高低差反打构图")])]
+    board = scene([left, right])
+    segments = [{"segment_id": str(i), "source_shots": [s["shot_id"]],
+                 "materials": [{"artifact_id": "SUP-01", "entity_ids": ["AST-LOC-01"]}]}
+                for i, s in enumerate([left, right])]
+    assert evaluate_same_scene_seam(left, right)[1] is None
+    warning, = scan_cross_segment_seam_issues(board, segments)
+    assert "双人站位" in warning and "Jump Cut" not in warning
+    right["source_asset_requirement_ids"] = [*assets[:2], "AST-LOC-04"]
+    assert scan_cross_segment_seam_issues(board, segments) == []
 
 
 def test_mask_film_constraint_vs_positive_description():
@@ -99,6 +174,47 @@ def test_status_reports_package_seams(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_kickoff", lambda project: {})
     assert cli.cmd_status(argparse.Namespace(project=tmp_path, package="video.json")) == 0
     assert "Jump Cut" in json.loads(capsys.readouterr().out)["seam_warnings"][0]
+
+
+@pytest.mark.parametrize("source", ["source_narrative", "manifest", "current_manifest", "unavailable"])
+def test_package_seams_load_historical_asset_categories(tmp_path, source):
+    shots = [dict(shot(i), source_asset_requirement_ids=["AST-01", "AST-02", "AST-06"]) for i in (1, 2)]
+    board = {"scenes": [{"scene_id": str(i), "shots": [s]} for i, s in enumerate(shots)]}
+    (tmp_path / "director.json").write_text(json.dumps(board))
+    pkg = {"source_storyboard": {"path": "director.json"}, "generation_segments": [
+        {"source_shots": [s["shot_id"]], "segment_id": str(i)} for i, s in enumerate(shots)]}
+    narrative = {"asset_requirements": [
+        {"asset_id": aid, "category": cat} for aid, cat in zip(shots[0]["source_asset_requirement_ids"],
+                                                              ["PERSON", "CHARACTER", "ENVIRONMENT"])]}
+    (tmp_path / "story.json").write_text(json.dumps(narrative))
+    if source == "source_narrative":
+        pkg[source] = {"path": "story.json"}
+    else:
+        pkg["source_narrative"] = {"path": "missing.json"}
+        manifest = tmp_path / "00_管理" / "artifact-manifest.json"
+        if source == "current_manifest":
+            manifest = tmp_path / "00_项目管理" / "artifact_manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"artifacts": [{"logical_id": "narrative.package", "status": "current",
+                                                        "path_or_url": "story.json"}]})
+                            if source != "unavailable" else "{")
+    warnings = cli._package_seam_warnings(tmp_path, pkg)
+    if source == "unavailable":
+        assert not warnings
+    else:
+        warning, = warnings
+        assert "双人站位" in warning and "Jump Cut" in warning
+
+
+@pytest.mark.parametrize("roles,valid", [(["spatial_anchor"], True), (["product_face_effect"], False),
+                                         (["scene_background", "prop"], False)])
+def test_shared_sha_with_different_supplement_ids(roles, valid):
+    segments = pair()
+    for i, key in enumerate(["materials", "candidate_upload_order"]):
+        segments[i][key].append({"artifact_id": f"SUP-{i}", "sha256": "a"*64, "roles": roles,
+                                 "entity_ids": ["AST-CH-A", "B"]})
+    warning, = scan_cross_segment_seam_issues(scene([shot(1), shot(2)]), segments)
+    assert ("双人站位" not in warning) == valid
 
 
 def office_project(root):

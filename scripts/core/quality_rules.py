@@ -1,6 +1,7 @@
 """Pure lower-L2 quality, packaging, duration, scene-state, and audio validation rules."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 import hashlib
 import json
@@ -9,7 +10,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .segment_planner import evaluate_same_scene_seam
+from .segment_planner import asset_kind, evaluate_same_scene_seam, same_space_seam
 from .media_types import MEDIA_EXTENSIONS
 from .prompt_body import (
     dialogue_comparison_text,
@@ -968,59 +969,117 @@ def is_faceless_scene_supplement(material: dict) -> bool:
             and all(isinstance(e, str) and e.startswith(("AST-LOC-", "AST-PR-")) for e in entities))
 
 
-_SEAM_ANCHOR_ROLES = {'state_reference', 'scene_background', 'character_appearance', 'start_frame', 'end_frame'}
+def _material_roles(material):
+    return {r for r in [material.get("role"), *(material.get("roles") or [])] if r}
 
 
-def _seam_materials(segment):
-    characters, anchors = set(), set()
-    for material in segment.get('materials') or segment.get('candidate_upload_order') or []:
-        if not isinstance(material, dict):
-            continue
-        identity = material.get('artifact_id') or material.get('asset_id') or material.get('id') or ''
-        key = identity or material.get('sha256') or material.get('path')
-        if not key:
-            continue
-        roles = {material.get('role'), *(material.get('roles') or [])}
-        character = identity.startswith('AST-CH-') or 'character' in roles
-        if character:
-            characters.add(key)
-        base_board = character or identity.startswith('AST-LOC-')
-        if identity.startswith('SUP-') or (not base_board and roles & _SEAM_ANCHOR_ROLES):
-            anchors.add(material.get('sha256') or key)
-    return characters, anchors
+def _material_id(material):
+    return material.get("artifact_id") or material.get("asset_id") or material.get("id") or ""
 
 
-def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict]) -> list[str]:
+def is_spatial_anchor(material, shared_chars, asset_categories=None):
+    identity = _material_id(material)
+    roles = _material_roles(material)
+    if not identity.startswith("SUP-"):
+        return (not material.get("asset_id") and not (asset_categories or {}).get(identity)
+                and not identity.startswith("AST-")
+                and asset_kind(identity, asset_categories, roles) == "other"
+                and bool(roles & {"start_frame", "end_frame"}))
+    if roles & {"layout", "storyboard_layout", "spatial_anchor"}:
+        return True
+    if "product_face_effect" in roles or (roles and roles <= {"scene_background", "prop"}):
+        return False
+    entities = material.get("entity_ids") or []
+    if not entities:
+        return set(material) == {"artifact_id"}
+    chars = {aid for aid in entities if asset_kind(
+        aid, asset_categories, ("character",) if aid in shared_chars else ()) == "character"}
+    if len(chars & shared_chars) >= 2:
+        return True
+    # Some older packages use entity IDs on supplements and asset IDs on references.
+    def namespace(aid):
+        return tuple(re.findall(r"[A-Za-z]+", aid.rpartition("-")[0].upper()))
+
+    return (len(chars) >= 2 and
+            {namespace(a) for a in chars}.isdisjoint(namespace(a) for a in shared_chars))
+
+
+def _anchor_keys(materials, shared, categories):
+    return {key for m in materials if is_spatial_anchor(m, shared, categories)
+            for key in (_material_id(m), m.get("sha256")) if key}
+
+
+def _declared_departure(cid, rows):
+    for row in rows:
+        if cid in (row.get("departed_character_ids") or []):
+            return True
+        text = " ".join(str(t) for t in (row.get("action", ""), row.get("prompt", ""),
+                                          (row.get("cut") or {}).get("exit", "")))
+        if re.search(re.escape(cid) + r"(?![A-Za-z0-9_-])\s*(?:已|已经|随后|转身|独自|先行)*"
+                     r"(?:离场|离开(?:房间|办公室|现场)|退场)", text):
+            return True
+    return False
+
+
+def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
+                                   asset_categories: Mapping[str, str] | None = None) -> list[str]:
     index = {}
     states = {}
-    for scene in storyboard.get('scenes', []):
-        for shot in scene.get('shots', []):
-            index[shot['shot_id']] = (scene['scene_id'], shot)
-        for state in scene.get('scene_states', []):
-            for sid in state['source_shot_ids']:
-                states.setdefault(sid, {})[state['entity_id']] = state['state_id']
+    for scene in storyboard.get("scenes", []):
+        for shot in scene.get("shots", []):
+            index[shot["shot_id"]] = (scene["scene_id"], shot)
+        for state in scene.get("scene_states", []):
+            for sid in state["source_shot_ids"]:
+                states.setdefault(sid, {})[state["entity_id"]] = state["state_id"]
 
-    warnings = []
-    for prev, nxt in zip(segments, segments[1:]):
-        try:
-            before, after = source_shot_ids(prev), source_shot_ids(nxt)
-        except ValueError:
-            continue  # Package validation reports invalid shot mappings separately.
-        if not before or not after or before[-1] not in index or after[0] not in index:
-            continue
-        left_id, right_id = before[-1], after[0]
+    def continuous(left_id, right_id):
         left_scene, left = index[left_id]
         right_scene, right = index[right_id]
         a, b = states.get(left_id, {}), states.get(right_id, {})
-        if left_scene != right_scene or any(a[k] != b[k] for k in a.keys() & b.keys()):
+        conflict = any(a[k] != b[k] for k in a.keys() & b.keys())
+        return same_space_seam(left, right, left_scene, right_scene, conflict, asset_categories=asset_categories)
+
+    shot_lists, materials, present, mounted = [], [], [], []
+    for seg in segments:
+        try:
+            ids = source_shot_ids(seg) or []
+        except ValueError:
+            ids = []  # Package validation reports invalid mappings separately.
+        shot_lists.append(ids)
+        refs = [m for m in seg.get("materials") or seg.get("candidate_upload_order") or [] if isinstance(m, dict)]
+        materials.append(refs)
+        characters = {aid for m in refs if (aid := m.get("asset_id") or _material_id(m))
+                      and asset_kind(aid, asset_categories, _material_roles(m), m.get("output_id") or "") == "character"}
+        declared = {aid for sid in ids if sid in index for aid in index[sid][1].get("source_asset_requirement_ids", [])
+                    if asset_kind(aid, asset_categories) == "character"}
+        present.append(characters | declared)
+        mounted.append(characters | {aid for m in refs for aid in m.get("entity_ids") or []})
+
+    warnings = []
+    continuous_edges = set()
+    for i, (before, after) in enumerate(zip(shot_lists, shot_lists[1:])):
+        if not before or not after or before[-1] not in index or after[0] not in index:
             continue
-        _, warning = evaluate_same_scene_seam(left, right)
+        left_id, right_id = before[-1], after[0]
+        if not continuous(left_id, right_id):
+            continue
+        continuous_edges.add(i)
+        _, warning = evaluate_same_scene_seam(index[left_id][1], index[right_id][1])
+        shared = present[i] & present[i + 1]
+        if len(shared) >= 2 and not (_anchor_keys(materials[i], shared, asset_categories)
+                                     & _anchor_keys(materials[i + 1], shared, asset_categories)):
+            advice = (f"同空间连续拆段共享角色（{', '.join(sorted(shared))}），跨段易发生左右站位翻转或背景陈设漂移；"
+                      "建议在 05_分镜 补 1 张共用「双人站位关系+主光色温锚定图（SUP-*）」并挂入相邻段")
+            warning = f"{warning}；{advice}" if warning else advice
         if warning:
-            left_chars, left_anchors = _seam_materials(prev)
-            right_chars, right_anchors = _seam_materials(nxt)
-            if len(left_chars & right_chars) >= 2 and not left_anchors & right_anchors:
-                warning += '；建议在 05_分镜 为该场补 1 张共用「双人站位关系+主光色温锚定图（SUP-*）」以锁定跨段空间比例与色温'
-            warnings.append(f"{prev.get('segment_id')}→{nxt.get('segment_id')}（{left_id}→{right_id}）：{warning}")
+            warnings.append(f"{segments[i].get('segment_id')}→{segments[i + 1].get('segment_id')}（{left_id}→{right_id}）：{warning}")
+        if i - 1 in continuous_edges and all(s in index for s in before) and all(
+                continuous(a, b) for a, b in zip(before, before[1:])):
+            missing = (present[i - 1] & present[i + 1]) - mounted[i]
+            rows = [index[shot_lists[i - 1][-1]][1], segments[i], *(index[s][1] for s in before)]
+            for cid in sorted(missing):
+                if not _declared_departure(cid, rows):
+                    warnings.append(f"{segments[i].get('segment_id')} 漏挂前后段共享的背景在场角色 {cid}，人物易凭空消失后闪现")
     return warnings
 
 

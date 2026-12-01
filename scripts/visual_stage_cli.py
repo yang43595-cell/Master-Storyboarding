@@ -21,9 +21,9 @@ if __package__:
     from .core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model
     from .core.redframe_image_ui import project_receipt_sources
     from .core.redframe_workspace import _canvas_id
-    from .core.segment_planner import evaluate_same_scene_seam, plan_segments
+    from .core.segment_planner import asset_kind, evaluate_same_scene_seam, narrative_asset_categories, plan_segments, same_space_seam
     from .core.quality_evidence import validate_image_evidence
-    from .core.quality_rules import IMAGE_ASPECTS
+    from .core.quality_rules import IMAGE_ASPECTS, is_spatial_anchor
     from .core.schema_contracts import validate_visual_supplement_request
     from .core.stage_guidance import build_stage_guidance
 else:
@@ -36,9 +36,9 @@ else:
     from core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model
     from core.redframe_image_ui import project_receipt_sources
     from core.redframe_workspace import _canvas_id
-    from core.segment_planner import evaluate_same_scene_seam, plan_segments
+    from core.segment_planner import asset_kind, evaluate_same_scene_seam, narrative_asset_categories, plan_segments, same_space_seam
     from core.quality_evidence import validate_image_evidence
-    from core.quality_rules import IMAGE_ASPECTS
+    from core.quality_rules import IMAGE_ASPECTS, is_spatial_anchor
     from core.schema_contracts import validate_visual_supplement_request
     from core.stage_guidance import build_stage_guidance
 
@@ -84,7 +84,7 @@ def _ctx(project: Path) -> dict[str, Any]:
         "dir_sha256": str(dir_entry.get("checksum") or _sha256(dir_path)),
         "storyboard": storyboard,
         "narrative": narrative,
-        "asset_categories": {str(a["asset_id"]): str(a.get("category") or "") for a in (narrative.get("asset_requirements") or []) if isinstance(a, dict) and a.get("asset_id")},
+        "asset_categories": narrative_asset_categories(narrative),
         "confirmed_outputs": {
             f"{aid}@{out['output_id']}": out
             for aid, asset in asset_index.items() for out in (asset.get("image") or {}).get("outputs", [])
@@ -99,38 +99,59 @@ def _ctx(project: Path) -> dict[str, Any]:
 
 
 def _preview_segments(ctx, current):
-    plan = plan_segments(ctx["storyboard"], supplements=current,
+    categories = ctx["asset_categories"]
+    plan = plan_segments(ctx["storyboard"], supplements=current, asset_categories=categories,
                          product_catalog=(ctx["product_pack"] or {}).get("references", []))
     shots = {s["shot_id"]: (sc["scene_id"], s) for sc in ctx["storyboard"]["scenes"] for s in sc["shots"]}
     segments = []
-    recommendations = []
+    recommendations = {}
     for index, part in enumerate(plan["segments"], 1):
         ids = part["source_shots"]
         segments.append({"segment_id": f"SEG-{index:02}", "shot_ids": ids,
                          "scene_ids": list(dict.fromkeys(shots[s][0] for s in ids)),
                          **{k: part[k] for k in ("suggested_duration_seconds", "cut_reason", "soft_warnings")}})
-    for left, right in zip(segments, segments[1:]):
-        if len(left["scene_ids"]) != 1 or left["scene_ids"] != right["scene_ids"]:
-            continue
+    chains = []
+    for i, (left, right) in enumerate(zip(segments, segments[1:])):
         required = list(dict.fromkeys(left["shot_ids"] + right["shot_ids"]))
+        boundary = [left["shot_ids"][-1], right["shot_ids"][0]]
+        (left_scene, tail), (right_scene, head) = (shots[s] for s in boundary)
+        if not same_space_seam(tail, head, left_scene, right_scene, left["cut_reason"] == "state_change",
+                               asset_categories=categories):
+            continue
         left_assets, right_assets = (
             {a for sid in segment["shot_ids"] for a in shots[sid][1].get("source_asset_requirement_ids", [])}
             for segment in (left, right)
         )
-        chars = sorted(a for a in left_assets & right_assets if a.startswith("AST-CH-"))
+        chars = sorted(a for a in left_assets & right_assets if asset_kind(a, categories) == "character")
         if len(chars) < 2:
             continue
-        boundary = [left["shot_ids"][-1], right["shot_ids"][0]]
-        _, warning = evaluate_same_scene_seam(*(shots[s][1] for s in boundary))
-        covered_by = [e["artifact_id"] for e in current if e["artifact_id"].startswith("SUP-")
-                      and set(required).issubset((e.get("quality_evidence") or {}).get("source_shot_ids", []))]
-        if covered_by and not warning:
+        if chains and chains[-1][-1] == i and all(
+                same_space_seam(shots[a][1], shots[b][1], shots[a][0], shots[b][0], asset_categories=categories)
+                for a, b in zip(left["shot_ids"], left["shot_ids"][1:])):
+            chains[-1].append(i + 1)
+        else:
+            chains.append([i, i + 1])
+        covered_by = []
+        for entry in current:
+            evidence = entry.get("quality_evidence") or {}
+            if not entry["artifact_id"].startswith("SUP-") or not set(required).issubset(evidence.get("source_shot_ids", [])):
+                continue
+            material = dict(entry)
+            for field in ("roles", "entity_ids"):
+                material[field] = set(entry.get(field) or []) | {
+                    value for use in evidence.get("uses", []) for value in use.get(field, [])}
+            if is_spatial_anchor(material, set(chars), categories):
+                covered_by.append(entry["artifact_id"])
+        if covered_by:
             continue
-        locations = sorted(a for a in left_assets | right_assets if a.startswith("AST-LOC-"))
+        _, warning = evaluate_same_scene_seam(tail, head)
+        boundary_locs = {a for s in (tail, head) for a in s.get("source_asset_requirement_ids", [])
+                         if asset_kind(a, categories) == "location"}
+        locations = sorted(boundary_locs or (a for a in left_assets | right_assets if asset_kind(a, categories) == "location"))
         refs = {key: Path(out["path"]).relative_to(ctx["project"]).as_posix()
                 for key, out in ctx["confirmed_outputs"].items() if key.split("@")[0] in chars + locations}
-        recommendations.append({
-            "scene_id": left["scene_ids"][0], "seam": f"{left['segment_id']}->{right['segment_id']}",
+        recommendations[i] = {
+            "scene_id": left_scene, "seam": f"{left['segment_id']}->{right['segment_id']}",
             "boundary_shots": boundary, "required_source_shot_ids": required, "seam_warning": warning,
             "covering_supplements": covered_by, "character_assets": chars, "location_assets": locations,
             "confirmed_references": refs,
@@ -141,8 +162,14 @@ def _preview_segments(ctx, current):
                 {"mode": "featureless_layout_anchor", "roles": ["layout", "state_reference"],
                  "composition": "纯白底无五官粗线稿，仅锁定双人和家具构图，免人脸认证。"},
             ],
-        })
-    return {"planned_segments": segments, "recommended_seam_supplements": recommendations,
+        }
+    for chain in chains:
+        if len(chain) >= 3:
+            ids = list(dict.fromkeys(s for i in chain for s in segments[i]["shot_ids"]))
+            for edge in chain[:-1]:
+                if edge in recommendations:
+                    recommendations[edge]["room_chain_shot_ids"] = ids
+    return {"planned_segments": segments, "recommended_seam_supplements": list(recommendations.values()),
             "segment_plan_diagnostics": plan["diagnostics"]}
 
 

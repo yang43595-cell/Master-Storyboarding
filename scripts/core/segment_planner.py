@@ -88,6 +88,37 @@ def classify_boundary(left, right, state_change=False):
     return Boundary("sentence_end" if lines else "shot_boundary")
 
 
+def narrative_asset_categories(narrative):
+    return {row["asset_id"]: row["category"] for row in (narrative or {}).get("asset_requirements") or []
+            if isinstance(row, dict) and row.get("asset_id") and row.get("category")}
+
+
+def asset_kind(asset_id, categories=None, roles=(), output_id=""):
+    category = ((categories or {}).get(asset_id) or "").strip().upper()
+    if category:
+        if category in {"LOCATION", "SCENE", "ENVIRONMENT"}:
+            return "location"
+        return "character" if category in {"CHARACTER", "PERSON"} else "other"
+    if asset_id.startswith("AST-LOC-") or {"scene", "scene_background", "environment"}.intersection(roles):
+        return "location"
+    if asset_id.startswith("AST-CH-"):
+        return "character"
+    if (not asset_id.startswith(("AST-PR-", "AST-PRD-", "SUP-")) and "character" in roles
+            and not re.search(r"bowl|prop|product|brush|碗|道具|产品|刷具", output_id, re.I)):
+        return "character"
+    return "other"
+
+
+def same_space_seam(left, right, left_scene, right_scene, state_conflict=False, *, asset_categories=None):
+    if classify_boundary(left, right, state_conflict).mandatory:
+        return False
+    before, after = ({aid for aid in shot.get("source_asset_requirement_ids", [])
+                      if asset_kind(aid, asset_categories) == "location"} for shot in (left, right))
+    if before and after:
+        return bool(before & after)
+    return left_scene == right_scene
+
+
 _FRAMING_TIERS = (
     (5, "微距", ("微距",)),
     (4, "特写", ("特写",)),
@@ -95,6 +126,9 @@ _FRAMING_TIERS = (
     (2, "中景", ("中全景", "中景")),
     (1, "全景", ("全景",)),
     (0, "远景", ("远景",)),
+    (1, "全景", ("全身",)),
+    (2, "中景", ("腰上", "膝上", "大半身")),
+    (3, "近景", ("半身", "胸上", "肩上")),
 )
 _CUTAWAY = re.compile(r"空镜|静物|环境镜|围观|吃瓜|旁观反应|反应镜|纯手部|(?:手部|物件|道具)(?:插入|微距|特写)|插入(?:手部|物件|道具)")
 _AXIS_CHANGE = re.compile(r"反打|对切|换轴")
@@ -161,7 +195,7 @@ def _duration_cost(seconds, target, product):
             + max(0, 6 - seconds) * 5)
 
 
-def plan_segments(storyboard, *, supplements=(), product_catalog=(), target_duration=25.0, max_duration=30.0):
+def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categories=None, target_duration=25.0, max_duration=30.0):
     if not (isfinite(target_duration) and target_duration > 0 and 4 <= max_duration <= 30):
         raise ValueError("分段软目标须为正数，有效上限须在 4–30 秒内")
     shots = []
@@ -204,8 +238,10 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), target_dura
         conflict = any(before[k] != after[k] for k in before.keys() & after.keys())
         boundaries.append(classify_boundary(left, right, conflict))
     boundaries.append(Boundary("event_complete"))
-    seams = [evaluate_same_scene_seam(left, right)
-             if scene_ids[i] == scene_ids[i + 1] and not boundaries[i].mandatory else (0.0, None)
+    same_space = [same_space_seam(left, right, scene_ids[i], scene_ids[i + 1], boundaries[i].mandatory,
+                                 asset_categories=asset_categories)
+                  for i, (left, right) in enumerate(zip(shots, shots[1:]))]
+    seams = [evaluate_same_scene_seam(left, right) if same_space[i] else (0.0, None)
              for i, (left, right) in enumerate(zip(shots, shots[1:]))]
     references = [product_refs(s, product_catalog) for s in shots]
     operations = [len(PRODUCT_ACTION.findall(s.get("action", ""))) for s in shots]
@@ -243,7 +279,7 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), target_dura
                     cost += COST[boundary.reason] + seam_cost
                     if seam_warn:
                         warnings.append(seam_warn)
-                    if scene_ids[i] != scene_ids[i + 1]:
+                    if not same_space[i] and not boundary.mandatory:
                         cost -= 1
                     if boundary.source == "explicit" and COST[boundary.reason] < 65:
                         cost -= 2

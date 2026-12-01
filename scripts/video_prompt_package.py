@@ -37,7 +37,7 @@ if __package__:
         validate_required_visuals,
         validate_shot_durations,
     )
-    from .core.segment_planner import classify_boundary, ellipsis_source, plan_segments, product_refs, shot_seconds as _shot_seconds
+    from .core.segment_planner import classify_boundary, ellipsis_source, narrative_asset_categories, plan_segments, product_refs, shot_seconds as _shot_seconds
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import revision_control as rc
@@ -64,7 +64,7 @@ else:
         validate_required_visuals,
         validate_shot_durations,
     )
-    from core.segment_planner import classify_boundary, ellipsis_source, plan_segments, product_refs, shot_seconds as _shot_seconds
+    from core.segment_planner import classify_boundary, ellipsis_source, narrative_asset_categories, plan_segments, product_refs, shot_seconds as _shot_seconds
     from core.stage_guidance import build_stage_guidance
 
 REPO = Path(__file__).resolve().parent.parent
@@ -433,6 +433,7 @@ def _sync_reconciliation(project: Path, manifest: dict[str, Any], pkg: dict[str,
 
 def _segment_plan(ctx, **limits):
     return plan_segments(ctx["storyboard"], supplements=ctx["supplements"].values(),
+                         asset_categories=narrative_asset_categories(ctx.get("narrative", {})),
                          product_catalog=(ctx["product_pack"] or {}).get("references", []), **limits)
 
 
@@ -915,7 +916,8 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
         segment_id=built["segment_id"],
     )
     out_payload: dict[str, Any] = {
-        "seam_warnings": scan_cross_segment_seam_issues(ctx["storyboard"], segs),
+        "seam_warnings": scan_cross_segment_seam_issues(ctx["storyboard"], segs,
+            asset_categories=narrative_asset_categories(ctx.get("narrative"))),
         "saved_segment": built["segment_id"],
         "shots": source_shots,
         "materials": [f"{m['reference']}->{Path(m['path']).name}" for m in materials],
@@ -943,7 +945,40 @@ def _package_seam_warnings(project, pkg):
         storyboard = _load_json(path)
     except (OSError, ValueError):
         return []  # Source errors belong to package validation.
-    return scan_cross_segment_seam_issues(storyboard, segments)
+    categories = _package_asset_categories(project, pkg)
+    return scan_cross_segment_seam_issues(storyboard, segments, asset_categories=categories)
+
+
+def _package_asset_categories(project, pkg):
+    def from_source(source):
+        if isinstance(source, dict):
+            if "asset_requirements" in source:
+                return narrative_asset_categories(source)
+            source = source.get("path") or source.get("path_or_url")
+        if isinstance(source, str) and source:
+            path = (project / source).resolve()
+            if path.is_relative_to(project) and path.is_file():
+                narrative = _load_json(path)
+                if isinstance(narrative, dict):
+                    return narrative_asset_categories(narrative)
+        return None
+
+    try:
+        categories = from_source(pkg.get("source_narrative"))
+        if categories:
+            return categories
+    except (OSError, ValueError):
+        pass
+    try:
+        current = _current_entry(load_manifest(project), "narrative.package")
+        if current:
+            return from_source(current)
+        historical = project / "00_管理" / "artifact-manifest.json"
+        if historical.is_file():
+            return from_source(_current_entry(_load_json(historical), "narrative.package"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def cmd_status(args: argparse.Namespace) -> int:
