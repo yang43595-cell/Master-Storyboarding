@@ -9,8 +9,10 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from .segment_planner import evaluate_same_scene_seam
 from .media_types import MEDIA_EXTENSIONS
 from .prompt_body import (
+    dialogue_comparison_text,
     reference_shot_ids,
     source_shot_ids,
     submitted_prompt_body,
@@ -598,3 +600,498 @@ def replay_source_audio(segments, shot_audio):
         if cursors[shot] != (len(shot_audio[shot]), 0):
             raise ValueError('source_audio: 所选源镜对白没有完整覆盖；片段游标尚未到句末')
     return result
+
+
+_DEFAULT_PRODUCT_EXEMPT_NAMES = (
+    '造物者温泉酸抛光面膜 2.0',
+    '造物者温泉酸抛光面膜2.0',
+    '造物者温泉酸抛光面膜',
+    '造物者极地奢养抛光面膜',
+    '温泉酸抛光面膜',
+)
+
+_COMPLIANCE_RISK_RULES = (
+    (
+        'targeted_efficacy_claim',
+        re.compile(
+            r'专门针对[^\n。！？；”"）)]{0,16}'
+            r'|针对[^\n。！？；”"）)]{0,20}(?:出油|暗沉|粗糙|黄气|毛孔|细纹|黑头|痘|色斑|垮脸)'
+        ),
+    ),
+    (
+        'strong_treatment_claim',
+        re.compile(
+            r'(?:专治|根治|药用级|医美级|刷酸换肤|剥脱换肤|抛光焕肤|换肤)'
+            r'|(?:改善|击退|瓦解)[^\n。！？，,；”"）)]{0,8}(?:出油|暗沉|粗糙|黄气|毛孔|细纹|黑头|痘|色斑)'
+        ),
+    ),
+    (
+        'absolute_effect_guarantee',
+        re.compile(
+            r'一扫而空|立竿见影|前黑后白'
+            r'|瞬间[^\n。！？，,；”"）)]{0,6}(?:变白|透白|提亮|去黄|发光|焕白|冷白皮|磨皮)'
+            r'|彻底[^\n。！？，,；”"）)]{0,6}(?:去除|改善|告别|根除|去黄|提亮|变白)'
+            r'|保证[^\n。！？，,；”"）)]{0,6}(?:有效|变白|见效|去黄|提亮)'
+        ),
+    ),
+)
+
+
+def _mask_exempt_phrases(text: str, phrases: list[str]) -> str:
+    masked = text
+    for phrase in sorted({p.strip() for p in phrases if isinstance(p, str) and p.strip()}, key=len, reverse=True):
+        masked = masked.replace(phrase, '□' * len(phrase))
+    return masked
+
+
+def _scan_text_compliance(text: str, masked: str, *, target_id: str, field: str, extra: dict | None = None) -> list[dict]:
+    spans: list[tuple[int, int, str]] = []
+    for rule_id, pattern in _COMPLIANCE_RISK_RULES:
+        for match in pattern.finditer(masked):
+            spans.append((match.start(), match.end(), rule_id))
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    kept: list[tuple[int, int, str]] = []
+    for start, end, rule_id in spans:
+        if any(not (end <= s0 or start >= e0) for s0, e0, _ in kept):
+            continue
+        kept.append((start, end, rule_id))
+    warnings: list[dict] = []
+    for start, end, rule_id in kept:
+        ctx_start = max(0, start - 16)
+        ctx_end = min(len(text), end + 16)
+        snippet = text[ctx_start:ctx_end].replace('\n', ' ').strip()
+        row = {
+            'severity': 'warning',
+            'rule': rule_id,
+            'target_id': target_id,
+            'field': field,
+            'matched_text': text[start:end],
+            'snippet': snippet,
+            'suggestion': '改写为日常护理过程、料体质地仪式感与主观舒适/清爽的精神状态，避免靶向治疗、强功效承诺或绝对化前后效果保证。',
+        }
+        if extra:
+            row.update(extra)
+        warnings.append(row)
+    return warnings
+
+
+def scan_narrative_compliance_warnings(narrative: dict, *, promotion_copy=None) -> list[dict]:
+    """Return non-blocking cosmetic ad compliance warnings for story_paragraphs and dialogues."""
+    if not isinstance(narrative, dict):
+        return []
+    promo_list = (
+        [promotion_copy] if isinstance(promotion_copy, str)
+        else list(promotion_copy) if isinstance(promotion_copy, (list, tuple, set))
+        else []
+    )
+    promo_clean = [p.strip() for p in promo_list if isinstance(p, str) and p.strip()]
+    promo_norm = {dialogue_comparison_text(p) for p in promo_clean if dialogue_comparison_text(p)}
+    exempt_phrases = list(_DEFAULT_PRODUCT_EXEMPT_NAMES)
+    for asset in narrative.get('asset_requirements') or []:
+        if isinstance(asset, dict) and asset.get('category') == 'REAL_PRODUCT' and _text(asset.get('name')):
+            exempt_phrases.append(asset['name'].strip())
+    for promo in promo_clean:
+        exempt_phrases.append(promo)
+        stripped = promo.rstrip('。！？!?；;，,')
+        if stripped:
+            exempt_phrases.append(stripped)
+
+    warnings: list[dict] = []
+    for paragraph in narrative.get('story_paragraphs') or []:
+        if not isinstance(paragraph, dict) or not _text(paragraph.get('text')):
+            continue
+        pid = str(paragraph.get('paragraph_id') or '')
+        raw_text = paragraph['text']
+        masked = _mask_exempt_phrases(raw_text, exempt_phrases)
+        warnings.extend(_scan_text_compliance(raw_text, masked, target_id=pid, field='story_paragraphs.text'))
+
+    for dialogue in narrative.get('dialogues') or []:
+        if not isinstance(dialogue, dict) or not _text(dialogue.get('text')):
+            continue
+        did = str(dialogue.get('dialogue_id') or '')
+        raw_text = dialogue['text']
+        if dialogue_comparison_text(raw_text) in promo_norm:
+            continue
+        masked = _mask_exempt_phrases(raw_text, exempt_phrases)
+        extra = {'source_paragraph_id': dialogue['source_paragraph_id']} if _text(dialogue.get('source_paragraph_id')) else None
+        warnings.extend(_scan_text_compliance(raw_text, masked, target_id=did, field='dialogues.text', extra=extra))
+    return warnings
+
+
+_SPOKEN_TOKEN_RE = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]|[A-Za-z]+(?:'[A-Za-z]+)?|\d+"
+)
+
+
+def _spoken_char_count(text: str) -> int:
+    return len(_SPOKEN_TOKEN_RE.findall(str(text or '')))
+
+
+def _shot_dialogue_stats(shot: dict) -> tuple[int, int]:
+    audio = shot.get('audio')
+    items = audio.get('dialogue') if isinstance(audio, dict) else None
+    if not isinstance(items, list):
+        return 0, 0
+    spoken_chars = 0
+    turns = 0
+    for item in items:
+        if isinstance(item, dict):
+            if item.get('presentation') == 'ON_SCREEN_TEXT':
+                continue
+            txt = item.get('text') or ''
+        elif isinstance(item, str):
+            txt = item
+        else:
+            continue
+        cnt = _spoken_char_count(txt)
+        if cnt > 0:
+            spoken_chars += cnt
+            turns += 1
+    return spoken_chars, turns
+
+
+def _shot_seconds_value(shot: dict) -> float | None:
+    if _positive_seconds(shot.get('duration_seconds')):
+        return float(shot['duration_seconds'])
+    rhythm = shot.get('rhythm')
+    if isinstance(rhythm, str):
+        match = re.search(r'(\d+(?:\.\d+)?)\s*秒', rhythm)
+        if match:
+            val = float(match.group(1))
+            if math.isfinite(val) and val > 0:
+                return val
+    return None
+
+
+_EXAGGERATED_ROAR_RE = re.compile(r'青筋暴起|暴怒咆哮|疯狂咆哮|歇斯底里咆哮|龇牙咧嘴|O型嘴')
+
+
+def _shot_roar_match(shot: dict) -> str | None:
+    parts: list[str] = []
+    for key in ('purpose', 'action', 'rhythm'):
+        val = shot.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+    for group_key in ('camera', 'cut'):
+        group = shot.get(group_key)
+        if isinstance(group, dict):
+            parts.extend(str(v) for v in group.values() if isinstance(v, str) and v)
+    audio = shot.get('audio')
+    items = audio.get('dialogue') if isinstance(audio, dict) else None
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get('delivery'), str) and item['delivery']:
+                parts.append(item['delivery'])
+    hit = _EXAGGERATED_ROAR_RE.search('\n'.join(parts))
+    return hit.group(0) if hit else None
+
+
+def _scene_has_product_operation(scene: dict) -> bool:
+    if str(scene.get('product_usage') or '') == 'real_use':
+        return True
+    for shot in scene.get('shots') or []:
+        if not isinstance(shot, dict):
+            continue
+        for rv in shot.get('required_visuals') or []:
+            if isinstance(rv, dict) and (rv.get('action_reference') or rv.get('min_seconds') is not None):
+                return True
+        for aid in shot.get('source_asset_requirement_ids') or []:
+            token = str(aid).upper()
+            if 'PROD' in token or '-RP' in token or token.startswith('AST-RP'):
+                return True
+    return False
+
+
+def scan_storyboard_pacing_issues(storyboard: dict) -> dict:
+    """Check per-shot spoken pacing, cut cadence, roar words, and scene benchmark retention."""
+    blocking_errors: list[str] = []
+    warnings: list[str] = []
+    if not isinstance(storyboard, dict):
+        return {'blocking_errors': blocking_errors, 'warnings': warnings}
+    for scene in storyboard.get('scenes') or []:
+        if not isinstance(scene, dict):
+            continue
+        scene_id = str(scene.get('scene_id') or '?')
+        scene_total_seconds = 0.0
+        scene_spoken_chars = 0
+        for shot in scene.get('shots') or []:
+            if not isinstance(shot, dict):
+                continue
+            shot_id = str(shot.get('shot_id') or '?')
+            spoken_chars, turns = _shot_dialogue_stats(shot)
+            scene_spoken_chars += spoken_chars
+            sec = _shot_seconds_value(shot)
+            if sec is not None:
+                scene_total_seconds += sec
+                if sec > 6.5:
+                    warnings.append(
+                        f'{shot_id} 单镜时长 {sec:g} 秒超过 6.5 秒，易导致画面单景别站桩拖沓；'
+                        '建议按 text 子句拆入特写/空镜/反应镜，控制单镜 ≤ 5.0s'
+                    )
+            roar_hit = _shot_roar_match(shot)
+            if roar_hit:
+                warnings.append(
+                    f'{shot_id} 检测到脸谱化夸张表演词「{roar_hit}」，易诱发生成模型五官扭曲；'
+                    '建议改用生活化克制微动作支点（如攥衣角、指节叩桌、摩挲杯壁、隔屏探头对视）'
+                )
+            if sec is None or sec <= 0 or spoken_chars <= 0:
+                continue
+            cps = spoken_chars / sec
+            recommended_min = round(spoken_chars / 4.4 + max(0, turns - 1) * 0.4 + 0.5, 1)
+            if spoken_chars >= 16 and cps > 6.2:
+                blocking_errors.append(
+                    f'{shot_id} 语速过快（{spoken_chars} 字 / {sec:g} 秒 = {cps:.1f} 字/秒，'
+                    f'建议最低 {recommended_min} 秒；若有对标视频请参考对标对应区间并留长 15%–25% 抵消原片后期加速）'
+                )
+            elif spoken_chars >= 10 and 5.0 < cps <= 6.2:
+                warnings.append(
+                    f'{shot_id} 语速偏快（{spoken_chars} 字 / {sec:g} 秒 = {cps:.1f} 字/秒，'
+                    f'建议最低 {recommended_min} 秒以保留自然气口）'
+                )
+        benchmark_raw = scene.get('benchmark_seconds')
+        if _positive_seconds(benchmark_raw) and scene_total_seconds > 0:
+            bm = float(benchmark_raw)
+            low, high = round(bm * 1.08, 1), round(bm * 1.15, 1)
+            if scene_total_seconds <= bm:
+                warnings.append(
+                    f'{scene_id} 场次总时长 {scene_total_seconds:g} 秒未长于对标原片加速后时长 {bm:g} 秒，'
+                    f'建议留长 +8%～+15%（约 {low}–{high} 秒）以抵消原片后期加速'
+                )
+            elif scene_total_seconds > bm * 1.25:
+                warnings.append(
+                    f'{scene_id} 场次总时长 {scene_total_seconds:g} 秒超出对标原片 {bm:g} 秒的 1.25 倍，'
+                    f'留时过长易导致说话慢吞吞与句间干站，建议校准在对标 +8%～+15%（约 {low}–{high} 秒，4.7–5.3 字/秒）'
+                )
+        if scene_spoken_chars >= 40 and scene_total_seconds > 0 and not _scene_has_product_operation(scene):
+            scene_cps = scene_spoken_chars / scene_total_seconds
+            if scene_cps < 3.5:
+                warnings.append(
+                    f'{scene_id} 场次平均语速偏慢（{scene_spoken_chars} 字 / {scene_total_seconds:g} 秒 = {scene_cps:.1f} 字/秒 < 3.5 字/秒），'
+                    '留时过长易导致说话慢吞吞与句间干站，建议校准在对标 +8%～+15%、4.7–5.3 字/秒'
+                )
+    return {'blocking_errors': blocking_errors, 'warnings': warnings}
+
+
+def scan_segment_pacing_issues(shots: list[dict], duration_seconds: float) -> dict:
+    """Check effective spoken pacing across a generation segment after cut overhead."""
+    shot_list = [s for s in (shots or []) if isinstance(s, dict)]
+    spoken_chars = 0
+    turns = 0
+    for shot in shot_list:
+        c, t = _shot_dialogue_stats(shot)
+        spoken_chars += c
+        turns += t
+    cut_overhead = round(max(0, len(shot_list) - 1) * 0.35, 4)
+    dur = float(duration_seconds) if _positive_seconds(duration_seconds) else 0.0
+    eff_sec = max(1.0, dur - cut_overhead)
+    effective_cps = (spoken_chars / eff_sec) if spoken_chars > 0 else 0.0
+    recommended_min = (
+        math.ceil(spoken_chars / 4.5 + max(0, turns - 1) * 0.35 + cut_overhead)
+        if spoken_chars > 0
+        else 0
+    )
+    blocking_errors: list[str] = []
+    warnings: list[str] = []
+    shot_label = '、'.join(str(s.get('shot_id') or '?') for s in shot_list) or '本段'
+    eff_label = f'{eff_sec:.2f}'.rstrip('0').rstrip('.')
+    if spoken_chars >= 20 and effective_cps > 6.5:
+        blocking_errors.append(
+            f'生成段（{shot_label}）有效语速过快（{spoken_chars} 字 / 有效发声 {eff_label} 秒 = '
+            f'{effective_cps:.1f} 字/秒，含切镜损耗 {cut_overhead:g} 秒，当前时长 {dur:g} 秒，'
+            f'建议至少 {recommended_min} 秒；若有对标视频请参考对标对应区间并留长 15%–25%）'
+        )
+    elif spoken_chars >= 12 and 5.0 < effective_cps <= 6.5:
+        warnings.append(
+            f'生成段（{shot_label}）有效语速偏快（{spoken_chars} 字 / 有效发声 {eff_label} 秒 = '
+            f'{effective_cps:.1f} 字/秒，建议至少 {recommended_min} 秒以保留自然气口）'
+        )
+    return {
+        'spoken_chars': spoken_chars,
+        'turns': turns,
+        'cut_overhead': cut_overhead,
+        'effective_seconds': round(eff_sec, 2),
+        'effective_cps': round(effective_cps, 2),
+        'recommended_min_duration_seconds': recommended_min,
+        'blocking_errors': blocking_errors,
+        'warnings': warnings,
+    }
+
+
+_LAYOUT_ONLY_ROLES = frozenset({'layout', 'storyboard_layout', 'composition_layout'})
+_FEATURELESS_STORYBOARD_MARKERS = ('无头', '粗线稿', '线稿', '木偶')
+_CREATOR_MASK_MISLEADING_FILM_RE = re.compile(r'泡沫薄膜|果冻贴片|透明贴膜|透明塑料膜|白色泡沫面具|剃须泡')
+_CREATOR_MASK_ON_SKIN_RE = re.compile(r'薄涂|刷涂|上脸|敷膜|脸颊|脸上|全脸')
+_WIPE_ACTION_RE = re.compile(
+    r'(?:湿洁面巾|湿巾|洗脸巾)[^。\n]{0,20}(?:擦拭|擦净|擦去|轻擦|擦除)'
+    r'|(?:擦拭|擦净|擦去|擦除)[^。\n]{0,14}(?:脸颊|单侧脸|全脸|手背|多余)'
+)
+_PRE_WIPE_RESIDUE_RE = re.compile(
+    r'(?:起幅|擦拭前|尚未擦|待擦)[^。\n]{0,26}(?:覆|留|挂|带|胶膜|乳膜|奶泡|白泡|泡沫|料体)'
+    r'|擦过之处'
+)
+_INNER_MONOLOGUE_RE = re.compile(r'内心独白|画外内心|心里想|暗自想')
+_LIP_MOVING_SPEECH_RE = re.compile(r'轻声自语|低声自语|小声自语|开口说|张口说')
+_CLOSED_LIPS_RE = re.compile(r'闭唇|不开口|抿唇|无说话口型|无口型')
+_SILENT_BAN_MELODY_RE = re.compile(r'器乐|旋律|拨弦|钢琴|严禁[^。\n]{0,12}配乐')
+_ROUGH_LINE_EXCLUSION_RE = re.compile(r'粗线|线稿|黑白线|分格|黑框')
+
+
+def is_featureless_layout_material(material: dict) -> bool:
+    """Return True for featureless rough-line / layout-only storyboards that must skip face certification."""
+    if not isinstance(material, dict):
+        return False
+    raw_roles = material.get('roles')
+    if isinstance(raw_roles, list) and raw_roles:
+        roles = {str(r).strip() for r in raw_roles if str(r).strip()}
+    elif _text(material.get('role')):
+        roles = {str(material['role']).strip()}
+    else:
+        roles = set()
+    if roles & _LAYOUT_ONLY_ROLES and roles <= _LAYOUT_ONLY_ROLES | {'state_reference'}:
+        return True
+    artifact_id = str(material.get('artifact_id') or material.get('id') or '')
+    if artifact_id.startswith('SUP-SB'):
+        return True
+    raw_path = str(material.get('abs_path') or material.get('path_or_url') or material.get('path') or '')
+    fname = Path(raw_path).name if raw_path else ''
+    return any(tok in fname for tok in _FEATURELESS_STORYBOARD_MARKERS)
+
+
+def is_faceless_scene_supplement(material: dict) -> bool:
+    if is_featureless_layout_material(material):
+        return True
+    roles = material.get("roles") or []
+    entities = material.get("entity_ids") or []
+    return (bool(roles) and all(r in ("scene_background", "state_reference", "prop") for r in roles)
+            and material.get("role", "state_reference") in ("scene_background", "state_reference", "prop")
+            and isinstance(entities, list) and bool(entities)
+            and all(isinstance(e, str) and e.startswith(("AST-LOC-", "AST-PR-")) for e in entities))
+
+
+_SEAM_ANCHOR_ROLES = {'state_reference', 'scene_background', 'character_appearance', 'start_frame', 'end_frame'}
+
+
+def _seam_materials(segment):
+    characters, anchors = set(), set()
+    for material in segment.get('materials') or segment.get('candidate_upload_order') or []:
+        if not isinstance(material, dict):
+            continue
+        identity = material.get('artifact_id') or material.get('asset_id') or material.get('id') or ''
+        key = identity or material.get('sha256') or material.get('path')
+        if not key:
+            continue
+        roles = {material.get('role'), *(material.get('roles') or [])}
+        character = identity.startswith('AST-CH-') or 'character' in roles
+        if character:
+            characters.add(key)
+        base_board = character or identity.startswith('AST-LOC-')
+        if identity.startswith('SUP-') or (not base_board and roles & _SEAM_ANCHOR_ROLES):
+            anchors.add(material.get('sha256') or key)
+    return characters, anchors
+
+
+def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict]) -> list[str]:
+    index = {}
+    states = {}
+    for scene in storyboard.get('scenes', []):
+        for shot in scene.get('shots', []):
+            index[shot['shot_id']] = (scene['scene_id'], shot)
+        for state in scene.get('scene_states', []):
+            for sid in state['source_shot_ids']:
+                states.setdefault(sid, {})[state['entity_id']] = state['state_id']
+
+    warnings = []
+    for prev, nxt in zip(segments, segments[1:]):
+        try:
+            before, after = source_shot_ids(prev), source_shot_ids(nxt)
+        except ValueError:
+            continue  # Package validation reports invalid shot mappings separately.
+        if not before or not after or before[-1] not in index or after[0] not in index:
+            continue
+        left_id, right_id = before[-1], after[0]
+        left_scene, left = index[left_id]
+        right_scene, right = index[right_id]
+        a, b = states.get(left_id, {}), states.get(right_id, {})
+        if left_scene != right_scene or any(a[k] != b[k] for k in a.keys() & b.keys()):
+            continue
+        _, warning = evaluate_same_scene_seam(left, right)
+        if warning:
+            left_chars, left_anchors = _seam_materials(prev)
+            right_chars, right_anchors = _seam_materials(nxt)
+            if len(left_chars & right_chars) >= 2 and not left_anchors & right_anchors:
+                warning += '；建议在 05_分镜 为该场补 1 张共用「双人站位关系+主光色温锚定图（SUP-*）」以锁定跨段空间比例与色温'
+            warnings.append(f"{prev.get('segment_id')}→{nxt.get('segment_id')}（{left_id}→{right_id}）：{warning}")
+    return warnings
+
+
+def scan_segment_craft_warnings(
+    prompt: str,
+    *,
+    product_id: str = '',
+    source_audio: list[dict] | None = None,
+    materials: list[dict] | None = None,
+    segment_id: str = '',
+) -> list[str]:
+    """Non-blocking craft guardrails distilled from real Seedance 2.5 post-mortems."""
+    text = prompt if isinstance(prompt, str) else ''
+    if not text.strip():
+        return []
+    prefix = f'{segment_id}: ' if segment_id else ''
+    warnings: list[str] = []
+
+    if product_id == 'creator-polishing-mask-2' and _CREATOR_MASK_ON_SKIN_RE.search(text):
+        hit = _CREATOR_MASK_MISLEADING_FILM_RE.search(text.partition('[约束]')[0])
+        if hit:
+            warnings.append(
+                f'{prefix}检测到「{hit.group(0)}」——造物者温泉酸真人上脸确认质地为'
+                '「半透明乳白色胶体乳膜（湿润贴肤、保留柔和乳白刷痕）」，写「泡沫薄膜/透明贴膜」易诱发边缘生硬的果冻贴片感'
+            )
+
+    if _WIPE_ACTION_RE.search(text) and not _PRE_WIPE_RESIDUE_RE.search(text):
+        warnings.append(
+            f'{prefix}检测到湿巾擦除验效动作但未显式锁死擦拭前起幅残余胶膜/料体状态，'
+            '切镜瞬间易直接退回干净母版脸失去一擦即净反差；建议先写「起幅脸颊/手背仍覆有明显半透明乳白水润胶膜，湿巾贴合擦过之处露出透亮裸肌」'
+        )
+
+    has_os_mode = any(
+        isinstance(sa, dict)
+        and any(
+            isinstance(d, dict) and str(d.get('delivery_mode') or '').upper() in {'VOICEOVER', 'INNER_MONOLOGUE', 'OS'}
+            for d in (sa.get('dialogue') or [])
+        )
+        for sa in (source_audio or [])
+    )
+    if (has_os_mode or _INNER_MONOLOGUE_RE.search(text)) and _LIP_MOVING_SPEECH_RE.search(text) and not _CLOSED_LIPS_RE.search(text):
+        warnings.append(
+            f'{prefix}检测到内心独白（OS）与「自语/开口」混用，易导致人物张嘴动口型穿帮；'
+            '建议改为「双唇轻抿微笑不开口（闭唇无口型），画外内心独白音：“……”」'
+        )
+
+    spoken_count = sum(
+        len(str(d.get('text') or '').strip())
+        for sa in (source_audio or [])
+        if isinstance(sa, dict)
+        for d in (sa.get('dialogue') or [])
+        if isinstance(d, dict) and str(d.get('delivery_mode') or '').upper() != 'ON_SCREEN_TEXT'
+    )
+    if source_audio is not None and spoken_count == 0 and '[声音]' in text and not _SILENT_BAN_MELODY_RE.search(text):
+        warnings.append(
+            f'{prefix}本段为无对白默剧段，Seedance 2.5 易自动垫入拨弦/钢琴旋律；'
+            '建议在 [声音] 显式写明「纯环境底声与动作拟音，严禁任何拨弦、钢琴等器乐旋律配乐」'
+        )
+
+    if any(is_featureless_layout_material(m) for m in (materials or []) if isinstance(m, dict)):
+        if not _ROUGH_LINE_EXCLUSION_RE.search(text):
+            warnings.append(
+                f'{prefix}本段绑定了粗线稿/构图故事板，建议在 [素材分工] 显式声明'
+                '「仅取构图与动作顺序，不借用黑白粗线画风、分格黑框与底部文字」'
+            )
+
+    roar_hit = _EXAGGERATED_ROAR_RE.search(text)
+    if roar_hit:
+        warnings.append(
+            f'{prefix}检测到脸谱化夸张表演词「{roar_hit.group(0)}」，易诱发 Seedance 2.5 五官扭曲；'
+            '建议改用生活化克制微动作支点（如攥衣角、指节叩桌、摩挲杯壁、隔屏探头对视）'
+        )
+
+    return warnings

@@ -13,29 +13,20 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.core.io import file_lock, read_json, sha256_file, write_bytes, write_json
-from scripts.core.project_kickoff import grant_covers_asset, load_kickoff, resolve_product_pack
+from scripts.core.project_kickoff import (
+    grant_covers_asset,
+    normalize_redframe_image_model,
+    load_kickoff,
+    parse_canvas_title,
+    require_canvas_title,
+    resolve_product_pack,
+)
 from scripts.core.redframe_image_ui import (ImageUIError, _canvas_id, _ident, _one, image_browser_session,
-                                             image_resume_step)
+                                             image_resume_step, project_receipt_sources as _project_receipt_sources)
 from scripts.core.redframe_workspace import _image_output_path
 
-_MODEL_CODES = {
-    'Doubao Seedream 5.5': '["volcengineArkVideo","doubao-seedream-5-5-261028"]',
-    'Doubao Seedream 5.0 Pro': '["volcengineArkVideo","doubao-seedream-5-0-pro-260428"]',
-}
-
-
 def _resolve_model(raw_model):
-    if not isinstance(raw_model, str) or not raw_model.strip():
-        raise ValueError('缺少生图模型参数')
-    if raw_model in _MODEL_CODES:
-        return _MODEL_CODES[raw_model]
-    try:
-        parsed = json.loads(raw_model)
-    except ValueError:
-        raise ValueError(f'不支持的生图模型：{raw_model}') from None
-    if not isinstance(parsed, list) or len(parsed) != 2 or not all(isinstance(x, str) and x for x in parsed):
-        raise ValueError(f'不支持的生图模型：{raw_model}')
-    return json.dumps(parsed, separators=(',', ':'))
+    return normalize_redframe_image_model(raw_model)[1]
 
 
 def _setting_matches(actual, expected, key):
@@ -86,7 +77,7 @@ def revision_plan(project, previous, request):
             or not asset and grant.get('scope') != 'required_assets_and_supplements'):
         raise ValueError('当前生图授权未覆盖本输出')
     settings = submit['settings']
-    if (settings['count'] != 1 or grant['model'] != 'Doubao Seedream 5.5'
+    if (settings['count'] != 1 or normalize_redframe_image_model(grant['model'])[0] != 'Doubao Seedream 5.5'
             or json.loads(settings['model']) != ['volcengineArkVideo', 'doubao-seedream-5-5-261028']):
         raise ValueError('本入口沿用已实测的 Seedream 5.5 单张参数，其他模型走原生入口')
     available = dict(submit['sources'])
@@ -425,52 +416,6 @@ def _resolve_source_asset(spec, filename, checksum, index):
     return None
 
 
-def _collect_receipt_sources(obj, canvas_id, out, depth=0):
-    if not isinstance(obj, dict) or depth > 2:
-        return
-    cid = obj.get('canvas_id') or (obj.get('image_submission') or {}).get('canvas_id')
-    if cid and cid != canvas_id:
-        return
-    for mapping in (obj.get('sources'), obj.get('sources_sha256'),
-                    (obj.get('image_submission') or {}).get('sources')):
-        if isinstance(mapping, dict):
-            for nid, val in mapping.items():
-                sha = val.get('sha256') if isinstance(val, dict) else val
-                if isinstance(nid, str) and isinstance(sha, str) and len(sha) == 64:
-                    out.setdefault(sha, nid)
-    for mapping in (obj.get('uploaded_sources'), obj.get('source_nodes')):
-        if isinstance(mapping, dict):
-            for k, v in mapping.items():
-                if isinstance(k, str) and len(k) == 64 and isinstance(v, str):
-                    out.setdefault(k, v)
-                elif isinstance(v, str) and len(v) == 64 and isinstance(k, str):
-                    out.setdefault(v, k)
-    file_info = obj.get('file')
-    if isinstance(file_info, dict) and isinstance(file_info.get('sha256'), str) and len(file_info['sha256']) == 64:
-        nid = ((obj.get('image_result') or {}).get('node_id')
-               or (obj.get('image_submission') or {}).get('node_id') or obj.get('node_id'))
-        if isinstance(nid, str):
-            out.setdefault(file_info['sha256'], nid)
-    for val in obj.values():
-        if isinstance(val, dict):
-            _collect_receipt_sources(val, canvas_id, out, depth + 1)
-
-
-def _project_receipt_sources(project, canvas_id, receipt=None):
-    found = {}
-    if isinstance(receipt, dict):
-        _collect_receipt_sources(receipt, canvas_id, found)
-    for path in sorted(project.rglob('*.json')):
-        if any(part.startswith('.') for part in path.relative_to(project).parts):
-            continue
-        try:
-            data = json.loads(path.read_text(encoding='utf-8-sig'))
-        except (OSError, ValueError):
-            continue
-        _collect_receipt_sources(data, canvas_id, found)
-    return found
-
-
 def create_plan(project, request, output_arg=None):
     raw = request.read_bytes()
     spec = json.loads(raw)
@@ -491,6 +436,7 @@ def create_plan(project, request, output_arg=None):
     project_id = _ident(canvas.get('target_project_id'))
     canvas_url = canvas.get('target_url')
     canvas_id = _canvas_id(canvas_url)
+    canvas_title = require_canvas_title(canvas)
     asset = target.startswith('AST-')
     if (asset and not grant_covers_asset(grant, ast, output)
             or not asset and grant.get('scope') != 'required_assets_and_supplements'):
@@ -535,7 +481,7 @@ def create_plan(project, request, output_arg=None):
     return dict(
         target=target, output_path=destination.relative_to(project).as_posix(), destination=destination,
         output_kind=spec.get('output_kind') or (spec.get('image_output_kinds') or {}).get(target),
-        project_id=project_id, canvas_id=canvas_id, canvas_url=canvas_url,
+        project_id=project_id, canvas_id=canvas_id, canvas_url=canvas_url, canvas_title=canvas_title,
         request_sha256=hashlib.sha256(raw).hexdigest(), spec=spec,
         source_entries=entries, source_roles=roles, prompt=prompt, settings=settings,
     )
@@ -611,6 +557,7 @@ def create_cli(argv, *, host_browser=None):
     plan = create_plan(project, request, args.output)
     if not args.apply:
         return dict(ok=True, mode='preflight', target=plan['target'], output_path=plan['output_path'],
+                    canvas_title=plan['canvas_title'],
                     source_count=len(plan['source_entries']), settings=plan['settings'])
     with file_lock(receipt_path.with_suffix('.lock')):
         if receipt_path.exists():
@@ -619,13 +566,14 @@ def create_cli(argv, *, host_browser=None):
                 raise ValueError('该回执已属于其他请求；请使用独立的回执路径')
         else:
             receipt = dict(target=plan['target'], request_sha256=plan['request_sha256'],
-                           output_kind=plan['output_kind'], mode='create')
+                           output_kind=plan['output_kind'], mode='create', canvas_title=plan['canvas_title'])
         if image_resume_step(project, receipt) != 'review_local_file':
             write_json(receipt_path, receipt)
             if host_browser is None:
                 sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
                 from headless_edge import task_browser as host_browser
             with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url']) as ui:
+                receipt['canvas_title'] = ui.ensure_canvas_title(plan['canvas_title'])
                 run_create(ui, project, plan, receipt, lambda: write_json(receipt_path, receipt),
                            recovered_node=args.recover_node)
         return dict(ok=True, mode='apply', target=receipt['target'], receipt=str(receipt_path),
@@ -684,6 +632,11 @@ def main(argv=None, *, host_browser=None):
                 sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
                 from headless_edge import task_browser as host_browser
             with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url']) as ui:
+                kickoff_canvas = (load_kickoff(project) or {}).get('canvas') or {}
+                if kickoff_canvas.get('canvas_title') and hasattr(ui, 'ensure_canvas_title'):
+                    receipt['canvas_title'] = ui.ensure_canvas_title(
+                        parse_canvas_title(kickoff_canvas['canvas_title'])['canvas_title']
+                    )
                 run_revision(ui, project, plan, receipt, lambda: write_json(path, receipt),
                              path.with_name(path.stem + '_候选.png'), recovered_node=args.recover_node)
         if not ownership.exists():

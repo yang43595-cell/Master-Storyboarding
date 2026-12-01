@@ -375,19 +375,28 @@ def record_candidate(
             (item for item in (manifest.get("artifacts") or []) if item.get("artifact_id") == artifact_id),
             None,
         )
+        source, relative = _within_project(project, candidate_path)
+        checksum = sha256_file(source)
+        same_change = isinstance(prior_receipt, dict) and prior_receipt.get("artifact_id") == artifact_id
         if existing_cand is not None:
-            can_refresh = (
-                isinstance(prior_receipt, dict)
-                and prior_receipt.get("artifact_id") == artifact_id
-                and existing_cand.get("status") == "candidate"
+            same_candidate = (
+                existing_cand.get("status") == "candidate"
                 and existing_cand.get("user_approved") is False
                 and "agent_acceptance" not in existing_cand
                 and existing_cand.get("logical_id") == logical_id
                 and existing_cand.get("type") == artifact_type
             )
-            if not can_refresh:
-                raise RevisionControlError(f"候选 artifact_id 已存在：{artifact_id}")
-        source, relative = _within_project(project, candidate_path)
+            # Only take over plain pre-registrations. Never discard review, experiment or approval metadata.
+            plain_fields = {"artifact_id", "logical_id", "type", "revision", "path_or_url", "depends_on",
+                            "status", "user_approved", "created_at", "checksum"}
+            pre_registered = (
+                prior_receipt is None and logical_id in {"storyboard.package", "video.prompt"}
+                and artifact_type == logical_id and set(existing_cand) <= plain_fields
+                and existing_cand.get("path_or_url") == relative and existing_cand.get("revision") == revision
+                and existing_cand.get("checksum") == checksum
+            )
+            if not (same_candidate and (same_change or pre_registered)):
+                raise RevisionControlError(f"候选 artifact_id 已存在：{artifact_id}；请核对原候选的路径、修订、字节和变更案归属")
         baseline_ref = next(item for item in change["targets"] if item["logical_id"] == logical_id)
         prior_item = next(item for item in manifest["artifacts"] if item.get("artifact_id") == baseline_ref["artifact_id"])
         if logical_id == "video.prompt":
@@ -397,7 +406,6 @@ def record_candidate(
             payload = read_json(source)
             if isinstance(payload, dict) and 'revision' in payload and payload['revision'] != revision:
                 raise RevisionControlError('候选 JSON revision 与登记修订不一致')
-        checksum = sha256_file(source)
         base_manifest_sha = (
             prior_receipt.get("base_manifest_sha256")
             if isinstance(prior_receipt, dict) and prior_receipt.get("base_manifest_sha256")
@@ -414,6 +422,9 @@ def record_candidate(
             "recorded_at": utc_now(),
         }
         effective_depends_on = list(depends_on) if depends_on is not None else list(prior_item.get("depends_on", []))
+        if (existing_cand is not None and not same_change
+                and existing_cand.get("depends_on") != effective_depends_on):
+            raise RevisionControlError("预登记候选的依赖与变更案不一致")
         cand_entry = {
             "artifact_id": artifact_id,
             "logical_id": logical_id,
@@ -429,6 +440,9 @@ def record_candidate(
             **copy.deepcopy(artifact_metadata or {}),
         }
         if existing_cand is not None:
+            if (same_change and existing_cand == cand_entry
+                    and all(prior_receipt.get(k) == v for k, v in receipt.items() if k != "recorded_at")):
+                return {"state": "unchanged", "files": [], "artifact_id": artifact_id}
             existing_cand.clear()
             existing_cand.update(cand_entry)
             target_item = existing_cand

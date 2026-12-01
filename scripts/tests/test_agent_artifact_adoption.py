@@ -542,3 +542,34 @@ def test_second_record_candidate_refreshes_receipt_clears_review_and_rejects_sta
     rc.commit_change(tmp_path, change_id='SYNTHETIC-REV')
     adopted = next(item for item in artifacts.load_manifest(tmp_path)['artifacts'] if item['artifact_id'] == 'B2')
     assert adopted['status'] == 'current' and adopted['checksum'] == artifacts.digest(board_path)
+
+
+@pytest.mark.parametrize('field,value', [('checksum', '0' * 64), ('revision', 'other'), ('depends_on', []),
+                                          ('candidate_test', 'isolated'), ('confirmation_ref', 'someone'),
+                                          ('path_or_url', 'elsewhere.json'), ('user_approved', True)])
+def test_revision_refuses_conflicting_pre_registration_without_modifying_it(tmp_path, field, value):
+    narrative, entry = pending(tmp_path)
+    artifacts.adopt_initial_agent_artifact(tmp_path, "B", str(report(tmp_path, entry)))
+    path = tmp_path / "B2.json"
+    write_json(path, board_candidate(tmp_path, narrative, revision="R02"))
+    fields = dict(artifact_id="B2", logical_id="storyboard.package", type="storyboard.package",
+                  revision="R02", path_or_url=path.name, checksum=artifacts.digest(path),
+                  depends_on=["narrative.package"])
+    fields[field] = value
+    artifacts.register_workspace_artifact(tmp_path, fields)
+    rc.open_change(tmp_path, change_id="test", tier="T1", logical_ids=["storyboard.package"], reason="fixture")
+    rc.confirm_impact(tmp_path, change_id="test", approval_ref="fixture")
+    before = artifacts.load_manifest(tmp_path)
+    with pytest.raises(ValueError, match="候选"):
+        rc.record_candidate(tmp_path, change_id="test", artifact_id="B2", logical_id="storyboard.package",
+                            artifact_type="storyboard.package", candidate_path=path.name, revision="R02")
+    assert artifacts.load_manifest(tmp_path) == before
+    assert rc.show_change(tmp_path)["active_change"]["candidate_receipt"] is None
+
+
+def test_director_candidate_refresh_cannot_remove_an_unrelated_entry(tmp_path):
+    _, entry = pending(tmp_path)
+    before = artifacts.load_manifest(tmp_path)
+    with pytest.raises(ValueError, match='不可原地刷新'):
+        artifacts.upsert_package_candidate(tmp_path, {**entry, 'path_or_url': 'wrong.json'})
+    assert artifacts.load_manifest(tmp_path) == before

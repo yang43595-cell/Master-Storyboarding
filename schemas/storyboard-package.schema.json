@@ -512,6 +512,11 @@
           "$ref": "#/$defs/nonEmptyString",
           "description": "整场走向、情绪与关键转折（几句话）；不逐镜复述、不必写全对白，阅读版由工具从逐镜内容生成。"
         },
+        "benchmark_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "可选：对标视频对应场次时长（秒）。填写后将核验本场总时长是否留长（抵消原片后期加速）。"
+        },
         "defaults": {
           "$ref": "#/$defs/sceneDefaults"
         }
@@ -984,7 +989,7 @@
     "cutHints": {
       "type": "array",
       "uniqueItems": true,
-      "items": {"enum": ["time_ellipsis", "state_change", "reaction_landed", "event_complete", "sentence_end", "shot_boundary", "action_continues", "question_answer", "interruption"]}
+      "items": {"enum": ["time_ellipsis", "state_change", "reaction_landed", "event_complete", "axis_change", "sentence_end", "shot_boundary", "action_continues", "question_answer", "interruption"]}
     },
     "cut": {
       "type": "object",

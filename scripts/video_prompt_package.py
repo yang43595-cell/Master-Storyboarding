@@ -17,19 +17,26 @@ if __package__:
     from .core.agent_acceptance import acceptance_binding
     from .core.artifacts import (
         load_manifest,
-        project_locked,
-        register_workspace_artifact,
-        save_manifest,
+        upsert_package_candidate,
         validate_candidate_submission,
     )
     from .core.asset_refs import resolve_final_images
     from .core.boundary_rules import diagnose_scene_state_plan
     from .core.generation_boundaries import _CREATOR_BOWL_BRUSH_OFFER
-    from .core.io import project_lock
+    from .core.io import project_lock, write_json
     from .core.production_handoff import _asset_readiness, load_kickoff
     from .core.product_reference_pack import resolve_product_pack
     from .core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
-    from .core.quality_evidence import director_shot_audio, source_shot_ids, validate_required_visuals, validate_shot_durations
+    from .core.quality_rules import is_faceless_scene_supplement, scan_cross_segment_seam_issues
+    from .core.quality_evidence import (
+        director_shot_audio,
+        is_featureless_layout_material,
+        scan_segment_craft_warnings,
+        scan_segment_pacing_issues,
+        source_shot_ids,
+        validate_required_visuals,
+        validate_shot_durations,
+    )
     from .core.segment_planner import classify_boundary, ellipsis_source, plan_segments, product_refs, shot_seconds as _shot_seconds
     from .core.stage_guidance import build_stage_guidance
 else:
@@ -37,19 +44,26 @@ else:
     from core.agent_acceptance import acceptance_binding
     from core.artifacts import (
         load_manifest,
-        project_locked,
-        register_workspace_artifact,
-        save_manifest,
+        upsert_package_candidate,
         validate_candidate_submission,
     )
     from core.asset_refs import resolve_final_images
     from core.boundary_rules import diagnose_scene_state_plan
     from core.generation_boundaries import _CREATOR_BOWL_BRUSH_OFFER
-    from core.io import project_lock
+    from core.io import project_lock, write_json
     from core.production_handoff import _asset_readiness, load_kickoff
     from core.product_reference_pack import resolve_product_pack
     from core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
-    from core.quality_evidence import director_shot_audio, source_shot_ids, validate_required_visuals, validate_shot_durations
+    from core.quality_rules import is_faceless_scene_supplement, scan_cross_segment_seam_issues
+    from core.quality_evidence import (
+        director_shot_audio,
+        is_featureless_layout_material,
+        scan_segment_craft_warnings,
+        scan_segment_pacing_issues,
+        source_shot_ids,
+        validate_required_visuals,
+        validate_shot_durations,
+    )
     from core.segment_planner import classify_boundary, ellipsis_source, plan_segments, product_refs, shot_seconds as _shot_seconds
     from core.stage_guidance import build_stage_guidance
 
@@ -65,8 +79,7 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json(path, data)
 
 
 def _current_entry(manifest: dict[str, Any], logical_id: str) -> dict[str, Any] | None:
@@ -232,13 +245,21 @@ def _resolve_materials(ctx: dict[str, Any], specs: list[dict[str, Any]], source_
                 entity_ids = [str(sup["asset_id"])]
             state_ids = [str(u["state_id"]) for u in matching_uses if u.get("state_id")]
             state_id = item.get("state_id") or (state_ids[0] if len(set(state_ids)) == 1 else None)
+            artifact_id_val = str(sup.get("artifact_id") or sup.get("id"))
+            default_sup_face = not is_faceless_scene_supplement({
+                "entity_ids": entity_ids,
+                "role": role,
+                "roles": roles,
+                "artifact_id": artifact_id_val,
+                "path": rel_p,
+            })
             sup_entry: dict[str, Any] = {
                 "reference": f"@图片{img_idx}", "kind": "image", "role": role, "roles": roles,
-                "artifact_id": str(sup.get("artifact_id") or sup.get("id")),
+                "artifact_id": artifact_id_val,
                 "revision": str(sup["revision"]),
                 "path": rel_p, "sha256": str(sup.get("checksum") or _sha256(project / rel_p)),
                 "source_shot_ids": allowed,
-                "requires_face_certification": bool(item.get("requires_face_certification", True)),
+                "requires_face_certification": bool(item.get("requires_face_certification", default_sup_face)),
             }
             if entity_ids:
                 sup_entry["entity_ids"] = entity_ids
@@ -573,6 +594,54 @@ def _build_asset_profiles(ctx: dict[str, Any], shot_ids: list[str]) -> list[dict
     return profiles
 
 
+def _segment_shots_for_pacing(
+    source_shots: list[str],
+    source_audio: list[dict[str, Any]] | None,
+    shot_by_id: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    if isinstance(source_audio, list) and source_audio:
+        if any(isinstance(item, dict) and "dialogue" in item for item in source_audio):
+            by_sid = {
+                str(item.get("shot_id") or ""): list(item.get("dialogue") or [])
+                for item in source_audio
+                if isinstance(item, dict)
+            }
+            return [{"shot_id": sid, "audio": {"dialogue": by_sid.get(sid, [])}} for sid in source_shots]
+        grouped: dict[str, list[dict[str, Any]]] = {sid: [] for sid in source_shots}
+        fallback_sid = source_shots[0] if source_shots else ""
+        for item in source_audio:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("source_shot_id") or fallback_sid)
+            grouped.setdefault(sid, []).append(item)
+        return [{"shot_id": sid, "audio": {"dialogue": grouped.get(sid, [])}} for sid in source_shots]
+    if shot_by_id:
+        return [shot_by_id[sid] for sid in source_shots if sid in shot_by_id]
+    return [{"shot_id": sid, "audio": {"dialogue": []}} for sid in source_shots]
+
+
+def _available_supplements(ctx, shot_ids):
+    requested = set(shot_ids)
+    result = []
+    for entry in ctx["manifest"].get("artifacts", []):
+        aid = entry.get("artifact_id", "")
+        if entry.get("type") != "visual-supplement-image" or entry.get("status") != "current" or not aid.startswith("SUP-"):
+            continue
+        evidence = entry.get("quality_evidence") or {}
+        covered = evidence.get("source_shot_ids") or []
+        if not requested.intersection(covered):
+            continue
+        uses = [u for u in evidence.get("uses", []) if requested.intersection(u.get("source_shot_ids", []))]
+        states = {u["state_id"] for u in uses if u.get("state_id")}
+        result.append({"artifact_id": aid, "path": entry["path_or_url"], "source_shot_ids": covered,
+                       "roles": sorted({r for u in uses for r in u.get("roles", [])}),
+                       "entity_ids": sorted({e for u in uses for e in u.get("entity_ids", [])}),
+                       "state_id": next(iter(states)) if len(states) == 1 else None,
+                       "covers_all_requested_shots": requested.issubset(covered) and (
+                           not evidence.get("uses") or any(requested.issubset(u["source_shot_ids"]) for u in uses))})
+    return result
+
+
 def cmd_segment_source(args: argparse.Namespace) -> int:
     ctx = _context(Path(args.project).resolve())
     shot_ids = [s.strip() for s in args.shots.split(",") if s.strip()]
@@ -580,9 +649,15 @@ def cmd_segment_source(args: argparse.Namespace) -> int:
     missing = [sid for sid in shot_ids if sid not in ctx["shot_by_id"]]
     if missing:
         raise SystemExit(f"导演包中不存在镜头：{missing}")
+    suggested_dur = round(sum(_shot_seconds(s, 0.0) for s in shots), 9)
+    pacing = scan_segment_pacing_issues(shots, suggested_dur if suggested_dur > 0 else 1.0)
     print(json.dumps({
         "shot_ids": shot_ids,
-        "suggested_duration_seconds": round(sum(_shot_seconds(s, 0.0) for s in shots), 9),
+        "suggested_duration_seconds": suggested_dur,
+        "spoken_chars": pacing["spoken_chars"],
+        "recommended_min_duration_seconds": pacing["recommended_min_duration_seconds"],
+        "pacing_note": "若有对标视频，本段生成时长须比对标对应区间留长 15%–25%（抵消原片后期加速）；不得压缩时长塞入高密台词。",
+        "available_supplements": _available_supplements(ctx, shot_ids),
         "asset_profiles": _build_asset_profiles(ctx, shot_ids),
         "shots": shots,
     }, ensure_ascii=False, indent=2))
@@ -680,8 +755,12 @@ def _init(project, out_path, args):
                         hit = next((str(v.get("artifact_id") or v.get("id")) for v in ctx["supplements"].values()
                                     if want & set((v.get("quality_evidence") or {}).get("source_shot_ids") or [])), aid)
                         aid = hit
-                    specs.append({"ref": aid, "role": m["role"], "source_shot_ids": m.get("source_shot_ids"),
-                                  "requires_face_certification": m.get("requires_face_certification", True)})
+                    spec_item: dict[str, Any] = {"ref": aid, "role": m["role"], "source_shot_ids": m.get("source_shot_ids")}
+                    if "roles" in m:
+                        spec_item["roles"] = m["roles"]
+                    if "requires_face_certification" in m and not is_featureless_layout_material(m):
+                        spec_item["requires_face_certification"] = m["requires_face_certification"]
+                    specs.append(spec_item)
                 else:
                     specs.append({"ref": f"{m['asset_id']}@{m['output_id']}", "role": m["role"], "source_shot_ids": m.get("source_shot_ids"),
                                   "requires_face_certification": m.get("requires_face_certification", True)})
@@ -749,6 +828,12 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
     else:
         shot_audio_map = director_shot_audio([ctx["storyboard"]])
         source_audio = [{"shot_id": sid, "dialogue": shot_audio_map.get(sid, [])} for sid in source_shots]
+    pacing = scan_segment_pacing_issues(
+        _segment_shots_for_pacing(source_shots, source_audio, ctx["shot_by_id"]),
+        edit_seconds,
+    )
+    if pacing["blocking_errors"]:
+        raise SystemExit("分段语速超出自然上限，已拦截：" + "；".join(pacing["blocking_errors"]))
     body_errs.extend(dialogue_body_issues(prompt, source_audio, source_shots))
     if body_errs:
         raise SystemExit("提示词正文未过门禁：" + "；".join(body_errs))
@@ -821,7 +906,16 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
         for row in (scene_diag.get("segments") or [])
         if row.get("status") == "needs_review" and row.get("issue")
     ]
+    prod_id = str(prod.get("product_id") or "") if isinstance(prod, dict) else ""
+    craft_warnings = scan_segment_craft_warnings(
+        prompt,
+        product_id=prod_id,
+        source_audio=source_audio,
+        materials=materials,
+        segment_id=built["segment_id"],
+    )
     out_payload: dict[str, Any] = {
+        "seam_warnings": scan_cross_segment_seam_issues(ctx["storyboard"], segs),
         "saved_segment": built["segment_id"],
         "shots": source_shots,
         "materials": [f"{m['reference']}->{Path(m['path']).name}" for m in materials],
@@ -829,15 +923,59 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
     }
     if scene_warnings:
         out_payload["scene_state_warnings"] = scene_warnings
+    if pacing["warnings"]:
+        out_payload["pacing_warnings"] = pacing["warnings"]
+    if craft_warnings:
+        out_payload["craft_warnings"] = craft_warnings
     print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0
+
+
+def _package_seam_warnings(project, pkg):
+    segments = pkg.get("generation_segments") or []
+    if len(segments) < 2:
+        return []
+    source = pkg.get("source_storyboard") or {}
+    path = (project / (source.get("path") or "")).resolve()
+    if not path.is_relative_to(project) or not path.is_file():
+        return []
+    try:
+        storyboard = _load_json(path)
+    except (OSError, ValueError):
+        return []  # Source errors belong to package validation.
+    return scan_cross_segment_seam_issues(storyboard, segments)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     pkg_path = project / args.package
     pkg = _load_json(pkg_path)
+    kickoff = load_kickoff(project) or {}
+    prod = kickoff.get("product") if isinstance(kickoff.get("product"), dict) else {}
+    prod_id = str(prod.get("product_id") or "")
     errs: list[str] = []
+    pacing_warnings: list[str] = []
+    craft_warnings: list[str] = []
+    for seg in pkg.get("generation_segments") or []:
+        if not isinstance(seg, dict):
+            continue
+        seg_shots = _segment_shots_for_pacing(
+            [str(s) for s in (seg.get("source_shots") or [])],
+            seg.get("source_audio"),
+        )
+        seg_dur = seg.get("target_edit_duration_seconds") or seg.get("duration_seconds") or 0
+        seg_pacing = scan_segment_pacing_issues(seg_shots, float(seg_dur))
+        errs.extend(seg_pacing["blocking_errors"])
+        pacing_warnings.extend(seg_pacing["warnings"])
+        craft_warnings.extend(
+            scan_segment_craft_warnings(
+                str(seg.get("prompt") or ""),
+                product_id=prod_id,
+                source_audio=seg.get("source_audio") if isinstance(seg.get("source_audio"), list) else None,
+                materials=seg.get("materials") if isinstance(seg.get("materials"), list) else None,
+                segment_id=str(seg.get("segment_id") or ""),
+            )
+        )
     try:
         validate_candidate_submission(
             project,
@@ -855,61 +993,57 @@ def cmd_status(args: argparse.Namespace) -> int:
         "package": args.package,
         "scope": pkg.get("scope"),
         "segment_count": len(pkg.get("generation_segments") or []),
+        "segment_ids": [seg.get("segment_id") for seg in pkg.get("generation_segments") or []],
         "validation_ok": not errs,
         "validation_errors": errs,
+        "pacing_warnings": pacing_warnings,
+        "craft_warnings": craft_warnings,
+        "seam_warnings": _package_seam_warnings(project, pkg),
     }, ensure_ascii=False, indent=2))
     return 0 if not errs else 2
 
 
-@project_locked
-def _upsert_video_candidate(project: Path, artifact: dict[str, Any]) -> dict[str, Any]:
-    manifest = load_manifest(project)
-    existing = next((e for e in manifest.get("artifacts", []) if e.get("artifact_id") == artifact["artifact_id"]), None)
-    if existing is not None:
-        if (
-            existing.get("status") != "candidate"
-            or existing.get("user_approved") is not False
-            or "agent_acceptance" in existing
-            or existing.get("logical_id") != artifact["logical_id"]
-            or existing.get("path_or_url") != artifact["path_or_url"]
-            or existing.get("revision") != artifact["revision"]
-        ):
-            raise ValueError(f"产物已存在且不是同路径未审候选，不可原地刷新：{artifact['artifact_id']}")
-        existing["checksum"] = artifact["checksum"]
-        existing["depends_on"] = artifact["depends_on"]
-        save_manifest(project, manifest)
-        return existing
-    return register_workspace_artifact(project, artifact)
-
-
 def cmd_register(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    pkg_path = project / args.package
+    with project_lock(project):
+        return _register(project, args)
+
+
+def _register(project, args):
+    pkg_path = (project / args.package).resolve()
+    rel = pkg_path.relative_to(project).as_posix()
+    manifest = load_manifest(project)
+    for row in manifest['artifacts']:
+        if (row.get('path_or_url') and (project / row['path_or_url']).resolve() == pkg_path
+                and (row.get('artifact_id') != args.artifact_id or row.get('status') != 'candidate'
+                     or row.get('user_approved') or 'agent_acceptance' in row)):
+            raise ValueError(f"候选路径已绑定 {row['artifact_id']}，请使用原候选或另存返修文件")
     pkg = _load_json(pkg_path)
     if pkg.get("scope", {}).get("type") != "full_local_authored":
         raise SystemExit(f"尚未写完全片镜头，剩余：{pkg.get('scope', {}).get('unwritten_shot_ids')}")
-    manifest = load_manifest(project)
-    _sync_reconciliation(project, manifest, pkg, getattr(args, "reconcile_reason", None))
-    _save_json(pkg_path, pkg)
-    rel = pkg_path.relative_to(project).as_posix()
-    checksum = _sha256(pkg_path)
     active = rc.show_change(project).get("active_change")
     chg_id = getattr(args, "change_id", None) or (
-        active["change_id"]
-        if isinstance(active, dict)
-        and active.get("status") in {"awaiting_candidate", "awaiting_review", "awaiting_candidate_confirmation", "blocked"}
-        and any(t.get("logical_id") == "video.prompt" for t in (active.get("targets") or []))
+        active["change_id"] if active and any(t.get("logical_id") == "video.prompt" for t in active["targets"])
         else None
     )
+    existing = next((row for row in manifest["artifacts"] if row["artifact_id"] == args.artifact_id), None)
+    reason = getattr(args, "reconcile_reason", None)
+    if not (chg_id and existing and existing.get("checksum") == _sha256(pkg_path) and not reason):
+        previous = pkg.get("segment_reconciliation")
+        _sync_reconciliation(project, manifest, pkg, reason)
+        if previous != pkg.get("segment_reconciliation"):
+            _save_json(pkg_path, pkg)
+    checksum = _sha256(pkg_path)
+    result = {"registered": args.artifact_id, "sha256": checksum, "seam_warnings": _package_seam_warnings(project, pkg)}
     if chg_id:
         rc.record_candidate(
             project, change_id=chg_id, artifact_id=args.artifact_id, logical_id="video.prompt",
             artifact_type="video.prompt", candidate_path=rel, revision=str(pkg["revision"]),
             depends_on=["storyboard.package"],
         )
-        print(json.dumps({"registered": args.artifact_id, "change_id": chg_id, "status": "candidate", "sha256": checksum}, ensure_ascii=False, indent=2))
+        print(json.dumps({**result, "change_id": chg_id, "status": "candidate"}, ensure_ascii=False, indent=2))
         return 0
-    record = _upsert_video_candidate(project, {
+    record = upsert_package_candidate(project, {
         "artifact_id": args.artifact_id,
         "logical_id": "video.prompt",
         "type": "video.prompt",
@@ -919,7 +1053,11 @@ def cmd_register(args: argparse.Namespace) -> int:
         "checksum": checksum,
         "user_approved": False,
     })
-    print(json.dumps({"registered": args.artifact_id, "status": record.get("status"), "sha256": checksum}, ensure_ascii=False, indent=2))
+    result["status"] = record.get("status")
+    if any(row.get("logical_id") == "video.prompt" and row.get("status") in {"current", "stale"}
+           for row in manifest["artifacts"]):
+        result["next_action"] = "用 stage_context_cli.py open-change 开案，再以同一 artifact-id 运行 register --change-id；随后办理修订采用"
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1028,7 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--package", required=True)
     p_st.set_defaults(func=cmd_status)
 
-    p_reg = sub.add_parser("register", help="全包校验并登记为 candidate 产物（支持活动变更案）")
+    p_reg = sub.add_parser("register", help="登记全片候选，同一未审 ID 可续办修订",
+                           description="已有采用版时先 stage_context_cli.py open-change，再 register --change-id。已单独登记的同路径、同字节普通候选沿用原 ID。")
     p_reg.add_argument("--project", required=True)
     p_reg.add_argument("--package", required=True)
     p_reg.add_argument("--artifact-id", required=True)

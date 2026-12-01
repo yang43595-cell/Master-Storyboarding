@@ -9,9 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 if __package__:
-    from .extract_video_frames import _file_stamp, _video_end
+    from .extract_video_frames import _file_stamp, _video_end, media_tool
 else:
-    from extract_video_frames import _file_stamp, _video_end
+    from extract_video_frames import _file_stamp, _video_end, media_tool
 
 
 def _subtitle_changes(batch, start, fps, previous):
@@ -31,13 +31,13 @@ def _subtitle_changes(batch, start, fps, previous):
 
 def batches(video, output, start, end, seconds, fps, ocr_region=None):
     video = video.resolve(strict=True)
-    if not (math.isfinite(end) and 0 <= start < end and seconds > 0 and fps > 0):
+    if not (math.isfinite(end) and 0 <= start < end and seconds > 0 and math.isfinite(fps) and fps > 0):
         raise ValueError("取材范围、批次秒数或采样频率无效")
     stamp = _file_stamp(video)
     duration = _video_end(video)
     if duration is not None and end > duration + 0.001:
         raise ValueError("取材终点超出原片")
-    probe = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a:0",
+    probe = subprocess.check_output([media_tool("ffprobe"), "-v", "error", "-select_streams", "a:0",
                                      "-show_entries", "stream=index", "-of", "csv=p=0", str(video)])
     output.mkdir(parents=True, exist_ok=True)
     run = Path(mkdtemp(prefix="video-batches-", dir=output)).resolve()
@@ -94,7 +94,7 @@ def main():
     parser.add_argument("--start", type=float, default=0)
     parser.add_argument("--end", type=float, required=True)
     parser.add_argument("--batch-seconds", type=int, default=10)
-    parser.add_argument("--fps", type=int, default=4)
+    parser.add_argument("--fps", type=float, default=4, help="每秒采样帧数，支持 0.5 等正小数")
     parser.add_argument("--ocr-region", help="macOS Vision 字幕区，归一化 x,y,width,height，左下为原点")
     args = parser.parse_args()
     if args.ocr_region:

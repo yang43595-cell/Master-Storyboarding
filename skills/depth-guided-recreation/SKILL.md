@@ -27,6 +27,6 @@ description: 在对标编导稿采用并选择复刻线后，先核原片商品�
 3. **逐段写词并打包**（以下子命令均传 `--project "<项目>"`）：
    - `.venv/bin/python scripts/recreation_package.py outline` 取必读与当前进度，`sync-plan` 对齐分段的编导与素材指纹。用 `stage_context_cli.py recreation-prompt-input --project "<项目>" --segment-id SEG-01` 取本段原文、对白及接缝。
    - 每回合写 1–2 段 `{"id":"SEG-01","prompt":"…"}`，正文首行固定为 `### 素材职责`，逐项用 `@参考名` 交代用途。用 `recreation_package.py put-prompt --input <JSON>` 落盘；齐稿后 `build-groups` 校验并输出 `06_视频/红帧分组稿_1比1.json`。已绑定画布的分组稿换版时用 `--output <新版路径>`。
-4. **画布交付**：`.venv/bin/python scripts/redframe_draft.py write-recreation --project "<项目>" --groups 06_视频/红帧分组稿_1比1.json`。加 `--preflight` 仅查本地，正式写入后刷新核对与截图；`--verify-only` 可单独复验。普通分组换版用 `--append-revision --changed-only`。
+4. **画布交付（自动校验并同步 `完成状况/内容概括/品类` 画布标题，如 `进行中/都在看我/碳酸`）**：`.venv/bin/python scripts/redframe_draft.py write-recreation --project "<项目>" --groups 06_视频/红帧分组稿_1比1.json`。加 `--preflight` 仅查本地（未登记 `canvas.canvas_title` 时先跑 `stage_context_cli.py set-canvas --canvas-title` 补齐；结案定稿跑 `redframe_draft.py rename-canvas --project "<项目>" --completion-status 定稿`），正式写入后刷新核对与截图；`--verify-only` 可单独复验。普通分组换版用 `--append-revision --changed-only`。
    - 网页人工删留后用 `write-recreation --project "<项目>" --sync-canvas` 对齐活跃回执。唯一对应节点自动认领；有多个同名候选时按提示明确删留。同步后如需补建缺段，再执行普通写入。
    - 已生成节点返修用 `write-recreation --project "<项目>" --rebuild-segment SEG-01,SEG-03 --use-canvas-prompt`。先回读手改正文和原生引用，再于旁侧新建、重接并回读，旧视频保留。合组内段号重建所在整张草稿。严禁原地重跑、手写浏览器脚本、把真人实拍图直传视频节点绕过认证；未经授权不点视频生成。

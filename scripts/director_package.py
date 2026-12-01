@@ -22,12 +22,14 @@ if __package__:
     from .core import artifacts
     from .core.asset_refs import effective, read_choices
     from .core.io import project_lock, read_json, write_json
+    from .core.quality_rules import scan_storyboard_pacing_issues
     from .core.schema_contracts import SCHEMA_ROOT
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import artifacts
     from core.asset_refs import effective, read_choices
     from core.io import project_lock, read_json, write_json
+    from core.quality_rules import scan_storyboard_pacing_issues
     from core.schema_contracts import SCHEMA_ROOT
     from core.stage_guidance import build_stage_guidance
 
@@ -176,7 +178,10 @@ def fill_derived(scene, story):
             shot.setdefault("source_dialogue_ids", list(dict.fromkeys(p["dialogue_id"] for p in placements)))
         ast_list = list(shot.get("source_asset_requirement_ids") or [])
         for rv in shot.get("required_visuals") or []:
-            prod_ast = (rv.get("action_reference") or {}).get("product_ast_id") if isinstance(rv, dict) else None
+            ref = rv.get("action_reference") if isinstance(rv, dict) else None
+            if ref is not None and not isinstance(ref, dict):
+                raise ValueError(f"{shot.get('shot_id', '?')} required_visuals.action_reference 须为含 product_ast_id 和 action_key 的对象")
+            prod_ast = ref.get("product_ast_id") if ref else None
             if isinstance(prod_ast, str) and prod_ast and prod_ast not in ast_list:
                 ast_list.append(prod_ast)
         if ast_list:
@@ -210,6 +215,9 @@ def put_scenes(root, out, scenes):
     unknown = {p for s in scenes for p in s["source_paragraph_ids"]} - set(_order(story))
     if unknown:
         raise ValueError("引用了编导稿里没有的段落：" + "、".join(sorted(unknown)))
+    pacing = scan_storyboard_pacing_issues({"scenes": scenes})
+    if pacing["blocking_errors"]:
+        raise ValueError("镜头语速超出自然上限，已拦截：" + "；".join(pacing["blocking_errors"][:10]))
     package["scenes"] = _sort_scenes(kept + scenes, _order(story))
     write_json(path, package)
     return status(root, out)
@@ -500,7 +508,8 @@ def status(root, out):
         if len(scene_errs) >= 5:
             break
     schema_valid = not scene_errs
-    return {
+    pacing = scan_storyboard_pacing_issues(package)
+    out_status = {
         "package": rel,
         "schema_version": schema_version,
         "schema_valid": schema_valid,
@@ -510,10 +519,14 @@ def status(root, out):
         "written_paragraphs": written,
         "remaining_paragraphs": remaining,
         "dialogues_missing": [d for d in all_dialogues if d not in placed],
+        "pacing_warnings": pacing["warnings"],
         "next_check": (base + "".join(f" --candidate-paragraph-id {p}" for p in written)) if remaining and written
         else (base if not remaining else None),
         "complete": (not remaining) and schema_valid,
     }
+    if pacing["blocking_errors"]:
+        out_status["pacing_blocking_errors"] = pacing["blocking_errors"]
+    return out_status
 
 
 def register(root, out, artifact_id, change_id=None):
@@ -533,6 +546,9 @@ def register(root, out, artifact_id, change_id=None):
         if covered_pars == expected_pars:
             finalize_acts(root, out)
             package = read_json(path)
+    pacing = scan_storyboard_pacing_issues(package)
+    if pacing["blocking_errors"]:
+        raise ValueError("镜头语速超出自然上限，已拦截：" + "；".join(pacing["blocking_errors"][:10]))
     checked = subprocess.run(
         [sys.executable, "-m", "scripts.core.story_sources", "--project", str(root),
          "--narrative", str(artifacts.project_path(root, entry["path_or_url"])), "--storyboard", str(path)],
@@ -543,7 +559,6 @@ def register(root, out, artifact_id, change_id=None):
     chg_id = change_id or (
         active["change_id"]
         if isinstance(active, dict)
-        and active.get("status") in {"awaiting_candidate", "awaiting_review", "awaiting_candidate_confirmation", "blocked"}
         and any(t.get("logical_id") == "storyboard.package" for t in (active.get("targets") or []))
         else None
     )
@@ -553,18 +568,15 @@ def register(root, out, artifact_id, change_id=None):
                             artifact_type="storyboard.package", candidate_path=rel_p,
                             revision=package["revision"], depends_on=["narrative.package"])
         return {"registered": artifact_id, "change_id": chg_id, "status": "candidate", "sha256": artifacts.digest(path),
+                "pacing_warnings": pacing["warnings"],
                 "strict_check": checked.stdout.strip().splitlines()[-1:]}
-    manifest = artifacts.load_manifest(root)
-    existing = next((e for e in manifest["artifacts"] if e.get("artifact_id") == artifact_id), None)
-    if existing and existing.get("status") == "candidate" and not existing.get("user_approved") and not existing.get("agent_acceptance"):
-        manifest["artifacts"] = [e for e in manifest["artifacts"] if e.get("artifact_id") != artifact_id]
-        artifacts.save_manifest(root, manifest)
-    record = artifacts.register_workspace_artifact(root, {
+    record = artifacts.upsert_package_candidate(root, {
         "artifact_id": artifact_id, "logical_id": "storyboard.package", "type": "storyboard.package",
         "path_or_url": rel_p, "revision": package["revision"],
         "depends_on": ["narrative.package"], "checksum": artifacts.digest(path), "user_approved": False,
     })
     return {"registered": artifact_id, "status": record.get("status"), "sha256": artifacts.digest(path),
+            "pacing_warnings": pacing["warnings"],
             "strict_check": checked.stdout.strip().splitlines()[-1:]}
 
 

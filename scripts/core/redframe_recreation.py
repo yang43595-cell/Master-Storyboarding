@@ -17,7 +17,13 @@ from .io import read_json, write_json
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .product_reference_pack import resolve_product_pack
-from .project_kickoff import load_kickoff, load_project_request
+from .project_kickoff import (
+    CANVAS_TITLE_METADATA_KEYS,
+    load_kickoff,
+    load_project_request,
+    parse_canvas_title,
+    require_canvas_title,
+)
 from .project_state import load_project_state
 from .recreation_assets import matches_product_rendition
 from .recreation_segments import (PLAN, PROMPTS, prompt_narrative_issue, require_segment_action, validate_prompt_sources,
@@ -54,7 +60,6 @@ from .redframe_draft_ui import (
     _wire_image_slots,
     open_workspace,
     verify_and_capture_layout,
-    wait_for_images_loaded,
 )
 
 def _checked_path(project, relative, sha256):
@@ -103,8 +108,15 @@ def recreation_groups(project, group_path, *, for_write=False, required_faces=No
     canvas = kickoff['canvas']
     if not canvas.get('target_project_id') or not canvas.get('target_url'):
         raise ValueError('缺少目标画布地址或项目 ID')
-    if canvas['platform'] != 'redframe' or any(groups['canvas'].get(k) != v for k, v in canvas.items()):
+    group_canvas = groups.get('canvas') or {}
+    if canvas['platform'] != 'redframe' or any(
+        group_canvas.get(k) != v for k, v in canvas.items() if k not in CANVAS_TITLE_METADATA_KEYS
+    ):
         raise ValueError('分组稿的画布和参数与开工决定不符')
+    if for_write and 'redframe-ai.xmpaohong.com' in str(canvas.get('target_url', '')):
+        canvas = {**canvas, 'canvas_title': require_canvas_title(canvas)}
+    elif canvas.get('canvas_title') is not None:
+        canvas = {**canvas, 'canvas_title': parse_canvas_title(canvas['canvas_title'])['canvas_title']}
     entry, narrative = current_recreation_narrative(project)
     if ((entry['artifact_id'], entry['revision'], entry['checksum'])
             != (groups['narrative_id'], groups['narrative_revision'], groups['narrative_sha256'])):
@@ -773,6 +785,13 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         page.get_by_role('button', name='适应视图', exact=True).wait_for(timeout=60000)
         ui = RedframeVideoDraftUI(page, project_id, url, workspace=workspace)
         ui.close_dialog()
+        if host_browser is not None or 'redframe-ai.xmpaohong.com' in str(url) or canvas.get('canvas_title') is not None:
+            canvas_title = require_canvas_title(canvas)
+            observed_canvas_title = (
+                ui.ensure_canvas_title(canvas_title) if hasattr(ui, 'ensure_canvas_title') else canvas_title
+            )
+            receipt['canvas_title'] = observed_canvas_title
+            state['canvas_title'] = observed_canvas_title
         existing_pack = pack_receipt.get('packaging', {})
         for key, asset in existing_pack.items():
             if key in images:
@@ -927,10 +946,14 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             {v: k for k, v in state['assets'].items()}
             | {v: k for k, v in state['nodes'].items()}
         )
-        wait_for_images_loaded(page, set(state['assets'].values()))
+        img_wait_ids = {
+            nid for nid in set(state['assets'].values())
+            if nid in observed and _image_output_path(observed[nid])
+        }
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=set(state['assets'].values()),
+            image_ids=img_wait_ids,
             draft_ids=set(state['nodes'].values()),
             label_map=label_map,
             capture_dir=shot_dir,
@@ -1006,10 +1029,15 @@ def verify_recreation_canvas(project, group_path=None, *, host_browser, capture_
         return (ns, es)
 
     with open_workspace(host_browser, url, project_id) as workspace:
-        before_sig = _graph_signature(workspace.read_canvas())
+        before_graph = workspace.read_canvas()
+        before_sig = _graph_signature(before_graph)
+        obs_nodes = _nodes(before_graph)
+        asset_ids = set((state.get('assets') or {}).values())
+        img_wait_ids = {nid for nid in asset_ids if nid in obs_nodes and _image_output_path(obs_nodes[nid])}
         layout_report = verify_and_capture_layout(
             workspace.page,
-            asset_ids=set((state.get('assets') or {}).values()),
+            asset_ids=asset_ids,
+            image_ids=img_wait_ids,
             draft_ids=set((state.get('nodes') or {}).values()),
             label_map=label_map,
             capture_dir=shot_dir,

@@ -1,0 +1,154 @@
+"""Inspect, submit once or query one reviewed Redframe video node in the registered project."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import time
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.core.draft_delivery import draft_delivery_lock
+from scripts.core.io import read_json, sha256_json, write_json
+from scripts.core.project_kickoff import load_kickoff
+from scripts.core.redframe_draft_ui import RedframeVideoDraftUI, _draft_data, _editor_node, canvas_nodes, open_workspace
+from scripts.core.redframe_image_ui import _ident
+from scripts.core.revision_store import require_production
+from scripts.core.redframe_workspace import RedframeWorkspaceError, _retryable
+
+
+def reviewed_node(graph, node_id):
+    nodes = canvas_nodes(graph)
+    data = _draft_data(nodes.get(node_id), node_id)
+    if not data.get('prompt') or not data.get('promptModel'):
+        raise ValueError('视频草稿缺少已保存的正文或原生编辑器内容')
+    edges = sorted((e for e in graph['edges'] if e.get('target') == node_id), key=lambda e: e['id'])
+    sources = {edge['source']: nodes[edge['source']]['data'] for edge in edges}
+    return {'label': data.get('label'), 'duration': data.get('duration'), 'ratio': data.get('ratio'),
+            'resolution': data.get('resolution'), 'review_sha256': sha256_json([node_id, data, edges, sources])}
+
+
+def poll(workspace, record, seconds, save, *, expected_task=None):
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000)) if seconds else workspace.read_budget
+        try:
+            observed = workspace.read_video_submission(record, include_result=True,
+                                                       budget_ms=min(workspace.read_budget, remaining_ms))
+        except RedframeWorkspaceError as exc:
+            if not _retryable(exc.attempts[-1]) and exc.attempts[-1]['error'] != 'budget':
+                raise
+            observed = {'phase': 'submission_unknown', 'reason': str(exc)}
+        if expected_task and observed.get('task_id') not in (None, expected_task):
+            raise ValueError('查到的原任务与指定任务 ID 不符，保留原提交记录')
+        if any(record.get(k) != v for k, v in observed.items()) or ('reason' in record and 'reason' not in observed):
+            record.pop('reason', None)
+            record.update(observed)
+            save()
+        remaining = deadline - time.monotonic()
+        if record['phase'] == 'output_observed' or remaining <= 0 or record.get('reason') == 'task_id_mismatch':
+            return record
+        time.sleep(min(5, remaining))
+
+
+def run(args, task_browser):
+    project = args.project.resolve(strict=True)
+    canvas = (load_kickoff(project) or {}).get('canvas') or {}
+    if canvas.get('platform') != 'redframe':
+        raise ValueError('项目尚未登记红帧画布')
+    node_id = _ident(args.node_id)
+    target = dict(target_url=canvas['target_url'], target_project_id=canvas['target_project_id'], node_id=node_id)
+    relative = Path('06_视频/单节点生成') / (sha256_json(target) + '.json')
+    path = (project / relative).resolve()
+    if not path.is_relative_to(project):
+        raise ValueError('生成回执须在本项目内')
+    with open_workspace(task_browser, target['target_url'], target['target_project_id']) as ws:
+        ui = RedframeVideoDraftUI(ws.page, target['target_project_id'], target['target_url'], workspace=ws)
+        ui.assert_target()
+        if args.action == 'inspect':
+            return {**target, **reviewed_node(ws.read_canvas(), node_id)}
+        # Keep polling outside the draft writer lock.
+        with draft_delivery_lock(project):
+            if path.exists():
+                record = read_json(path)
+                if any(record.get(k) != v for k, v in target.items()):
+                    raise ValueError('生成回执与原节点或画布不符')
+                if args.action == 'submit' and record.get('review_sha256') != args.review_sha256:
+                    raise ValueError('该节点已有其他版本的提交记录，请沿原任务查询')
+            elif args.action == 'submit':
+                require_production(project)
+                if not args.authorization_ref.strip():
+                    raise ValueError('请引用已覆盖本节点的用户生成授权')
+                host = _editor_node(ui, node_id)
+                button = host.get_by_role('button', name='生成视频', exact=True)
+                ui._unique(button, 'generate video')
+                button.click(trial=True, timeout=ui.timeout)
+                summary = reviewed_node(ws.read_canvas(), node_id)
+                if summary['review_sha256'] != args.review_sha256:
+                    raise ValueError('已审节点或参考发生变化，请重新核对')
+                record = {**target, **summary, 'authorization_ref': args.authorization_ref,
+                          'previous_task_id': None, 'phase': 'submission_unknown',
+                          'click_intent_at': datetime.now(timezone.utc).isoformat(timespec='milliseconds')}
+                write_json(path, record)
+                ui._click(button, 'generate video', mutation=True, node_id=node_id)
+            elif args.task_id:
+                record = {**target, 'task_id': _ident(args.task_id)}
+            else:
+                raise ValueError('缺少本节点提交记录，请提供原回执的 --task-id')
+            if getattr(args, 'task_id', None):
+                if record.get('task_id') not in (None, args.task_id):
+                    raise ValueError('任务 ID 与本节点提交记录不符')
+
+        owns_receipt = 'click_intent_at' in record
+
+        def save():
+            if owns_receipt:
+                with draft_delivery_lock(project):
+                    prior = read_json(path)
+                    if prior.get('task_id') and record.get('task_id') not in (None, prior['task_id']):
+                        raise ValueError('并发回读发现任务 ID 冲突')
+                    if prior.get('task_id') and not record.get('task_id'):
+                        record['task_id'] = prior['task_id']
+                    if prior.get('phase') != 'output_observed':
+                        write_json(path, record)
+
+        return poll(ws, record, args.wait_seconds, save, expected_task=getattr(args, 'task_id', None))
+
+
+def main(argv=None, *, task_browser=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest='action', required=True)
+    for action, description in [('inspect', '只读核对空草稿'), ('submit', '已授权节点首次提交，重复调用只查询'),
+                                ('query', '只读查询原节点任务及匹配成片')]:
+        sub = subs.add_parser(action, help=description)
+        sub.add_argument('--project', required=True, type=Path)
+        sub.add_argument('--node-id', required=True)
+        if action != 'inspect':
+            sub.add_argument('--wait-seconds', type=int, default=0, help='0 表示查一次，最长 900 秒')
+        if action == 'submit':
+            sub.add_argument('--authorization-ref', required=True)
+            sub.add_argument('--review-sha256', required=True, help='同节点复核后的 inspect 摘要')
+        if action == 'query':
+            sub.add_argument('--task-id', help='既有提交回执中的准确任务 ID')
+    args = parser.parse_args(argv)
+    if not 0 <= getattr(args, 'wait_seconds', 0) <= 900:
+        parser.error('--wait-seconds 必须在 0..900 内')
+    try:
+        if task_browser is None:
+            sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
+            from headless_edge import task_browser
+        result = run(args, task_browser)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if args.action == 'inspect' or result['phase'] in {'task_observed', 'output_observed'} else 2
+    except Exception as exc:
+        # Playwright is optional for --help. Report its native timeout/navigation errors here as well.
+        print(json.dumps({'ok': False, 'error_type': type(exc).__name__, 'error': str(exc).split('Call log:')[0].strip()},
+                         ensure_ascii=False))
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shlex
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,10 +14,14 @@ from typing import Any
 if __package__:
     from .core.agent_acceptance import acceptance_binding
     from .core.artifacts import load_manifest, register_workspace_artifact
-    from .core.asset_refs import resolve_final_images
-    from .core.io import project_lock, project_locked
+    from .core.asset_refs import resolve_confirmed_images, resolve_final_images
+    from .core.io import project_lock, project_locked, write_json
     from .core.production_handoff import _asset_readiness, load_kickoff
     from .core.product_reference_pack import resolve_product_pack
+    from .core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model
+    from .core.redframe_image_ui import project_receipt_sources
+    from .core.redframe_workspace import _canvas_id
+    from .core.segment_planner import evaluate_same_scene_seam, plan_segments
     from .core.quality_evidence import validate_image_evidence
     from .core.quality_rules import IMAGE_ASPECTS
     from .core.schema_contracts import validate_visual_supplement_request
@@ -24,10 +29,14 @@ if __package__:
 else:
     from core.agent_acceptance import acceptance_binding
     from core.artifacts import load_manifest, register_workspace_artifact
-    from core.asset_refs import resolve_final_images
-    from core.io import project_lock, project_locked
+    from core.asset_refs import resolve_confirmed_images, resolve_final_images
+    from core.io import project_lock, project_locked, write_json
     from core.production_handoff import _asset_readiness, load_kickoff
     from core.product_reference_pack import resolve_product_pack
+    from core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model
+    from core.redframe_image_ui import project_receipt_sources
+    from core.redframe_workspace import _canvas_id
+    from core.segment_planner import evaluate_same_scene_seam, plan_segments
     from core.quality_evidence import validate_image_evidence
     from core.quality_rules import IMAGE_ASPECTS
     from core.schema_contracts import validate_visual_supplement_request
@@ -56,7 +65,7 @@ def _ctx(project: Path) -> dict[str, Any]:
     dir_path = project / dir_entry["path_or_url"]
     storyboard = _load_json(dir_path)
     narrative = _load_json(project / nar_entry["path_or_url"])
-    _, ready_assets, waiting_assets = _asset_readiness(project, narrative)
+    asset_index, ready_assets, waiting_assets = _asset_readiness(project, narrative)
     resolved_map: dict[str, dict[str, Any]] = {}
     all_bindings = []
     chosen_by_ast: dict[str, str] = {}
@@ -76,12 +85,124 @@ def _ctx(project: Path) -> dict[str, Any]:
         "storyboard": storyboard,
         "narrative": narrative,
         "asset_categories": {str(a["asset_id"]): str(a.get("category") or "") for a in (narrative.get("asset_requirements") or []) if isinstance(a, dict) and a.get("asset_id")},
+        "confirmed_outputs": {
+            f"{aid}@{out['output_id']}": out
+            for aid, asset in asset_index.items() for out in (asset.get("image") or {}).get("outputs", [])
+            if out.get("path_exists") and out.get("sha256")
+        },
         "chosen_by_ast": chosen_by_ast,
         "resolved_map": resolved_map,
         "waiting_assets": waiting_assets,
         "kickoff": kickoff,
         "product_pack": pack,
     }
+
+
+def _preview_segments(ctx, current):
+    plan = plan_segments(ctx["storyboard"], supplements=current,
+                         product_catalog=(ctx["product_pack"] or {}).get("references", []))
+    shots = {s["shot_id"]: (sc["scene_id"], s) for sc in ctx["storyboard"]["scenes"] for s in sc["shots"]}
+    segments = []
+    recommendations = []
+    for index, part in enumerate(plan["segments"], 1):
+        ids = part["source_shots"]
+        segments.append({"segment_id": f"SEG-{index:02}", "shot_ids": ids,
+                         "scene_ids": list(dict.fromkeys(shots[s][0] for s in ids)),
+                         **{k: part[k] for k in ("suggested_duration_seconds", "cut_reason", "soft_warnings")}})
+    for left, right in zip(segments, segments[1:]):
+        if len(left["scene_ids"]) != 1 or left["scene_ids"] != right["scene_ids"]:
+            continue
+        required = list(dict.fromkeys(left["shot_ids"] + right["shot_ids"]))
+        left_assets, right_assets = (
+            {a for sid in segment["shot_ids"] for a in shots[sid][1].get("source_asset_requirement_ids", [])}
+            for segment in (left, right)
+        )
+        chars = sorted(a for a in left_assets & right_assets if a.startswith("AST-CH-"))
+        if len(chars) < 2:
+            continue
+        boundary = [left["shot_ids"][-1], right["shot_ids"][0]]
+        _, warning = evaluate_same_scene_seam(*(shots[s][1] for s in boundary))
+        covered_by = [e["artifact_id"] for e in current if e["artifact_id"].startswith("SUP-")
+                      and set(required).issubset((e.get("quality_evidence") or {}).get("source_shot_ids", []))]
+        if covered_by and not warning:
+            continue
+        locations = sorted(a for a in left_assets | right_assets if a.startswith("AST-LOC-"))
+        refs = {key: Path(out["path"]).relative_to(ctx["project"]).as_posix()
+                for key, out in ctx["confirmed_outputs"].items() if key.split("@")[0] in chars + locations}
+        recommendations.append({
+            "scene_id": left["scene_ids"][0], "seam": f"{left['segment_id']}->{right['segment_id']}",
+            "boundary_shots": boundary, "required_source_shot_ids": required, "seam_warning": warning,
+            "covering_supplements": covered_by, "character_assets": chars, "location_assets": locations,
+            "confirmed_references": refs,
+            "recommended_modes": [
+                {"mode": "realistic_over_shoulder_anchor", "roles": ["state_reference"],
+                 "composition": "一人清晰正侧脸，另一人前景过肩背影；固定左右站坐、背景家具和主光色温。"
+                                "各角色独立大头照为唯一面部来源，另接无头服装三视图与场景母图。"},
+                {"mode": "featureless_layout_anchor", "roles": ["layout", "state_reference"],
+                 "composition": "纯白底无五官粗线稿，仅锁定双人和家具构图，免人脸认证。"},
+            ],
+        })
+    return {"planned_segments": segments, "recommended_seam_supplements": recommendations,
+            "segment_plan_diagnostics": plan["diagnostics"]}
+
+
+def cmd_build_create_request(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ctx = _ctx(project)
+    sources = [v.strip() for v in args.sources.split(",")]
+    roles = (json.loads(args.source_roles) if args.source_roles.lstrip().startswith("[")
+             else [v.strip() for v in args.source_roles.split("||")])
+    if not isinstance(roles, list) or len(roles) != len(sources) or not all(isinstance(r, str) and r.strip() for r in roles):
+        raise ValueError("source-roles 须与 sources 一一对应并说明每张图的职责")
+    if not args.target.startswith("SUP-") or not args.prompt.strip():
+        raise ValueError("须指定 SUP-* 补图目标与提示词")
+    confirmed = ctx["confirmed_outputs"]
+    by_path = {Path(o["path"]).resolve(): key for key, o in confirmed.items()}
+    bindings = []
+    files = []
+    for source in sources:
+        binding = ctx["chosen_by_ast"].get(source, source)
+        if binding in confirmed:
+            local = Path(confirmed[binding]["path"]).resolve()
+        else:
+            local = (project / source).resolve()
+            binding = by_path.get(local)
+        if not local.is_relative_to(project) or not local.is_file():
+            raise ValueError(f"找不到项目内参考图或已确认资产输出：{source}")
+        bindings.append(binding)
+        files.append(local)
+    resolved = resolve_confirmed_images(project, list(dict.fromkeys(b for b in bindings if b)))
+    source_assets = []
+    for binding in bindings:
+        output = resolved.get(binding, {})
+        asset = ([binding.split("@")[0], output.get("output_kind")]
+                 if output.get("requires_face_certification") else None)
+        source_assets.append(asset)
+    model, _ = normalize_redframe_image_model(args.model or (ctx["kickoff"].get("image_generation") or {}).get("model"))
+    out = (project / args.out).resolve().relative_to(project)
+    dest = (project / args.output_image).resolve().relative_to(project)
+    if out.suffix.lower() != ".json" or dest.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise ValueError("须分别指定请求 JSON 与输出图片路径")
+    receipt = out.with_name(out.stem + "_回执.json")
+    request = {"target": args.target, "output_path": dest.as_posix(), "prompt": args.prompt,
+               "source_files": [p.resolve().relative_to(project).as_posix() for p in files],
+               "source_roles": roles, "source_assets": source_assets,
+               "settings": {"model": model, "ratio": args.ratio, "size": args.size, "count": 1}}
+    readiness = check_supplement_generation_readiness(ctx["kickoff"])
+    if readiness["ready"]:
+        canvas_id = _canvas_id(ctx["kickoff"]["canvas"]["target_url"])
+        known = project_receipt_sources(project, canvas_id, require_canvas=True)
+        nodes = {name: known[digest] for name, file in zip(request["source_files"], files)
+                 if (digest := _sha256(file)) in known}
+        if nodes:
+            request["source_node_ids"] = nodes
+    write_json(project / out, request)
+    command = [sys.executable, "-m", "scripts.redframe_image_revision", "create", "--project", str(project),
+               "--request", str(out), "--receipt", str(receipt), "--output", str(dest), "--apply"]
+    print(json.dumps({"request": str(out), "next_command": shlex.join(command),
+                      "supplement_generation_readiness": readiness},
+                     ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
@@ -136,6 +257,9 @@ def cmd_outline(args: argparse.Namespace) -> int:
         "storyboard_sha256": ctx["dir_sha256"],
         "waiting_assets": ctx["waiting_assets"],
         "existing_supplements": existing_sups,
+        "supplement_generation_readiness": check_supplement_generation_readiness(ctx["kickoff"]),
+        **_preview_segments(ctx, [e for e in manifest.get("artifacts", [])
+                                  if e.get("type") == "visual-supplement-image" and e.get("status") == "current"]),
         "scenes": scenes,
     }, ensure_ascii=False, indent=2))
     return 0
@@ -528,6 +652,14 @@ def main(argv: list[str] | None = None) -> int:
     p1 = sub.add_parser("outline", help="输出各场镜号及已确认资产精确绑定路径")
     p1.add_argument("--project", required=True)
     p1.set_defaults(func=cmd_outline)
+
+    create = sub.add_parser("build-create-request", help="按确认参考构建红帧单张补图请求")
+    for name in ("project", "target", "output-image", "sources", "source-roles", "prompt", "out"):
+        create.add_argument("--" + name, required=True)
+    create.add_argument("--ratio", default="9:16")
+    create.add_argument("--size", default="2K")
+    create.add_argument("--model")
+    create.set_defaults(func=cmd_build_create_request)
 
     p2 = sub.add_parser("save-check", help="自动补齐来源哈希与资产路径并校验保存 VS-*.json")
     p2.add_argument("--project", required=True)

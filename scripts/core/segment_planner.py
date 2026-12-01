@@ -11,7 +11,7 @@ ELLIPSIS = re.compile(r"时间(?:省略|略过)|(?:略过|跳过|省略).{0,12}(
 MOTION = re.compile(r"动接动|动作匹配|匹配动作|连续.{0,5}(?:动势|动作)|动作延续|延续.{0,4}动作|借.{0,12}起幅|顺.{0,18}动作切|沿.{0,12}方向横接|顺.{0,10}笔触匹配|借.{0,12}动势顺切")
 PRODUCT_ACTION = re.compile(r"配料|掰管|挤料|搅拌|蘸取|刷涂|涂抹|薄涂")
 COST = {"time_ellipsis": 0, "state_change": 1, "reaction_landed": 2,
-        "event_complete": 2, "sentence_end": 11, "shot_boundary": 16,
+        "event_complete": 2, "axis_change": 2, "sentence_end": 11, "shot_boundary": 16,
         "action_continues": 65, "question_answer": 65, "interruption": 65}
 
 
@@ -88,6 +88,55 @@ def classify_boundary(left, right, state_change=False):
     return Boundary("sentence_end" if lines else "shot_boundary")
 
 
+_FRAMING_TIERS = (
+    (5, "微距", ("微距",)),
+    (4, "特写", ("特写",)),
+    (3, "近景", ("近景",)),
+    (2, "中景", ("中全景", "中景")),
+    (1, "全景", ("全景",)),
+    (0, "远景", ("远景",)),
+)
+_CUTAWAY = re.compile(r"空镜|静物|环境镜|围观|吃瓜|旁观反应|反应镜|纯手部|(?:手部|物件|道具)(?:插入|微距|特写)|插入(?:手部|物件|道具)")
+_AXIS_CHANGE = re.compile(r"反打|对切|换轴")
+
+
+def classify_framing_tier(framing: str) -> tuple[int, str] | None:
+    for tier, name, terms in _FRAMING_TIERS:
+        if any(term in framing for term in terms):
+            return tier, name
+    return None
+
+
+def is_cutaway_or_empty_shot(shot: dict) -> bool:
+    return any(_CUTAWAY.search(text) for text in (
+        shot.get("camera", {}).get("framing", ""), shot.get("purpose", ""), shot.get("action", "")
+    ))
+
+
+def has_axis_change(left: dict, right: dict) -> bool:
+    cut = left.get("cut", {})
+    return ("axis_change" in left.get("cut_hints", []) or "axis_change" in cut.get("cut_hints", [])
+            or any(_AXIS_CHANGE.search(text) for text in (
+                cut.get("exit", ""), cut.get("handoff", ""), right.get("camera", {}).get("framing", "")
+            )))
+
+
+def evaluate_same_scene_seam(left: dict, right: dict) -> tuple[float, str | None]:
+    if classify_boundary(left, right).mandatory:
+        return 0.0, None
+    if has_axis_change(left, right) or is_cutaway_or_empty_shot(left) or is_cutaway_or_empty_shot(right):
+        return -1.5, None
+    a, b = (classify_framing_tier(s.get("camera", {}).get("framing", "")) for s in (left, right))
+    if a is None or b is None:
+        return 0.0, None
+    distance = abs(a[0] - b[0])
+    if distance >= 2:
+        return -1.5, None
+    if distance == 1:
+        return 8.0, f"同场景跨段切点景别仅差 1 档（{a[1]}→{b[1]}），建议优先选景别差≥2（特写/微距/空镜/反应镜）或标 axis_change 反打换轴"
+    return 24.0, f"同场景跨段切点同为「{a[1]}」且未声明反打换轴，极易产生同机位跳切（Jump Cut）"
+
+
 def product_refs(shot, catalog=()):
     """Resolve director action keys to clip IDs. Retain unresolved keys for budgeting."""
     refs = set()
@@ -155,6 +204,9 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), target_dura
         conflict = any(before[k] != after[k] for k in before.keys() & after.keys())
         boundaries.append(classify_boundary(left, right, conflict))
     boundaries.append(Boundary("event_complete"))
+    seams = [evaluate_same_scene_seam(left, right)
+             if scene_ids[i] == scene_ids[i + 1] and not boundaries[i].mandatory else (0.0, None)
+             for i, (left, right) in enumerate(zip(shots, shots[1:]))]
     references = [product_refs(s, product_catalog) for s in shots]
     operations = [len(PRODUCT_ACTION.findall(s.get("action", ""))) for s in shots]
 
@@ -187,7 +239,10 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), target_dura
                 cost = best[start] + _duration_cost(seconds, target_duration, bool(refs) or actions >= 2)
                 cost += max(0, density - 0.5) * 8 + max(0, len(refs) - 4) * 2
                 if i + 1 < n:
-                    cost += COST[boundary.reason]
+                    seam_cost, seam_warn = seams[i]
+                    cost += COST[boundary.reason] + seam_cost
+                    if seam_warn:
+                        warnings.append(seam_warn)
                     if scene_ids[i] != scene_ids[i + 1]:
                         cost -= 1
                     if boundary.source == "explicit" and COST[boundary.reason] < 65:

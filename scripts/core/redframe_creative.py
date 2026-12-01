@@ -14,7 +14,8 @@ from .draft_delivery import DELIVERY_RECEIPT, _binding, draft_delivery_lock, loa
 from .io import read_json, sha256_json, write_json
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
-from .project_kickoff import load_kickoff
+from .project_kickoff import load_kickoff, require_canvas_title
+from .quality_rules import is_featureless_layout_material
 from .project_state import load_project_state
 from .redframe_image_ui import _valid_face_certificate
 from .redframe_draft_ui import (
@@ -41,7 +42,6 @@ from .redframe_draft_ui import (
     _wire_image_slots,
     open_workspace,
     verify_and_capture_layout,
-    wait_for_images_loaded,
 )
 from .redframe_workspace import _image_output_path, _video_output_path
 
@@ -131,7 +131,7 @@ def _resolve_file(project: Path, raw_path: str) -> Path:
     return p.resolve() if p.is_absolute() else (project / p).resolve()
 
 
-def creative_packet(project: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def creative_packet(project: Path, *, require_title: bool = True) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     project = project.resolve()
     kickoff = load_kickoff(project)
     if not kickoff or not isinstance(kickoff.get("canvas"), dict):
@@ -139,6 +139,8 @@ def creative_packet(project: Path) -> tuple[dict[str, Any], dict[str, Any], dict
     canvas = kickoff["canvas"]
     if canvas.get("platform") != "redframe":
         raise ValueError("当前项目画布不是红帧")
+    if require_title:
+        canvas = {**canvas, "canvas_title": require_canvas_title(canvas)}
     state = load_project_state(project)
     manifest = load_manifest(project)
     entries = [
@@ -293,7 +295,10 @@ def _fallback_node_size(node: dict[str, Any]) -> tuple[float, float]:
     data = node.get("data") or {}
     label = str(data.get("label") or "").lower()
     if ntype == "remote-videoGenerationNode":
-        return (220.0, 242.0)
+        ratio_s = str(data.get("ratio") or "9:16")
+        if ratio_s in {"9:16", "2:3", "3:4"}:
+            return (220.0, 480.0)
+        return (220.0, 340.0)
     if ntype == "remote-videoNode":
         return (198.0, 520.0)
     if ntype == "remote-imageGenerationNode":
@@ -594,7 +599,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         action_videos = {k: m for k, m in materials.items() if _media_kind(m) == "video"}
         required_faces = {
             k for k, m in images.items()
-            if m.get("requires_face_certification") and "无头" not in Path(m["abs_path"]).name
+            if m.get("requires_face_certification") and not is_featureless_layout_material(m)
         }
 
         workspace = session.enter_context(open_workspace(host_browser, url, project_id))
@@ -603,6 +608,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         page.get_by_role("button", name="适应视图", exact=True).wait_for(timeout=60000)
         ui = RedframeVideoDraftUI(page, project_id, url, workspace=workspace)
         ui.close_dialog()
+        observed_canvas_title = ui.ensure_canvas_title(canvas["canvas_title"])
 
         prior_asset_ids = {
             aid
@@ -806,6 +812,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         if graph != staged:
             workspace.write_canvas(graph, staged)
         _reload(ui)
+        observed_canvas_title = ui.ensure_canvas_title(canvas["canvas_title"])
 
         post_graph = workspace.read_canvas()
         final_positions, managed_assets = _layout_five_zones(
@@ -897,11 +904,12 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         img_wait_ids = {
             nid for nid in managed_asset_set
             if (obs_nodes.get(nid) or {}).get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
+            and _image_output_path(obs_nodes[nid])
         }
-        wait_for_images_loaded(page, img_wait_ids)
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=managed_asset_set,
+            image_ids=img_wait_ids,
             draft_ids=set(state["nodes"].values()),
             label_map=label_map,
             capture_dir=shot_dir,
@@ -911,6 +919,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             "mode": "creative_linked_v2",
             "native_refresh_binding": "selected_fields_match",
             "revision": entry["revision"],
+            "canvas_title": observed_canvas_title,
             "draft_count": len(rows),
             "frozen_sha256": frozen_sha,
             "observed_sha256": observed_sha,
@@ -929,8 +938,10 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
                 "plan_sha256": frozen_sha,
                 "readback_path": rb_dir.as_posix(),
             }
+        receipt["canvas_title"] = observed_canvas_title
         state.update(
             phase="after_refresh",
+            canvas_title=observed_canvas_title,
             rows=rows,
             managed_assets=managed_assets,
             readback_path=rb_dir.as_posix(),
@@ -939,6 +950,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         save()
         return {
             "ok": True,
+            "canvas_title": observed_canvas_title,
             "draft_count": len(rows),
             "readback_path": rb_dir.as_posix(),
             "receipt_path": DELIVERY_RECEIPT.as_posix(),
@@ -949,7 +961,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
 
 def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | None = None) -> dict[str, Any]:
     project = project.resolve()
-    packet, canvas, _ = creative_packet(project)
+    packet, canvas, _ = creative_packet(project, require_title=False)
     url, project_id = canvas["target_url"], canvas["target_project_id"]
     receipt = load_draft_receipt(project)
     state_key = f"creative_{packet['revision']}_{packet['prompt_sha256'][:8]}"
@@ -986,7 +998,14 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
             | set((state.get("assets") or {}).values())
             | set((state.get("action_videos") or {}).values())
         )
-        asset_ids = {nid for nid in asset_ids if nid in obs_nodes}
+        missing = asset_ids - obs_nodes.keys()
+        if missing:
+            raise ValueError(f"登记的素材卡已缺失：{sorted(missing)}")
+        images = {
+            nid for nid in asset_ids
+            if obs_nodes[nid].get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
+            and _image_output_path(obs_nodes[nid])
+        }
         label_map = (
             {nid: str(_label(obs_nodes[nid]) or nid) for nid in asset_ids}
             | {v: k for k, v in (state.get("assets") or {}).items()}
@@ -997,6 +1016,7 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=asset_ids,
+            image_ids=images,
             draft_ids=set((state.get("nodes") or {}).values()),
             label_map=label_map,
             capture_dir=shot_dir,

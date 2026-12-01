@@ -33,7 +33,7 @@
 | 等出图 | 后台轮询同一节点 | `ui.query(receipt, timeout=180)` 或 `ui.workspace.wait_for_image_result(node_id, previous_output)` |
 | 下载成图原件 | 后台 | `raw = ui.read_output_bytes(output_path)`，再自行算 SHA-256 落盘 |
 | 视频草稿字段批量写入 | 后台 | `save_draft_changes`（见下文[成批写入](#成批写入和整节点回读)） |
-| 新建画布 | 必须点 | 我的画布页悬停「创作」→ 点「画布创作」→ 弹窗点「确认」，等地址出现 `canvasId=`；`project_id` 形如 `newProject<32位hex>`：在画布页读 `page.get_by_label('项目名称', exact=True).get_attribute('title')`，取路径最后一段。取到后立刻用 kickoff 登记 `canvas.target_url` 与 `target_project_id` |
+| 新建画布与命名 | 必须点 | 我的画布页悬停「创作」→ 点「画布创作」→ 弹窗点「确认」，等地址出现 `canvasId=`；`project_id` 形如 `newProject<32位hex>`：在画布页读 `page.get_by_label('项目名称', exact=True).get_attribute('title')`，取路径最后一段。取到后结合拆解视频开头定下的标题（格式 `完成状况（进行中/定稿）/内容概括/品类`，如 `进行中/都在看我/碳酸`）立刻运行 `stage_context_cli.py set-canvas --project <项目> --target-url <URL> --target-project-id <ID> --canvas-title "进行中/<内容概括>/<品类>"`，并通过 `ui.ensure_canvas_title(...)` 或 `python scripts/redframe_draft.py rename-canvas --project <项目>` 写入红帧顶部「项目名称」（定稿时传 `--completion-status 定稿` 切为 `定稿/<内容概括>/<品类>`） |
 | 上传参考图、建生成节点、拉线、写带原生引用的提示词 | 必须点 | `ui.upload_source` / `ui.resume_image_node` / `ui.connect` / `ui.write_prompt` |
 | 选模型、比例、尺寸 | 必须点，点完后台回读 | `scripts/redframe_image_revision.py` 的 `configure(ui, node, settings)`（先读画布，已相同就不点；同名按钮多时比 `ui.set_ratio` 稳） |
 | 点「生成图片」 | 必须点，只点一次 | `ui.submit_once(...)`（点前先把回执写盘，超时也不重点） |
@@ -125,6 +125,8 @@ python -m scripts.reconcile_video_delivery --project "<业务项目>" \
 草稿按[红帧交付要求](../voiceover-to-video-script/references/seedance-delivery-package.md#红帧与小云雀的交付边界)和下文写入。首次写入、换写法或批量排版时做[代表段验收](../voiceover-to-video-script/references/seedance-delivery-package.md#红帧代表段验收)，含写实人脸时做[人脸认证](../voiceover-to-video-script/references/seedance-delivery-package.md#红帧草稿的人脸认证)。右侧对话中的 `@` 用于对话引用，视频草稿使用对应视频节点「生成提示词」主编辑器中的原生 `@`。默认交草稿。用户已明确授权生成时，沿[已授权生成的取证](../voiceover-to-video-script/references/seedance-delivery-package.md#已授权生成的取证)继续。
 
 ### 视频提交结果未知时续查
+
+单节点命令为 `scripts/redframe_video_task.py`。三个动作均传 `--project` 和 `--node-id`。已核对草稿与引用后用 `inspect` 取当前节点摘要；有该节点首次生成授权时，运行 `submit --review-sha256 <摘要> --authorization-ref <原消息引用> --wait-seconds 600`。中断后用 `query --wait-seconds 600` 沿原回执只读续查，外部已有回执可传 `--task-id`。首次点击前程序落盘，重复提交命令只查询。输出 `task_observed` 只表示找到任务，`output_observed` 要求节点、来源任务及输出路径均对应；成片字节和解码仍沿交付回执核实。
 
 利用已有写前节点回读，在原提交记录记准确 `node_id`、`previous_task_id`（已读到无旧任务时填 `null`）和带时区的 `click_intent_at`。提交后已取得 `task_id` 时按该 ID 续查。若没收到提交回执且还没有任务 ID，在同一个工作区会话调用 `workspace.read_video_submission(submission)`，直接从原节点的 `data.videoTask` 找任务 ID。它仅返回节点、阶段及可归属原节点的任务 ID。缺已知 ID 且没有写前记录、仍是旧任务、启动时间早于本次点击意图，或尚未读到任务时，保留 `submission_unknown`。发现同节点存在其他提交时保留归属未知。
 

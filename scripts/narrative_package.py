@@ -17,6 +17,7 @@ if __package__:
     from .core.io import project_lock, write_json
     from .core.manifest_store import load_manifest
     from .core.prompt_body import dialogue_comparison_text
+    from .core.quality_rules import scan_narrative_compliance_warnings
     from .core.story_sources import validate_dialogue_review
     from .core.product_reference_pack import resolve_product_pack
     from .core.project_kickoff import load_kickoff
@@ -27,6 +28,7 @@ else:
     from core.io import project_lock, write_json
     from core.manifest_store import load_manifest
     from core.prompt_body import dialogue_comparison_text
+    from core.quality_rules import scan_narrative_compliance_warnings
     from core.story_sources import validate_dialogue_review
     from core.product_reference_pack import resolve_product_pack
     from core.project_kickoff import load_kickoff
@@ -391,6 +393,15 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
     pkg_path = project / pkg_rel
     pkg = _load_json(pkg_path)
     rev = str(pkg.get("revision") or "R01")
+    active = rc.show_change(project).get("active_change")
+    chg_id = getattr(args, "change_id", None) or (
+        active["change_id"] if isinstance(active, dict) and any(t.get("logical_id") == "narrative.package" for t in (active.get("targets") or [])) else None
+    )
+    if chg_id and (not active or chg_id != active.get("change_id")
+                   or not any(t["logical_id"] == "narrative.package" for t in active["targets"])):
+        raise ValueError("请核对活动编导变更案的 change-id")
+    if chg_id and active.get("status") == "awaiting_impact_confirmation" and not getattr(args, "impact_ref", None):
+        raise ValueError("编导修订仍待影响确认，请用 --impact-ref 提供真实确认凭据")
     existing_ev = pkg.get("dialogue_evidence_path")
     if existing_ev:
         with project_lock(project):
@@ -408,10 +419,6 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
     require_schema(pkg, "narrative-package.schema.json", label="narrative.package")
     md_rel = args.reading_output or f"02_编导/阅读稿/{rev}_编导阅读稿.md"
     art_id = args.artifact_id or f"NAR-{rev}"
-    active = rc.show_change(project).get("active_change")
-    chg_id = getattr(args, "change_id", None) or (
-        active["change_id"] if isinstance(active, dict) and any(t.get("logical_id") == "narrative.package" for t in (active.get("targets") or [])) else None
-    )
     prep_cmd = [
         sys.executable, str(REPO / "scripts/review_text_cli.py"),
         "prepare", "--project", str(project),
@@ -423,21 +430,31 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
     if res.returncode != 0:
         raise SystemExit(f"review_text_cli prepare 失败：{res.stderr.strip() or res.stdout.strip()}")
     if chg_id:
-        active = rc.show_change(project).get("active_change") or {}
         if active.get("status") == "awaiting_impact_confirmation":
-            rc.confirm_impact(project, change_id=chg_id, approval_ref=getattr(args, "impact_ref", None) or f"chat://revision-impact/{chg_id}")
-            active = rc.show_change(project).get("active_change") or {}
-        if active.get("status") in {"awaiting_candidate", "awaiting_review", "awaiting_candidate_confirmation", "blocked"}:
-            rc.record_candidate(project, change_id=chg_id, artifact_id=art_id, logical_id="narrative.package",
-                                artifact_type="narrative.package", candidate_path=pkg_rel, revision=rev, depends_on=[])
+            rc.confirm_impact(project, change_id=chg_id, approval_ref=args.impact_ref)
+        rc.record_candidate(project, change_id=chg_id, artifact_id=art_id, logical_id="narrative.package",
+                            artifact_type="narrative.package", candidate_path=pkg_rel, revision=rev, depends_on=[])
     sha = _sha256(pkg_path)
+    try:
+        kickoff = load_kickoff(project) or {}
+    except ValueError:
+        kickoff = {}
+    product_cfg = kickoff.get("product") if isinstance(kickoff.get("product"), dict) else {}
+    promo_phrases = [
+        product_cfg[key]
+        for key in ("promotion_copy", "promotion_dialogue")
+        if isinstance(product_cfg.get(key), str) and product_cfg[key].strip()
+    ]
+    compliance_warnings = scan_narrative_compliance_warnings(pkg, promotion_copy=promo_phrases)
     chg_flag = f" --change-id '{chg_id}'" if chg_id else ""
     print(json.dumps({
+        "ok": True,
         "submitted": art_id,
         "change_id": chg_id,
         "narrative_path": pkg_rel,
         "reading_md": md_rel,
         "sha256": sha,
+        "compliance_warnings": compliance_warnings,
         "confirm_command": (
             f".venv/bin/python scripts/stage_context_cli.py confirm-script-in-chat "
             f"--project '{project}' --artifact-id '{art_id}' --path '{pkg_rel}' "
@@ -479,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     p4.add_argument("--artifact-id")
     p4.add_argument("--reading-output")
     p4.add_argument("--change-id", help="可选：绑定活动变更案编号（省略时自动检测）")
-    p4.add_argument("--impact-ref", help="可选：影响确认凭据引用")
+    p4.add_argument("--impact-ref", help="变更案仍待影响确认时，传已有确认消息的准确引用")
     p4.set_defaults(func=cmd_submit_chat_review)
 
     p5 = sub.add_parser("confirm-dialogues", help="对标改编项目：按用户对话确认批量核定保留对白/ASR争议句并同步哈希")

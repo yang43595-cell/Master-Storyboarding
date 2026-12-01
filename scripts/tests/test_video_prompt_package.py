@@ -533,3 +533,24 @@ def test_dialogue_body_coverage_preserves_order_and_excludes_silent_text():
     greeting = [{"shot_id": "A", "dialogue": [{"text": "早上好呀。"}]}]
     for silent in ("她全程沉默，拿起一本《早上好呀》。", "她低声说：“没有早上好呀这句话。”"):
         assert dialogue_body_issues(silent, greeting, ["A"])
+
+
+def test_register_then_open_change_reuses_identical_video_without_losing_review(tmp_path):
+    from scripts import video_prompt_package as cli
+    from scripts.core import artifacts, revision_control as rc
+    from scripts.core.io import write_json
+    from test_formal_package_submission import video_project
+
+    pkg = video_project(tmp_path)
+    pkg.update(revision="R02", scope={"type": "full_local_authored"})
+    write_json(tmp_path / "candidate.json", pkg)
+    args = ["register", "--project", str(tmp_path), "--package", "candidate.json", "--artifact-id", "VID-R03"]
+    assert cli.main(args) == 0
+    rc.open_change(tmp_path, change_id="CHG", tier="T1", logical_ids=["video.prompt"], reason="fixture")
+    rc.confirm_impact(tmp_path, change_id="CHG", approval_ref="fixture")
+    assert cli.main(args) == 0
+    rc.record_review(tmp_path, change_id="CHG", verdict="approved", report_ref="fixture-review")
+    before = rc.show_change(tmp_path)["active_change"]
+    assert cli.main(args) == 0
+    assert rc.show_change(tmp_path)["active_change"] == before
+    assert sum(row["artifact_id"] == "VID-R03" for row in artifacts.load_manifest(tmp_path)["artifacts"]) == 1

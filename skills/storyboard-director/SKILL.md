@@ -10,12 +10,17 @@ description: 视频提示词前必须核对本轮全部拟写镜号的视觉依�
 ## 一、看图减负与防卡死铁律
 
 1. **已确认母版不重复全量重看**：上游资产关已实看确认通过且本轮用途未变的常规人物/场景/道具母版（`AST-*`），直接按 `outline` 清单核对覆盖并登记 `reuse_existing`，**无需把十几张基础母版原图再挨个重新 `read_file` 一遍或另派看图孙子代理**！
+   多人同场拆多段，仅有白底 1×4 人物板和空景 LOC 母图且站位比例或色温易漂移时，优先补一张共用「双人标准站位关系＋主光色温锚定图（SUP-*）」。按覆盖镜号挂到各段，保留并行生成和带脸参考的认证要求。
 2. **新补图与关键状态图必实看（单代理 ≤6 张）**：凡本轮待采用的候选补图（`SUP-*` / `VS-*`）或存在空间/服饰穿帮疑点的图片，必须用 `read_file` 原尺寸实看（核对五官服饰、手物接触、无水印穿帮、产品上脸状态）；若待实看新图超过 6 张才分批派干净子代理。
+3. **粗线稿构图故事板与切镜解耦规范（可选构图辅助）**：复杂空间透视或多动作连续段需绘制竖版 `2×2` 构图故事板（`1024×1536` 整板直出）时，统一采用**纯白底粗黑外轮廓留空线稿**（人物头面与面膜区纯白留空，**不画五官、衣纹、刷毛细节，零箭头星芒**；过肩偷拍须锁死“前景后脑—双手举手机—前方背影三点一线”朝前瞄准透视，防画成自拍）。**故事板格数 ≠ 镜头切镜数**：以 `03_导演` 镜数为唯一切镜准绳；同一连续镜拆多格展示动作态时**严禁跳景别或写跳景别词**，格底标注 `镜1A(起幅)` / `镜1B(同镜不切)`；湿巾擦除镜起幅格须圈出待擦残余胶膜区域。登记补图时设 `roles: ["layout"]`（下游自动豁免红帧人脸认证，无需手动绕绑场景 ID）。
 
 ## 本轮执行 SOP
 
 1. **查看各场镜号、已确认资产及既有补图全貌**：
    `PYTHONPATH=scripts .venv/bin/python scripts/visual_stage_cli.py outline --project "<项目路径>"`
+   查看 `planned_segments` 的段号、镜号和切点，按 `recommended_seam_supplements` 核同场多人拆段。需补图时将 `required_source_shot_ids` 原样用于视觉请求与补图登记，覆盖上下两段全部镜号。已有 `covering_supplements` 时先核其用途。
+   写实锚定图用一人清晰正侧脸、另一人前景过肩背影，固定左右站坐、背景家具和主光色温。每人独立大头照是唯一面部来源，衣着与空间分别接无头服装三视图和场景母图。仅锁构图可用纯白底无五官粗线稿，登记 `roles: ["layout", "state_reference"]`，免人脸认证。
+   核对 `supplement_generation_readiness`；就绪后用 `visual_stage_cli.py build-create-request --project "<项目>" --target "SUP-01@站位" --output-image "05_分镜/补图/SUP-01.png" --sources "<已确认输出ID或相对路径,...>" --source-roles "职责一||职责二" --prompt "<本图提示词>" --out "05_分镜/补图/请求/SUP-01.json"` 构建请求，随后执行返回的 `next_command`。
    （若存在真人敷造物者抛光面膜上脸缺口需补图，再按需读取 `on_demand_docs` 中的真人上脸半透明胶膜模板，并在对应请求设 `creator_mask_face_effect: true`。）
 2. **批量保存全部镜号的视觉检查请求**（覆盖全片所有镜号，无缺口填 `reuse_existing`，确缺关键静态状态填 `request_supplement`）：
    `PYTHONPATH=scripts .venv/bin/python scripts/visual_stage_cli.py batch-save-checks --project "<项目路径>" --input /tmp/vs_batch.json`

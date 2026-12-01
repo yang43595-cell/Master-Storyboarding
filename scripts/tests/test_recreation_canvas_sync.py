@@ -277,7 +277,7 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
         fresh = rf.canvas_nodes(ws.graph)[ident]['data']
         fresh.update(prompt=chip[0], promptModel=[[chip[1]]])
     monkeypatch.setattr(draft_ui, '_insert_references', insert)
-    for name in ['_reload', '_fit', 'wait_for_images_loaded']:
+    for name in ['_reload', '_fit']:
         monkeypatch.setattr(rf, name, lambda *_: None)
     monkeypatch.setattr(rf, 'verify_and_capture_layout', lambda *_, **__: dict(screenshots={}, min_gap_px=10))
     positions = []

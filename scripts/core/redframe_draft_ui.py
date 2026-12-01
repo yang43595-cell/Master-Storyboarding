@@ -15,7 +15,7 @@ from .prompt_body import reference_aliases as _aliases
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .redframe_image_ui import ImageUIError, RedframeImageUI, _ident
-from .redframe_workspace import NativeTag, RedframeWorkspace, video_generation_records
+from .redframe_workspace import NativeTag, RedframeWorkspace, block_media_preloads, video_generation_records
 
 _SEEDANCE_MODEL = ['volcengineArkVideo', 'doubao-seedance-2-5-260628']
 _SEEDANCE_REFERENCE_MODE = ['imageReference:30', 'videoReference:10', 'audioReference:10']
@@ -110,9 +110,11 @@ def _native_content(ident, data, media, kinds, models, *, linked=False, read_sou
 
 
 @contextmanager
-def open_workspace(host_browser, target_url, project_id):
+def open_workspace(host_browser, target_url, project_id, *, block_media_preload: bool = True):
     with host_browser(redframe=True) as context:
         page = context.new_page()
+        if block_media_preload:
+            block_media_preloads(page)
         page.goto(target_url, wait_until='domcontentloaded', timeout=15000)
         yield RedframeWorkspace(page, project_id)
 
@@ -600,21 +602,24 @@ def _check_layout(page, ids):
         raise ValueError('刷新后草稿节点有缺失或重叠')
 
 
-def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 30000) -> None:
+def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 90000) -> None:
     ids = sorted(set(asset_ids or ()))
     if not ids:
         return
+    effective_timeout = max(timeout_ms, min(180000, len(ids) * 6000))
     page.wait_for_function(
         """(ids) => {
             const els = [...document.querySelectorAll('.vue-flow__node')].filter(el => ids.includes(el.dataset.id));
             if (els.length !== ids.length) return false;
             return els.every(el => {
+                const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+                if ([...el.querySelectorAll('.ant-spin, .anticon-loading')].some(visible)) return false;
                 const imgs = [...el.querySelectorAll('img')];
-                return imgs.length === 0 || imgs.every(img => img.complete && img.naturalWidth > 0);
+                return imgs.length > 0 && imgs.every(img => img.complete && img.naturalWidth > 0);
             });
         }""",
         arg=ids,
-        timeout=timeout_ms,
+        timeout=effective_timeout,
     )
     page.wait_for_timeout(400)
 
@@ -732,20 +737,35 @@ def verify_and_capture_layout(
     *,
     asset_ids,
     draft_ids,
+    image_ids=None,
     label_map: dict[str, str] | None = None,
     capture_dir: Path | None = None,
 ) -> dict:
     a_set = set(asset_ids or ())
     d_set = set(draft_ids or ())
+    images = a_set if image_ids is None else set(image_ids)
     own_ids = a_set | d_set
     labels = dict(label_map or {})
     if hasattr(page, "set_viewport_size"):
         page.set_viewport_size({"width": 2480, "height": 1660})
     fit_btn = page.get_by_role("button", name="适应视图", exact=True)
     fit_btn.wait_for(timeout=60000)
+    close_btn = page.get_by_role("button", name="关闭对话", exact=True)
+    if hasattr(close_btn, "count") and close_btn.count() == 1:
+        close_btn.click()
+        page.wait_for_timeout(200)
+    if own_ids and hasattr(page, "wait_for_function"):
+        page.wait_for_function(
+            """(ids) => {
+                const mounted = new Set([...document.querySelectorAll('.vue-flow__node')].map(el => el.dataset.id));
+                return ids.every(id => mounted.has(id));
+            }""",
+            arg=sorted(own_ids),
+            timeout=30000,
+        )
     fit_btn.click()
     page.wait_for_timeout(600)
-    wait_for_images_loaded(page, a_set)
+    wait_for_images_loaded(page, images)
     hand_btn = page.get_by_role("button", name="切换抓手/移动工具", exact=True)
     if hand_btn.count():
         hand_btn.click()
@@ -765,13 +785,13 @@ def verify_and_capture_layout(
         out = Path(capture_dir)
         out.mkdir(parents=True, exist_ok=True)
         _frame_target_nodes(page, own_ids)
-        wait_for_images_loaded(page, a_set)
+        wait_for_images_loaded(page, images)
         pan_p = out / "panorama.png"
         page.screenshot(path=str(pan_p))
         shots["panorama"] = str(pan_p)
         if a_set:
             _frame_target_nodes(page, a_set)
-            wait_for_images_loaded(page, a_set)
+            wait_for_images_loaded(page, images)
             ast_p = out / "assets_closeup.png"
             page.screenshot(path=str(ast_p))
             shots["assets_closeup"] = str(ast_p)

@@ -16,12 +16,11 @@ from pathlib import Path
 import re
 import sys
 import time
-from urllib.parse import parse_qs, urlsplit
 
-from .redframe_workspace import (NativeTag, REDFRAME_ORIGIN, RedframeWorkspace, RedframeWorkspaceError,
-                                 _image_output_path, _retryable, _video_output_path)
+from .project_kickoff import parse_canvas_title
+from .redframe_workspace import (NativeTag, REDFRAME_ORIGIN, _canvas_id, _ident, RedframeWorkspace, RedframeWorkspaceError,
+                                 _image_output_path, _retryable, _video_output_path, block_media_preloads)
 
-_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _REF = re.compile(r"\{\{ref ([1-9][0-9]*)\}\}\Z")
 _IMAGE_TYPES = {'remote-imageNode', 'remote-imageGenerationNode'}
@@ -45,23 +44,56 @@ def _project_face_asset(project, asset_id, output_kind):
 class ImageUIError(RuntimeError):
     def __init__(self, operation, detail, *, node_id=None, mutation_unknown=False):
         self.operation, self.node_id, self.mutation_unknown = operation, node_id, mutation_unknown
-        super().__init__(f'{operation}: {detail}' + ('; read the original node before another write' if mutation_unknown else ''))
+        identity = f' [node={node_id}]' if node_id else ''
+        super().__init__(f'{operation}: {detail}{identity}' + ('; read the original node before another write' if mutation_unknown else ''))
 
 
-def _ident(value):
-    if not isinstance(value, str) or not _ID.fullmatch(value):
-        raise ValueError('expected an exact native node/canvas ID')
-    return value
+def _collect_receipt_sources(obj, canvas_id, out, depth=0, *, require_canvas=False):
+    if not isinstance(obj, dict) or depth > 2:
+        return
+    submission = obj.get('image_submission')
+    submission = submission if isinstance(submission, dict) else {}
+    cid = obj.get('canvas_id') or submission.get('canvas_id')
+    if (require_canvas or cid) and cid != canvas_id:
+        return
+    for mapping in (obj.get('sources'), obj.get('sources_sha256'),
+                    submission.get('sources')):
+        if isinstance(mapping, dict):
+            for nid, val in mapping.items():
+                sha = val.get('sha256') if isinstance(val, dict) else val
+                if isinstance(nid, str) and isinstance(sha, str) and len(sha) == 64:
+                    out.setdefault(sha, nid)
+    for mapping in (obj.get('uploaded_sources'), obj.get('source_nodes')):
+        if isinstance(mapping, dict):
+            for k, v in mapping.items():
+                if isinstance(k, str) and len(k) == 64 and isinstance(v, str):
+                    out.setdefault(k, v)
+                elif isinstance(v, str) and len(v) == 64 and isinstance(k, str):
+                    out.setdefault(v, k)
+    file_info = obj.get('file')
+    if isinstance(file_info, dict) and isinstance(file_info.get('sha256'), str) and len(file_info['sha256']) == 64:
+        nid = ((obj.get('image_result') or {}).get('node_id')
+               or submission.get('node_id') or obj.get('node_id'))
+        if isinstance(nid, str):
+            out.setdefault(file_info['sha256'], nid)
+    for val in obj.values():
+        if isinstance(val, dict):
+            _collect_receipt_sources(val, canvas_id, out, depth + 1)
 
 
-def _canvas_id(url):
-    parsed = urlsplit(url)
-    origin = f'{parsed.scheme}://{parsed.netloc}'
-    route = urlsplit(parsed.fragment)
-    values = parse_qs(route.query).get('canvasId', [])
-    if origin != REDFRAME_ORIGIN or route.path != '/workspace' or len(values) != 1:
-        raise ValueError('expected the exact registered Redframe workspace URL')
-    return _ident(values[0])
+def project_receipt_sources(project, canvas_id, receipt=None, *, require_canvas=False):
+    found = {}
+    if isinstance(receipt, dict):
+        _collect_receipt_sources(receipt, canvas_id, found)
+    for path in sorted(project.rglob('*.json')):
+        if any(part.startswith('.') for part in path.relative_to(project).parts):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            continue
+        _collect_receipt_sources(data, canvas_id, found, require_canvas=require_canvas)
+    return found
 
 
 def _one(nodes, node_id, kinds=_IMAGE_TYPES):
@@ -125,6 +157,31 @@ class RedframeImageUI:
         if not isinstance(title, str) or title.rstrip('/').rsplit('/', 1)[-1] != self.project_id:
             raise ImageUIError('target', 'native project title does not match registered project ID')
 
+    def read_canvas_title(self):
+        self.assert_target()
+        project = self._unique(self.page.get_by_label('项目名称', exact=True), 'project identity')
+        value = project.input_value(timeout=self.timeout)
+        return value if isinstance(value, str) else ''
+
+    def ensure_canvas_title(self, canvas_title):
+        normalized = parse_canvas_title(canvas_title)['canvas_title']
+        self.assert_target()
+        project = self._unique(self.page.get_by_label('项目名称', exact=True), 'project identity')
+        current = project.input_value(timeout=self.timeout)
+        if current == normalized:
+            return current
+        try:
+            project.click(timeout=self.timeout)
+            project.fill(normalized, timeout=self.timeout)
+            project.press('Enter', timeout=self.timeout)
+        except Exception as exc:
+            raise ImageUIError('canvas title', type(exc).__name__) from exc
+        self.assert_target()
+        updated = project.input_value(timeout=self.timeout)
+        if updated != normalized:
+            raise ImageUIError('canvas title', 'native project display name did not persist')
+        return updated
+
     @staticmethod
     def _unique(locator, operation):
         if locator.count() != 1:
@@ -187,21 +244,26 @@ class RedframeImageUI:
 
     def _wait_canvas(self, predicate, operation, *, timeout=10):
         deadline = time.monotonic() + timeout
+        last_read = 'no observation'
+        delay = 0.2
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ImageUIError(operation, 'persisted result unknown', mutation_unknown=True)
+                raise ImageUIError(operation, f'persisted result unknown ({last_read})', mutation_unknown=True)
             try:
                 graph = self.workspace.read_canvas(budget_ms=min(self.workspace.read_budget, max(1, int(remaining * 1000))))
             except RedframeWorkspaceError as exc:
                 attempt = exc.attempts[-1]
+                last_read = f"canvas read {attempt['error']}, status={attempt.get('status')}"
                 if attempt['error'] != 'budget' and not _retryable(attempt):
                     raise
             else:
+                last_read = 'canvas readable, expected state absent'
                 result = predicate(graph)
                 if result is not None:
                     return result
-            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            delay = min(2, delay * 2)
 
     def find_new_nodes(self, previous_ids, *, generation):
         """Read-only recovery for an interrupted creation/upload; never create again."""
@@ -314,7 +376,10 @@ class RedframeImageUI:
                 raise ImageUIError('face certification', 'original output changed', node_id=node_id)
             if sha256 is None:
                 sha256 = actual.get('sha256')
-        if not _SHA.fullmatch(sha256 or '') or actual.get('status') != 200 or actual.get('sha256') != sha256:
+        if actual.get('status') != 200 or not _SHA.fullmatch(actual.get('sha256') or ''):
+            raise ImageUIError('face certification', f"source digest unavailable (status={actual.get('status')}, "
+                               f"error={actual.get('error')}); query original card", node_id=node_id)
+        if not _SHA.fullmatch(sha256 or '') or actual['sha256'] != sha256:
             raise ImageUIError('face certification', 'source bytes differ', node_id=node_id)
 
         def verified(current):
@@ -620,6 +685,7 @@ def image_browser_session(task_browser, *, project_id, canvas_url, action_timeou
         try:
             page.set_viewport_size({'width': 3000, 'height': 2200})
             ui = RedframeImageUI(page, project_id, canvas_url, action_timeout_ms=action_timeout_ms)
+            block_media_preloads(page)
             page.goto(canvas_url, wait_until='domcontentloaded', timeout=30_000)
             ui.assert_target()
             yield ui

@@ -647,6 +647,29 @@ def register_workspace_artifact(project_root: Path, artifact: dict[str, Any]) ->
     return entry
 
 
+@project_locked
+def upsert_package_candidate(project_root, artifact):
+    """Refresh an ordinary, unreviewed director/video draft without deleting its entry."""
+    manifest = load_manifest(project_root)
+    existing = next((row for row in manifest["artifacts"] if row["artifact_id"] == artifact["artifact_id"]), None)
+    if existing is None:
+        existing = append_workspace_candidate(project_root, manifest, artifact)
+    else:
+        identity = ("logical_id", "type", "path_or_url", "revision")
+        if (existing.get("status") != "candidate" or existing.get("user_approved") is not False
+                or any(k in existing for k in ("agent_acceptance", "revision_managed", "confirmation_ref",
+                                               "revision_requested", "review_markdown", "reading_copy"))
+                or existing.get("review_status") not in (None, "unreviewed")
+                or any(existing.get(k) != artifact[k] for k in identity)):
+            raise ValueError(f"产物已存在且不是同路径未审候选，不可原地刷新：{artifact['artifact_id']}")
+        from .revision_store import candidate_test_context
+        if existing.get("candidate_test") != (candidate_test_context(project_root) or {}).get("run_id"):
+            raise ValueError("隔离试验候选仅能在原试验中刷新")
+        existing.update(checksum=artifact["checksum"], depends_on=artifact["depends_on"])
+    save_manifest(project_root, manifest)
+    return existing
+
+
 def pending_narrative_candidate(manifest, artifact_id):
     entries = [entry for entry in manifest["artifacts"] if entry.get("logical_id") == "narrative.package"]
     if any(entry["status"] in {"current", "stale"} for entry in entries):

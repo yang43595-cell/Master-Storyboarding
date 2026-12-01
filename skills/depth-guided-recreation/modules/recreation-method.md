@@ -42,7 +42,7 @@
 
 ## 分段交接
 
-协调方运行普通 handoff。复刻 Skill 在项目的 `01_原始资料/复刻分段.json` 写一份输入清单。顶层填已采用编导的 narrative_id、narrative_sha256、fps、first_frame、end_frame、references 与有序 segments。帧界均左闭右开。references 以正文引用名索引，逐项写项目相对 path、sha256、role；产品动作视频另写实际帧数 frame_count。深度参考的 frame_count 与 source_start_frame 按转换输入覆盖的原片窗登记。人物、地点、物件用本项目当前确认的准确用途和版本，产品外观可取真实实物资料。
+协调方运行普通 handoff。复刻 Skill 在项目的 `01_原始资料/复刻分段.json` 写一份输入清单。**1:1 深度复刻仍以原片帧切点、构图和走位证据为准，编导正文中的画面感与镜头动势意图描述不替代原片帧证据。** 顶层填已采用编导的 narrative_id、narrative_sha256、fps、first_frame、end_frame、references 与有序 segments。帧界均左闭右开。references 以正文引用名索引，逐项写项目相对 path、sha256、role；产品动作视频另写实际帧数 frame_count。深度参考的 frame_count 与 source_start_frame 按转换输入覆盖的原片窗登记。人物、地点、物件用本项目当前确认的准确用途和版本，产品外观可取真实实物资料。
 
 新分段将该镜实际出画的人物和场景 AST 编号列入 `visible_asset_ids`。同一剧情段拆多镜时逐镜填写，画外发声的人物不列入。按当前有效资产决定，只把须有独立图的对象绑定到已确认外观；每项引用用 `asset_id`、`output_id`、文件路径和字节摘要定位具体造型。旧计划的确认母版可按准确路径和字节沿用。
 

@@ -1127,11 +1127,16 @@ def require_final_images(root: Path, requests: list[str]) -> tuple[bool, list[st
 
 def resolve_final_images(root: Path, requests: list[str], *, file_digest=None) -> dict[str, dict]:
     """Resolve explicit AST@OUTPUT bindings for delivery through the ordinary gate."""
+    return resolve_confirmed_images(root, requests, final=True, file_digest=file_digest)
+
+
+def resolve_confirmed_images(root: Path, requests: list[str], *, final=False, file_digest=None) -> dict[str, dict]:
+    """Allow confirmed intermediate head and wardrobe images as generation sources."""
     if any(not re.fullmatch(r"[^@]+@[^@]+", request) for request in requests):
         raise ValueError("正式素材必须指定准确 AST@输出")
     if not requests:
         return {}
-    selected, problems = _required_images(root, requests, final=True, file_digest=file_digest)
+    selected, problems = _required_images(root, requests, final=final, file_digest=file_digest)
     if problems:
         raise ValueError("；".join(problems))
     for request, output in selected.items():

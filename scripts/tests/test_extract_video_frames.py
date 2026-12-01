@@ -178,3 +178,18 @@ def test_subtitle_changes_keep_the_first_locator_across_batches_and_blank_frames
         ("batch-0002/0003.jpg", 2, ["到机场了"]),
         ("batch-0002/0004.jpg", 2.5, ["给你", "礼物"]),
     ]
+
+
+def test_meowload_probe_uses_version_of_selected_ffmpeg(tmp_path, monkeypatch):
+    import scripts.extract_video_frames as frames
+
+    base = tmp_path / 'com.meowload.desktop/tools'
+    binary = base / 'ffmpeg/8.0/ffmpeg'
+    probe = base / 'ffprobe/8.0/ffprobe'
+    probe.parent.mkdir(parents=True)
+    probe.touch()
+    monkeypatch.setattr(frames.sys, 'platform', 'darwin')
+    monkeypatch.setattr(frames.shutil, 'which', lambda name: str(binary) if name == 'ffmpeg' else None)
+    assert frames.media_tool('ffprobe') == str(probe)
+    probe.unlink()
+    assert frames.media_tool('ffprobe') == 'ffprobe'

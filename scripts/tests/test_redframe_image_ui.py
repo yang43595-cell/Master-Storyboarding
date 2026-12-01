@@ -500,3 +500,61 @@ def test_supplemental_image_finishes_on_its_own_card(tmp_path, monkeypatch):
         ui.finish_asset_image(tmp_path, receipt, lambda: None, output_kind='大头照')
     assert not requires_face_certification({'category': 'CHARACTER'}, '服装')
     assert not requires_face_certification({'category': 'LOCATION'}, '环境')
+
+
+def test_face_digest_timeout_preserves_unknown_without_certification_click():
+    ui, page, ws = adapter()
+    ws.digest_image_outputs = lambda _: [{'status': 200, 'error': 'budget'}]
+    with pytest.raises(ImageUIError, match='source digest unavailable.*budget'):
+        ui.ensure_face_certification('source', SOURCE_HASH, {}, lambda: pytest.fail('unexpected save'))
+    assert page.clicks == []
+
+
+def test_image_session_blocks_media_before_navigation_and_preserves_file_fetches():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    page = Page()
+    routes = []
+    page.route = lambda pattern, callback: routes.append(callback)
+    goto = page.goto
+
+    def navigate(*args, **kwargs):
+        assert routes
+        goto(*args, **kwargs)
+
+    page.goto = navigate
+    with image_browser_session(lambda **_: nullcontext(SimpleNamespace(new_page=lambda: page)),
+                               project_id='project', canvas_url=URL):
+        for method, kind, expected in [('GET', 'media', 'abort'), ('GET', 'fetch', 'pass'), ('PUT', 'fetch', 'pass')]:
+            events = []
+            req = SimpleNamespace(method=method, resource_type=kind, url=URL + '/api/workspaces/files/read')
+            routes[0](SimpleNamespace(request=req, abort=lambda: events.append('abort'),
+                                      continue_=lambda: events.append('pass')))
+            assert events == [expected]
+
+
+def test_image_readiness_requires_mounted_decoded_images_and_visible_spinner_to_clear():
+    import subprocess
+    from types import SimpleNamespace
+    from scripts.core.redframe_draft_ui import wait_for_images_loaded
+
+    def run_predicate(expression, *, arg, timeout):
+        assert arg == ['image']
+        program = """
+        let images = [], spinners = [];
+        const node = {dataset:{id:'image'}, querySelectorAll: s => s === 'img' ? images : spinners};
+        global.document = {querySelectorAll: () => [node]};
+        global.getComputedStyle = el => ({visibility:'visible'});
+        const ready = """ + expression + """;
+        if (ready(['image'])) process.exit(1);
+        images = [{complete:false, naturalWidth:0}];
+        if (ready(['image'])) process.exit(2);
+        images = [{complete:true, naturalWidth:40}];
+        spinners = [{getClientRects:() => [1]}];
+        if (ready(['image'])) process.exit(3);
+        spinners = [{getClientRects:() => []}];
+        if (!ready(['image'])) process.exit(4);
+        """
+        subprocess.run(['node', '-e', program], check=True)
+
+    wait_for_images_loaded(SimpleNamespace(wait_for_function=run_predicate, wait_for_timeout=lambda _: None), {'image'})

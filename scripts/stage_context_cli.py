@@ -12,11 +12,25 @@ from urllib.parse import parse_qs, urlsplit
 if __package__:
     from .core import stage_context as context
     from .core.io import project_lock, write_json
+    from .core.project_kickoff import (
+        CANVAS_COMPLETION_STATUSES,
+        check_supplement_generation_readiness,
+        default_product_category,
+        format_canvas_title,
+        parse_canvas_title,
+    )
     from .core.production_handoff import _asset_readiness
     from .core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 else:
     from core import stage_context as context
     from core.io import project_lock, write_json
+    from core.project_kickoff import (
+        CANVAS_COMPLETION_STATUSES,
+        check_supplement_generation_readiness,
+        default_product_category,
+        format_canvas_title,
+        parse_canvas_title,
+    )
     from core.production_handoff import _asset_readiness
     from core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 
@@ -35,10 +49,14 @@ def parser() -> argparse.ArgumentParser:
     doc_cmd = commands.add_parser("doctor", help="一键全链路体检：账实差异、Schema兼容、资产就绪、画布配置与可执行修复命令")
     doc_cmd.add_argument("--project", required=True)
 
-    canvas_cmd = commands.add_parser("set-canvas", help="登记或补齐项目红帧画布地址与模型规格")
+    canvas_cmd = commands.add_parser("set-canvas", help="登记或更新项目红帧画布地址、三段画布标题与模型规格")
     canvas_cmd.add_argument("--project", required=True)
-    canvas_cmd.add_argument("--target-url", required=True)
+    canvas_cmd.add_argument("--target-url", help="画布完整 URL；已登记画布仅更新标题或完成状态时可省略")
     canvas_cmd.add_argument("--target-project-id")
+    canvas_cmd.add_argument("--canvas-title", help="三段画布标题：完成状况（进行中/定稿）/内容概括/品类，如 进行中/都在看我/碳酸")
+    canvas_cmd.add_argument("--completion-status", choices=CANVAS_COMPLETION_STATUSES, help="画布完成状况：进行中 或 定稿")
+    canvas_cmd.add_argument("--content-summary", help="拆解视频后根据视频内容开头提炼的内容概括，如 都在看我")
+    canvas_cmd.add_argument("--category", help="产品品类简称，如 碳酸（造物者温泉酸面膜默认自动填 碳酸）")
     canvas_cmd.add_argument("--platform")
     canvas_cmd.add_argument("--model")
     canvas_cmd.add_argument("--aspect-ratio")
@@ -130,6 +148,48 @@ def _extract_project_id(url: str) -> str | None:
     return None
 
 
+def _resolve_requested_canvas_title(args: argparse.Namespace, old_canvas: dict, product: dict | None) -> str | None:
+    explicit = args.canvas_title.strip() if args.canvas_title is not None else None
+    has_parts = any(v is not None for v in (args.completion_status, args.content_summary, args.category))
+    if explicit is not None:
+        try:
+            parsed = parse_canvas_title(explicit)
+        except ValueError as exc:
+            raise context.StageContextError(str(exc)) from exc
+        if (args.completion_status and args.completion_status != parsed["completion_status"]) or (
+            args.content_summary and args.content_summary.strip() != parsed["content_summary"]
+        ) or (args.category and args.category.strip() != parsed["category"]):
+            raise context.StageContextError("--canvas-title 与分项参数（--completion-status/--content-summary/--category）不一致")
+        return parsed["canvas_title"]
+    if not has_parts:
+        return old_canvas.get("canvas_title")
+    prior = {}
+    if old_canvas.get("canvas_title"):
+        try:
+            prior = parse_canvas_title(old_canvas["canvas_title"])
+        except ValueError:
+            prior = {}
+    status_val = args.completion_status or prior.get("completion_status") or old_canvas.get("completion_status") or "进行中"
+    summary_val = (
+        args.content_summary.strip()
+        if args.content_summary is not None
+        else (prior.get("content_summary") or old_canvas.get("content_summary"))
+    )
+    cat_val = (
+        args.category.strip()
+        if args.category is not None
+        else (prior.get("category") or old_canvas.get("category") or default_product_category(product))
+    )
+    if not summary_val:
+        raise context.StageContextError("设置画布标题须提供 --canvas-title 或 --content-summary（根据视频开头内容提炼）")
+    if not cat_val:
+        raise context.StageContextError("设置画布标题须提供品类（--category，或先在 kickoff 选定支持默认品类的商品）")
+    try:
+        return format_canvas_title(completion_status=status_val, content_summary=summary_val, category=cat_val)
+    except ValueError as exc:
+        raise context.StageContextError(str(exc)) from exc
+
+
 def cmd_set_canvas(args: argparse.Namespace) -> dict:
     project = Path(args.project).expanduser().resolve(strict=True)
     context.require_production(project)
@@ -138,23 +198,34 @@ def cmd_set_canvas(args: argparse.Namespace) -> dict:
         req = context._read_json(req_path, default={}) or {}
         kickoff = dict(req.get("kickoff") or {})
         old_canvas = dict(kickoff.get("canvas") or {})
-        url = args.target_url.strip()
-        pid = args.target_project_id or _extract_project_id(url)
+        url = args.target_url.strip() if args.target_url is not None else (old_canvas.get("target_url") or "")
+        if not url and old_canvas.get("create_new") is not True:
+            raise context.StageContextError("请提供 --target-url，或先在已有画布配置上更新画布标题")
+        pid = args.target_project_id or (_extract_project_id(url) if url else None)
         if not pid and old_canvas.get("target_url") == url:
             pid = old_canvas.get("target_project_id")
-        if not pid:
+        if url and not pid:
             raise context.StageContextError("请提供画布实际工作区的 --target-project-id；canvasId 不能定位工作区")
-        kickoff["canvas"] = {
-            **old_canvas,
+        canvas_title = _resolve_requested_canvas_title(args, old_canvas, kickoff.get("product"))
+        next_canvas = {
+            **{k: v for k, v in old_canvas.items() if k not in ("completion_status", "content_summary", "category")},
             "platform": args.platform if args.platform is not None else old_canvas.get("platform", "redframe"),
-            "target_url": args.target_url.strip(),
-            "target_project_id": pid,
             "model": args.model if args.model is not None else old_canvas.get("model", "Seedance 2.5"),
             "aspect_ratio": args.aspect_ratio if args.aspect_ratio is not None else old_canvas.get("aspect_ratio", "9:16"),
             "resolution": args.resolution if args.resolution is not None else old_canvas.get("resolution", "480p"),
         }
+        if url:
+            next_canvas["target_url"] = url
+        if pid:
+            next_canvas["target_project_id"] = pid
+        if canvas_title is not None:
+            next_canvas["canvas_title"] = canvas_title
+        kickoff["canvas"] = next_canvas
         if kickoff.get("decision_ref") and kickoff.get("product"):
-            kickoff = context.validate_kickoff(kickoff)
+            try:
+                kickoff = context.validate_kickoff(kickoff)
+            except ValueError as exc:
+                raise context.StageContextError(str(exc)) from exc
         req["kickoff"] = kickoff
         write_json(req_path, req)
     return {"ok": True, "path": str(req_path), "canvas": kickoff["canvas"]}
@@ -172,12 +243,29 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
     workflow = context.production_workflow(kickoff) if isinstance(kickoff, dict) else "unknown"
     canvas = (kickoff or {}).get("canvas") if isinstance(kickoff, dict) else None
     canvas_ok = bool(isinstance(canvas, dict) and (canvas.get("target_url") or canvas.get("create_new") is True))
+    canvas_title = canvas.get("canvas_title") if isinstance(canvas, dict) else None
+    canvas_title_ok = False
+    if isinstance(canvas_title, str) and canvas_title.strip():
+        try:
+            parse_canvas_title(canvas_title)
+            canvas_title_ok = True
+        except ValueError:
+            canvas_title_ok = False
 
     fixes: list[str] = []
     if kickoff_err:
         fixes.append(f"修复开工配置错误（{kickoff_err}）：检查 00_项目管理/project_request.json")
     elif not canvas_ok:
-        fixes.append(f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' --target-url '<红帧画布URL>' --target-project-id '<工作区项目ID>'")
+        fixes.append(
+            f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' "
+            "--target-url '<红帧画布URL>' --target-project-id '<工作区项目ID>' --canvas-title '进行中/<视频开头内容概括>/<品类>'"
+        )
+    elif isinstance(canvas, dict) and canvas.get("platform") == "redframe" and not canvas_title_ok:
+        cat_hint = default_product_category((kickoff or {}).get("product")) or "<品类>"
+        fixes.append(
+            f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' "
+            f"--canvas-title '进行中/<视频开头内容概括>/{cat_hint}'"
+        )
 
     cur_by_lid = {a["logical_id"]: a for a in (st.get("artifacts") or []) if a.get("status") == "current" and a.get("exists")}
     asset_diag: dict = {"ready_count": 0, "waiting_assets": {}, "working_set_overrides": []}
@@ -236,6 +324,9 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
         **st,
         "workflow": workflow,
         "canvas_configured": canvas_ok,
+        "canvas_title": canvas_title,
+        "canvas_title_configured": canvas_title_ok,
+        "supplement_generation": check_supplement_generation_readiness(kickoff),
         "asset_diagnostics": asset_diag,
         "storyboard_diagnostics": storyboard_diag,
         "recreation_files": recreation_files if (workflow == "depth-guided-recreation" or any(recreation_files.values())) else None,

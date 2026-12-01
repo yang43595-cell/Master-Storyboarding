@@ -3,8 +3,10 @@
 import json
 import math
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
+from .redframe_workspace import _canvas_id, _ident
 from .product_reference_pack import product_catalog, resolve_product_pack, validate_selection
 
 
@@ -18,6 +20,8 @@ RECREATION_METHOD = f"skills/{RECREATION_WORKFLOW}/modules/recreation-method.md"
 PRODUCT_MODES = {"none", "retain", "replace", "insert"}
 IMAGE_PROVIDERS = {"imagegen", "dreamina", "chatgpt", "redframe"}
 IMAGE_SCOPES = ("required_asset_outputs", "required_assets_and_supplements")
+CANVAS_COMPLETION_STATUSES = ("进行中", "定稿")
+CANVAS_TITLE_METADATA_KEYS = frozenset({"canvas_title", "completion_status", "content_summary", "category"})
 
 _CREATOR_MASK_ID = "creator-polishing-mask-2"
 _CREATOR_MASK_NAMES = {
@@ -26,6 +30,109 @@ _CREATOR_MASK_NAMES = {
     "造物者温泉酸抛光面膜2.0",
     "造物者温泉酸抛光面膜 2.0",
 }
+_DEFAULT_PRODUCT_CATEGORIES = {
+    _CREATOR_MASK_ID: "碳酸",
+}
+
+
+def normalize_redframe_image_model(raw_model: Any) -> tuple[str, str]:
+    value = raw_model.strip() if isinstance(raw_model, str) else ""
+    if value.startswith("["):
+        try:
+            value = json.dumps(json.loads(value), separators=(",", ":"))
+        except ValueError:
+            pass
+    for label, version, aliases in (
+        ("Doubao Seedream 5.5", "5-5-261028", ("Seedream 5.5",)),
+        ("Doubao Seedream 5.0 Pro", "5-0-pro-260428", ("Seedream 5.0 Pro", "Seedream 5.0")),
+    ):
+        code = f'["volcengineArkVideo","doubao-seedream-{version}"]'
+        if value in (label, code, *aliases):
+            return label, code
+    raise ValueError(f"不支持的生图模型：{raw_model}")
+
+
+def check_supplement_generation_readiness(kickoff: dict | None) -> dict[str, Any]:
+    kickoff = kickoff or {}
+    canvas = kickoff["canvas"] if isinstance(kickoff.get("canvas"), dict) else {}
+    grant = kickoff["image_generation"] if isinstance(kickoff.get("image_generation"), dict) else {}
+    blocked = []
+    if canvas.get("platform") != "redframe":
+        blocked.append("canvas.platform")
+    for key, validate in (("target_url", _canvas_id), ("target_project_id", _ident), ("canvas_title", parse_canvas_title)):
+        try:
+            validate(canvas.get(key) or "")
+        except (ValueError, TypeError, AttributeError):
+            blocked.append(f"canvas.{key}")
+    for key, expected in (("provider", "redframe"), ("scope", "required_assets_and_supplements"),
+                          ("fee_scope", "existing_quota")):
+        if grant.get(key) != expected:
+            blocked.append(f"image_generation.{key}")
+    if grant.get("reference_upload_authorized") is not True:
+        blocked.append("image_generation.reference_upload_authorized")
+    if not _text(grant.get("authorization_ref")):
+        blocked.append("image_generation.authorization_ref")
+    try:
+        canonical, _ = normalize_redframe_image_model(grant.get("model"))
+    except ValueError:
+        canonical = None
+        blocked.append("image_generation.model")
+    return {"ready": not blocked, "provider": grant.get("provider"), "canonical_model": canonical,
+            "scope": grant.get("scope"), "missing_or_blocked": blocked,
+            "fix_hint": "按项目已获授权的范围，用 set-canvas 或 kickoff 核对并补齐所列字段。" if blocked else ""}
+
+
+def default_product_category(product):
+    if not isinstance(product, dict):
+        return None
+    if _text(product.get("category")):
+        return product["category"].strip()
+    if product.get("mode") == "none":
+        return "无产品"
+    raw_id = product.get("product_id")
+    if isinstance(raw_id, str):
+        norm_id = _CREATOR_MASK_ID if raw_id.strip() in _CREATOR_MASK_NAMES else raw_id.strip()
+        if norm_id in _DEFAULT_PRODUCT_CATEGORIES:
+            return _DEFAULT_PRODUCT_CATEGORIES[norm_id]
+    return None
+
+
+def parse_canvas_title(title):
+    msg = '画布标题须采用“完成状况（进行中/定稿）/内容概括/品类”三段格式（如“进行中/都在看我/碳酸”或“定稿/都在看我/碳酸”）'
+    if not isinstance(title, str) or not title.strip() or "\r" in title or "\n" in title:
+        raise ValueError(msg)
+    raw_parts = title.strip().split("/")
+    if len(raw_parts) != 3:
+        raise ValueError(msg)
+    parts = [part.strip() for part in raw_parts]
+    if not all(parts) or parts[0] not in CANVAS_COMPLETION_STATUSES:
+        raise ValueError(msg)
+    return {
+        "completion_status": parts[0],
+        "content_summary": parts[1],
+        "category": parts[2],
+        "canvas_title": f"{parts[0]}/{parts[1]}/{parts[2]}",
+    }
+
+
+def format_canvas_title(*, completion_status="进行中", content_summary, category):
+    for part in (completion_status, content_summary, category):
+        if not isinstance(part, str) or not part.strip() or "/" in part or "\r" in part or "\n" in part:
+            raise ValueError(
+                '画布标题各段不能为空且不能含“/”或换行，须采用“完成状况（进行中/定稿）/内容概括/品类”格式（如“进行中/都在看我/碳酸”）'
+            )
+    return parse_canvas_title(f"{completion_status.strip()}/{content_summary.strip()}/{category.strip()}")["canvas_title"]
+
+
+def require_canvas_title(canvas):
+    raw = (canvas or {}).get("canvas_title") if isinstance(canvas, dict) else None
+    if not _text(raw):
+        raise ValueError(
+            '缺少红帧画布标题（kickoff.canvas.canvas_title）：拆解视频后须根据视频内容开头定下标题，'
+            '格式为“完成状况（进行中/定稿）/内容概括/品类”（如“进行中/都在看我/碳酸”或“定稿/都在看我/碳酸”）；'
+            '请先运行 stage_context_cli.py set-canvas --project "<项目>" --canvas-title "进行中/<内容概括>/<品类>"'
+        )
+    return parse_canvas_title(raw)["canvas_title"]
 
 
 def _normalize_product_id(record):
@@ -158,10 +265,37 @@ def validate_kickoff(kickoff, *, for_registration=False):
             raise ValueError("须登记准确画布地址或明确新建")
         if canvas["platform"] == "xiaoyunque" and canvas["resolution"].lower() != "480p":
             raise ValueError("小云雀画布须采用 480p")
+        if for_registration and canvas.get("canvas_title") is None and _text(canvas.get("content_summary")):
+            cat = canvas.get("category") or default_product_category(product)
+            if not _text(cat):
+                raise ValueError("根据开头内容自动拼装画布标题时须提供品类（canvas.category）")
+            status = canvas.get("completion_status") or "进行中"
+            canvas = {
+                **canvas,
+                "canvas_title": format_canvas_title(
+                    completion_status=status,
+                    content_summary=canvas["content_summary"],
+                    category=cat,
+                ),
+            }
+            kickoff = {**kickoff, "canvas": canvas}
+        if canvas.get("canvas_title") is not None:
+            parsed_title = parse_canvas_title(canvas["canvas_title"])
+            for sub_key in ("completion_status", "content_summary", "category"):
+                if canvas.get(sub_key) is not None and (
+                    not _text(canvas.get(sub_key)) or canvas[sub_key].strip() != parsed_title[sub_key]
+                ):
+                    raise ValueError(f"canvas.{sub_key} 与 canvas.canvas_title 不一致")
+            if for_registration:
+                canvas = {**canvas, "canvas_title": parsed_title["canvas_title"]}
+                kickoff = {**kickoff, "canvas": canvas}
     generation = kickoff.get("image_generation")
     if generation is not None:
         if not isinstance(generation, dict):
             raise ValueError("生图授权须为 JSON 对象")
+        if for_registration and generation.get("provider") == "redframe" and not {"outputs", "scope"} & generation.keys():
+            generation = {**generation, "scope": "required_assets_and_supplements"}
+            kickoff["image_generation"] = generation
         outputs = generation.get("outputs")
         if "outputs" in generation:
             scope_valid = ("scope" not in generation and isinstance(outputs, dict) and bool(outputs)
@@ -248,6 +382,17 @@ def kickoff_project(project, answers=None):
             "provider（redframe/imagegen/dreamina/chatgpt）、model、scope（required_asset_outputs 或 "
             "required_assets_and_supplements）、authorization_ref（用户原话位置）、"
             "reference_upload_authorized: true、fee_scope: existing_quota")
+    if (
+        kickoff
+        and isinstance(kickoff.get("canvas"), dict)
+        and kickoff["canvas"].get("platform") == "redframe"
+        and not kickoff["canvas"].get("canvas_title")
+    ):
+        result["canvas_title_missing"] = (
+            "红帧画布尚未登记标题（canvas.canvas_title）：拆解视频后须根据视频内容开头定下标题，"
+            "格式为“完成状况（进行中/定稿）/内容概括/品类”（如“进行中/都在看我/碳酸”），"
+            "写入画布前请用 stage_context_cli.py set-canvas --canvas-title 补齐"
+        )
     if kickoff and (pack := resolve_product_pack(kickoff["product"])):
         compact_refs = [
             {key: item[key] for key in ("id", "path", "role", "usages", "coverage", "action_key") if key in item}

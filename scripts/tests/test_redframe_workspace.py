@@ -308,3 +308,12 @@ def test_local_draft_patch_preserves_cards_and_concurrent_unrelated_edits(monkey
     with pytest.raises(ValueError, match="素材卡"):
         apply()
     assert len(saves) == 1
+
+
+def test_write_conflict_keeps_phase_and_never_retries_stale_graph():
+    graph = {'toonflowCanvas': True, 'nodes': [], 'edges': []}
+    page = PageReplies({'results': [{'status': 409, 'error': 'http', 'phase': 'write'}]})
+    with pytest.raises(RedframeWorkspaceError, match='409.*原节点') as exc:
+        RedframeWorkspace(page, 'project').write_canvas(graph, graph)
+    assert exc.value.status == 409 and exc.value.phase == 'write'
+    assert len(page.calls) == 1

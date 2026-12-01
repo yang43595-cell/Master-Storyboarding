@@ -44,6 +44,17 @@ def test_single_revision_preview_uses_approved_source_only(tmp_path, monkeypatch
         revision.main(args)
 
 
+def test_revision_grant_accepts_short_55_name_and_rejects_50(tmp_path, monkeypatch):
+    args = inputs(tmp_path, monkeypatch, storyboard=True)
+    kickoff = revision.load_kickoff(tmp_path)
+    monkeypatch.setattr(revision, 'load_kickoff', lambda _: kickoff)
+    kickoff['image_generation']['model'] = 'Seedream 5.5'
+    assert revision.main(args)['submits'] == 0
+    kickoff['image_generation']['model'] = 'Seedream 5.0 Pro'
+    with pytest.raises(ValueError, match='沿用已实测的 Seedream 5.5'):
+        revision.main(args)
+
+
 def test_gate_blocks_before_canvas_and_query_resumes_without_resubmission(tmp_path, monkeypatch):
     args = inputs(tmp_path, monkeypatch, storyboard=True) + ['--apply', '--actor-id', 'editor', '--task-id', 'rev']
     calls = []
@@ -184,13 +195,14 @@ def test_create_preflight_resolves_models_and_checks_grant(tmp_path, monkeypatch
     })
     kickoff = dict(
         canvas=dict(platform='redframe', target_url='https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=c1',
-                    target_project_id='project1', aspect_ratio='9:16'),
+                    target_project_id='project1', aspect_ratio='9:16', canvas_title='进行中/测试开场/碳酸'),
         image_generation=dict(provider='redframe', model=model_name, scope='required_assets_and_supplements'),
     )
     monkeypatch.setattr(revision, 'load_kickoff', lambda _: kickoff)
     res = revision.main(['create', '--project', str(tmp_path), '--request', '制作请求.json', '--receipt', '回执.json'])
     assert res == {
         'ok': True, 'mode': 'preflight', 'target': 'SUP-01', 'output_path': '04_资产/新补图.png',
+        'canvas_title': '进行中/测试开场/碳酸',
         'source_count': 1, 'settings': {'model': expected_code, 'ratio': '9:16', 'size': '2K', 'count': 1},
     }
     assert not (tmp_path / '回执.json').exists()
@@ -251,7 +263,7 @@ def test_create_apply_fits_viewport_reuses_hashed_source_and_downloads_output(tm
     })
     monkeypatch.setattr(revision, 'load_kickoff', lambda _: dict(
         canvas=dict(platform='redframe', target_url='https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=c1',
-                    target_project_id='project1', aspect_ratio='9:16'),
+                    target_project_id='project1', aspect_ratio='9:16', canvas_title='进行中/测试开场/碳酸'),
         image_generation=dict(provider='redframe', model='Doubao Seedream 5.0 Pro', scope='required_asset_outputs'),
     ))
     buf = BytesIO()
@@ -283,6 +295,7 @@ def test_create_apply_fits_viewport_reuses_hashed_source_and_downloads_output(tm
         page=SimpleNamespace(viewport_size={'width': 3000, 'height': 2200}, evaluate=evaluate, reload=lambda **_: None),
         workspace=SimpleNamespace(directory='project1', read_canvas=lambda: {'nodes': nodes}),
         fit_view=lambda: fit_calls.append('fit'),
+        ensure_canvas_title=lambda title: title,
         upload_source=upload_source,
         rename=lambda nid, label: renames.append((nid, label)),
         ensure_asset_card=lambda p, ast, kind, nid, sha, r, s: ensured.append((ast, kind, nid, sha)),

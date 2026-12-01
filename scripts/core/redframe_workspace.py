@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 import json
 import re
 import time
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 REDFRAME_ORIGIN = "https://redframe-ai.xmpaohong.com:28888"
@@ -133,6 +133,42 @@ _WORKSPACE_REQUESTS = """async ({origin, directory, operation, payload, timeout,
 }"""
 
 
+def _ident(value):
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise ValueError('expected an exact native node/canvas ID')
+    return value
+
+
+def _canvas_id(url):
+    parsed = urlsplit(url)
+    origin = f'{parsed.scheme}://{parsed.netloc}'
+    route = urlsplit(parsed.fragment)
+    values = parse_qs(route.query).get('canvasId', [])
+    if origin != REDFRAME_ORIGIN or route.path != '/workspace' or len(values) != 1:
+        raise ValueError('expected the exact registered Redframe workspace URL')
+    return _ident(values[0])
+
+
+def block_media_preloads(page):
+    """Suppress HTML media preloads while keeping workspace API reads and uploads available."""
+    if getattr(page, '_redframe_media_preloads_blocked', False):
+        return
+
+    def handle(route):
+        req = route.request
+        if req.method == 'GET' and req.resource_type == 'media':
+            route.abort()
+        else:
+            route.continue_()
+
+    if hasattr(page, 'route'):
+        page.route('**/*', handle)
+        try:
+            page._redframe_media_preloads_blocked = True
+        except Exception:
+            pass
+
+
 class RedframeWorkspaceError(RuntimeError):
     def __init__(self, operation, attempts):
         self.attempts = attempts
@@ -140,7 +176,10 @@ class RedframeWorkspaceError(RuntimeError):
         self.status = last['status']
         self.phase = last.get('phase')
         stage = f' at {self.phase}' if self.phase else ''
-        super().__init__(f"{operation} failed{stage} ({last['error']}, status={self.status})")
+        hint = ''
+        if operation == 'canvas save' and (self.status == 409 or last['error'] == 'canvas_changed'):
+            hint = '；画布基线冲突，请只读核对原节点、连线与最新版本后重新规划，勿重发旧快照'
+        super().__init__(f"{operation} failed{stage} ({last['error']}, status={self.status}){hint}")
 
 
 class NativeTag(HTMLParser):
@@ -196,7 +235,7 @@ class RedframeWorkspace:
         if not isinstance(project_id, str) or not _ID.fullmatch(project_id):
             raise ValueError('expected an exact Redframe project ID')
         if not 0 < request_timeout_ms <= read_budget_ms <= 60_000:
-            raise ValueError('invalid Redframe request or read budget')
+            raise ValueError('invalid Redframe request or read budget: require 0 < request_timeout_ms <= read_budget_ms <= 60000')
         self.page = page
         self.directory = f'/app/data/workspaces/{project_id}'
         self.timeout = request_timeout_ms
@@ -220,7 +259,7 @@ class RedframeWorkspace:
     def _read(self, operation, payload, slots=None, *, budget_ms=None):
         budget = self.read_budget if budget_ms is None else budget_ms
         if not isinstance(budget, int) or not 0 < budget <= self.read_budget:
-            raise ValueError("invalid Redframe read budget")
+            raise ValueError(f"invalid Redframe read budget: budget_ms must be an integer in 1..{self.read_budget}")
         deadline = time.monotonic() + budget / 1000
         count = len(slots) if slots is not None else 1
         if not count:
@@ -248,7 +287,7 @@ class RedframeWorkspace:
             raise RedframeWorkspaceError('canvas read', attempts)
         return graph
 
-    def read_video_submission(self, submission, *, budget_ms=None):
+    def read_video_submission(self, submission, *, budget_ms=None, include_result=False):
         """Find the task on the original video node in the existing page session."""
         if not isinstance(submission, dict):
             raise ValueError('须提供原提交记录')
@@ -280,6 +319,22 @@ class RedframeWorkspace:
             raise ValueError(f'视频节点身份不符：{node_id}')
         task = nodes[0]['data'].get('videoTask')
         observed = task.get('id') if isinstance(task, dict) else None
+        if include_result:
+            draft = nodes[0]['data'].get('draft') or {}
+            output = _video_output_path(nodes[0])
+            source_id = draft.get('sourceTaskId') if isinstance(draft, dict) else None
+            matches = bool(task_id and source_id == task_id)
+            # A short task can finish between polls. An empty first-submit baseline plus
+            # one dated result on that node can still bind the native source task.
+            if (task_id is None and submission.get('review_sha256') and previous_task_id is None
+                    and isinstance(source_id, str) and _ID.fullmatch(source_id)
+                    and type(draft.get('createdAt')) is int and draft['createdAt'] >= click_ms):
+                history = nodes[0]['data'].get('draftHistory') or {}
+                matches = isinstance(history, dict) and all(
+                    isinstance(item, dict) and item.get('sourceTaskId') == source_id for item in history.values())
+            if matches and observed in (None, source_id) and output and draft.get('path') == output:
+                return {'phase': 'output_observed', 'task_id': source_id, 'node_id': node_id,
+                        'video_output': {'url': output}}
         if not isinstance(observed, str) or not _ID.fullmatch(observed):
             return {**unknown, 'reason': 'task_missing'}
         if task_id is not None:

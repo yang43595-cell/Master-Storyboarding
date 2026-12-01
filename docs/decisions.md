@@ -28,6 +28,38 @@
 
 ## 已沉淀的决策
 
+### 同场景长戏跨段无缝衔接：少拆段减缝、六档景别差防跳切门禁与同场双人空间锚定图（2026-12-01）
+
+- **背景与原因**。30s 生成上限迫使长戏拆段。同机位中景硬接容易暴露两次生成的差异，人物板与空景母图也难以锁住双人比例与主光色温。
+- **决定与边界**。同场文戏优先 20–27s；规划器优选相差至少两档的景别、反应镜、空镜或换轴反打。已有包只报软告警；双人紧接戏按需共用一张空间光色补图。[视频分段](../skills/voiceover-to-video-script/SKILL.md)与[衔接参考](../skills/storyboard-director/references/reference-asset-contract.md#连续事件因时长拆段时的实际衔接参考)
+- **分镜到画布**。05 分镜用视频关的同一规划器预演拆段，按相邻两段完整镜号登记锚定图。`build-create-request` 解析独立头照、服装和场景参考，开工与红帧创建共用 Seedream 简称归一及补图授权诊断。06 的 `segment-source` 列出可挂载的已采用补图。写实人物源卡保留认证；纯场景道具状态图与无五官构图板自动免认证。临时项目回归覆盖单图创建离线预检、补图采用及两段写入后的正式校验。
+- **验证与依据**。以 50s 同场戏检查段数和实际切点，并覆盖强制跳切、共用补图与跨场免报。成片连续性仍需看相邻段剪接效果。[跨段回归测试](../scripts/tests/test_cross_segment_continuity.py)
+
+### 销冠睡岗真香运行审计与续跑修复（2026-12-01）
+
+- **运行证据**。本轮制作从主日志开头统计至 step 1869，逐个解析主日志返回的 44 个子会话。160 次定时调用中 150 次设为 180 秒，17 次遇到已有 `any` 定时器冲突。按定时任务 ID 匹配到 109 条通知，其后直接出现的 108 个模型回合读取 25,966,435 个缓存 Token。先前的 391 回合按关键词归组，误用用户事件名称，且累计数包含新输入和输出。69 次命令直接 tail 子日志，主对话单个模型回合上下文峰值 511,635。[协调入口](../AGENTS.md) 现按整批任务共用一个定时器、按工种延长间隔，限制研究回执并在阶段交接时压缩上下文。
+- **候选与修订**。原会话 `29ed8111` 的 step 129 已成功登记 VID-R03，首次采用被既有基线拦下；step 135 才在登记变更候选时撞 ID。[修订控制](../scripts/core/revision_control.py) 在持锁并验证变更案及清单头后允许接入原路径、同修订、同依赖、同字节的普通导演或视频候选。同一变更案重放完全相同的登记保留审核，改了字节重置审核。导演与视频共用[候选登记](../scripts/core/artifacts.py)，导演刷新不再先删清单行。编导仍走原阅读稿和确认合同，待确认的影响范围须引用实际决定。
+- **红帧与取材**。两个后台页面入口在导航前共用[历史媒体过滤](../scripts/core/redframe_workspace.py)，GET 媒体预载与附件 fetch 分别处理。截图等候准确图片卡挂载、解码和可见转圈消失。只读轮询对持续未落盘状态退避，409 保留原快照，人脸认证分别报告缺摘要和实际摘要不符。[单节点视频命令](../scripts/redframe_video_task.py) 在同一画布执行已审核节点的首次授权提交或续查，先记录点击意图，按节点、任务、输出路径核对回读。入口见[红帧操作](../skills/_shared/redframe-operations.md#视频提交结果未知时续查)。非整帧率取材及 macOS MeowLoad 分装的 ffprobe 已在本机以合成素材实测。
+- **验证范围**。覆盖预登记视频候选从开案到同 ID 重放、冲突或隔离候选拒绝、红帧路由顺序、摘要超时、409 单写、挂载状态以及提交中断后零重按。使用离线原生结构和模拟页面，未向定稿业务画布提交生成。当前执行环境无法监听回环端口，独立 Edge 编辑器测试启动时收到 SIGABRT；在本次修改前的 HEAD 源码归档复现相同两例失败。
+
+### 粗线稿构图故事板切镜解耦、免人脸认证、历史视频预加载防堵与成片五项工艺门禁（2026-12-01）
+
+- **背景与原因**。《都在看我/造物者温泉酸面膜》6 段全片红帧 `Seedance 2.5` 实测与三方 Agent 联合复盘暴露出两类工程阻塞与五类成片细节瑕疵：① 竖版 `2×2` 粗线稿故事板默认被当成写实人物补图置 `requires_face_certification=true`，在红帧触发白圆头线稿人脸认证卡死；且多轮迭代后画布累积 7+ 个历史 `.mp4` 节点，打开画布时浏览器并发 `GET` 预加载媒体流占满本地 HTTP/1.1 代理连接池，导致 `PUT /api/workspaces/files/write` 超时，缩略图懒加载转圈未结束即被截入全景验收图。② 故事板一度机械绑定“1 格 = 1 次切镜”或同镜画跳景别诱发乱切；同时成片挑刺发现写“泡沫薄膜”诱发半透明果冻贴片感、湿巾擦除镜切镜瞬间未锁起幅残余胶膜失去前后反差、跨段门扇/手提包/坐姿接缝跳切、内心 OS 写成“轻声自语”导致张嘴对口型穿帮，以及无对白默剧段被模型自动垫入拨弦配乐。
+- **决定与边界**。① **粗线稿故事板与切镜解耦**：在 [storyboard-director/SKILL.md](../skills/storyboard-director/SKILL.md)、[storyboard-planner/SKILL.md](../skills/storyboard-planner/SKILL.md) 与 [voiceover-to-video-script/SKILL.md](../skills/voiceover-to-video-script/SKILL.md) 确立纯白留空粗黑外轮廓故事板规范（不画五官/衣纹/毛刷细节、过肩偷拍锁三点一线透视）及“故事板格数 ≠ 镜头切镜数”（以 `03_导演` 镜数为准，同镜多格禁跳景别并在 `[分镜正文]` 合并为单镜连续动作）。② **自动免人脸认证与画布防堵**：在 [quality_rules.py](../scripts/core/quality_rules.py) 新增 `is_featureless_layout_material` 并接入 [video_prompt_package.py](../scripts/video_prompt_package.py) 与 [redframe_creative.py](../scripts/core/redframe_creative.py)，对纯构图角色（`layout`/`storyboard_layout`）及粗线稿补图自动将 `requires_face_certification` 置 `false`；在 [redframe_draft_ui.py](../scripts/core/redframe_draft_ui.py) 的 `open_workspace` 默认拦截非工作区附件读取的 `GET` 媒体流预加载，`wait_for_images_loaded` 增加 `.ant-spin`/`.anticon-loading` 清零门禁。③ **五项写词工艺巡检（`craft_warnings`）**：在 [quality_rules.py](../scripts/core/quality_rules.py) 新增纯函数 `scan_segment_craft_warnings` 并接入 `video_prompt_package.py` 的 `put-segment` 与 `status`，自动巡检温泉酸上脸误写“泡沫薄膜/透明贴膜”、湿巾擦除镜漏锁起幅残余胶膜状态、内心独白误用开口动词、无对白默剧段漏禁器乐旋律及粗线稿漏声明不借用线稿画风。
+- **验证与依据**。6 段实测成片客观 `scdet` 切镜次数与导演稿 100% 吻合（`3/3/2/2/0/1` 切）；新增单元测试覆盖粗线稿免人脸认证、历史媒体预加载路由过滤、五项 `craft_warnings` 正反例，且全仓架构边界、文档引用完整性与 `pytest` 回归通过。
+
+### 红帧画布强制三段式命名与拆解开头定题门禁（2026-11-30）
+
+- **背景与原因**。近期新建红帧画布在点击「创作 → 画布创作 → 确认」及运行 `redframe_image_revision.py` / `redframe_draft.py` 写入生图与视频草稿时，未给顶部「项目名称」（`input[aria-label="项目名称"]`）命名，导致红帧「我的画布」列表堆积大量 `未命名YYMMDD` 项目，归档与回溯时难以一眼区分剧情、完成状态与所属品类。
+- **决定与边界**。① **命名规则**：拆解对标视频后根据**视频内容开头**（0–15s 核心台词钩子或开场情境；原创项目取剧本开场钩子）定下简短「内容概括」，统一采用 `完成状况（进行中/定稿）/内容概括/品类` 三段格式（如制作期 `进行中/都在看我/碳酸`，结案定稿 `定稿/都在看我/碳酸`；`creator-polishing-mask-2` 造物者温泉酸抛光面膜默认品类为 `碳酸`），同步写入 [PROJECT_RULES.md](../PROJECT_RULES.md)、[project-layout.md](rules/project-layout.md)、[creative-director/SKILL.md](../skills/creative-director/SKILL.md)、[redframe-operations.md](../skills/_shared/redframe-operations.md)、[redframe-canvas-usage.md](../skills/voiceover-to-video-script/references/redframe-canvas-usage.md)、[voiceover-to-video-script/SKILL.md](../skills/voiceover-to-video-script/SKILL.md) 与 [depth-guided-recreation/SKILL.md](../skills/depth-guided-recreation/SKILL.md)。② **契约与兼容**：在 [project_kickoff.py](../scripts/core/project_kickoff.py) 新增 `parse_canvas_title`、`format_canvas_title`、`require_canvas_title` 与默认品类解析；既有历史项目的 `load_kickoff` 只读加载不破坏旧账，新写入画布（`redframe_image_revision.py create`、`redframe_creative.py`、`redframe_recreation.py`）强制校验 `kickoff.canvas.canvas_title`，并在 `recreation_groups` 比对画布规格时豁免标题元数据字段，确保后续从 `进行中` 切为 `定稿` 不使已打包的 `红帧分组稿_1比1.json` 失效。③ **自动同步与 CLI**：在 [stage_context_cli.py](../scripts/stage_context_cli.py) 的 `set-canvas` 与 `doctor` 支持登记/切换三段标题及诊断缺失项；在 [redframe_image_ui.py](../scripts/core/redframe_image_ui.py) 新增 `read_canvas_title` 与幂等 `ensure_canvas_title`（保留 `title` 属性中的 `/app/data/workspaces/newProject*` 工作区校验不变，仅更新输入框显示值），并在 [redframe_draft.py](../scripts/redframe_draft.py) 新增 `rename-canvas` 子命令供定稿改名并刷新回读核实。
+- **验证与依据**。新增 [test_canvas_title_contract.py](../scripts/tests/test_canvas_title_contract.py) 覆盖三段格式正反例、默认品类推导、`set-canvas`/`doctor` 流转、复刻分组稿改名兼容、`RedframeImageUI.ensure_canvas_title` 幂等与持久化异常拦截及 `rename-canvas` 回读；架构边界、文档引用完整性与相关回归测试通过。
+
+### 对标视频时长留长（15%–25%）与导演/视频提示词语速门禁（2026-11-30）
+
+- **背景与原因**。《贤妻归我》全片复盘发现前 3 个生成段明显“烫嘴”：对标成片经过后期约 `1.15x–1.30x` 加速，上游编导/导演按原片加速后体感估算时长（甚至把 22–28 字台词压进 2–4 秒内，局部达 `7–11 字/秒`），下游视频模型在 1.0x 原生生成下被迫超高速连珠炮朗读并丢失动作与气口。用户明确拍板：**有对标参考对标，但每段/每场生成时长须比对标对应区间更长一些，抵消对标成片的后期加速**；无对标部分按 1.0x 自然语速兜底。
+- **决定与边界**。① 规范层更新 [creative-director/SKILL.md](../skills/creative-director/SKILL.md)、[story-method.md](../skills/creative-director/modules/story-method.md)、[storyboard-planner/SKILL.md](../skills/storyboard-planner/SKILL.md) 与 [voiceover-to-video-script/SKILL.md](../skills/voiceover-to-video-script/SKILL.md)：确立“有对标留长 `15%–25%`”及 1.0x 自然语速区间（常规文戏 `3.8–4.6 字/秒`）。② 规则与 Schema 层在 [quality_rules.py](../scripts/core/quality_rules.py) 新增纯函数 `scan_storyboard_pacing_issues` 与 `scan_segment_pacing_issues`（`ON_SCREEN_TEXT` 不计发声字数；按发声字数、轮次与段内切镜损耗 `0.35s/刀` 计算有效字速与建议最低秒数），在 [storyboard-package.schema.json](../schemas/storyboard-package.schema.json) 场次增加可选 `benchmark_seconds` 字段用于对标留长核验。③ CLI 门禁层接入 [director_package.py](../scripts/director_package.py)（`put-scene`/`append-shots`/`status`/`register` 输出 `pacing_warnings` 并拦截 `spoken_chars >= 16` 且 `> 6.2 字/秒` 的严重超速镜）与 [video_prompt_package.py](../scripts/video_prompt_package.py)（`segment-source` 输出 `spoken_chars`、`recommended_min_duration_seconds` 与对标留长提示；`put-segment`/`status` 拦截 `spoken_chars >= 20` 且有效字速 `> 6.5 字/秒` 的超速段）。不强行修改已归档历史项目旧稿，仅对新落盘与注册候选生效。
+- **验证与依据**。新增 [test_pacing_guardrails.py](../scripts/tests/test_pacing_guardrails.py) 覆盖 10 字/秒烫嘴镜拦截、切镜密集超速段拦截、`4.2 字/秒` 自然镜放行、`ON_SCREEN_TEXT` 排除与 `benchmark_seconds` 留长提醒；架构边界与全仓 `pytest` 回归验证通过。
+
 ### 同版续写、对白升版与图像审核回执（2026-11-28）
 
 - **背景与原因**。重复初始化会覆盖稿件，局部确认会关闭无关疑点，补图登记在校验输入前就可能取消待审变更。拼版默认原话和补图默认通过项都可能形成失实回执。
@@ -600,3 +632,18 @@
 | 23 真实上游变更 | 拒绝复用，读取得到 `stale` | 0 | 原副本保持，旧匹配不交付 |
 | 24 恢复后再次命中 | `done` → `done` | 1 → 0 | 全部一致 |
 | 25 清单行和副本路径字段缺失 | `done` | 0 | 用权威登记补齐，原匹配稳定 |
+
+
+#### 编导画面感边界澄清与美妆投放防卡审护栏（2026-11-29）
+
+《贤妻归我》R01 实测暴露两项问题：① 开场 0–15s 抽帧过粗且执行者将编导禁工程参数误读为禁一切空镜、OS 与镜头动势，把原片 5 镜冷暖反差与移焦推近压缩成平铺直叙的心理概括；② 产品植入段出现靶向功效与效果保证措辞，存在短视频投放卡审风险。经多代理核验收敛并由用户确认，保持 `narrative.package` v2.0 零 Schema 改动：在 [编导 Skill](../skills/creative-director/SKILL.md) 与 [story-method](../skills/creative-director/modules/story-method.md) 明确编导须在 `story_paragraphs.text` 写出可见动作链、声画对位（OS/同期声）、空镜意象/冷暖落差、注意力转移及原片关键镜头动势（注明意图，9:16 拍法交导演），固化 0–15s 黄金开场与无台词转场节拍核图要求；在 [导演 Skill](../skills/storyboard-planner/SKILL.md) 与 [复刻方法](../skills/depth-guided-recreation/modules/recreation-method.md) 明确 9:16 工程化承接与复刻帧证据优先边界。
+
+同步在 [产品使用契约](../skills/_shared/product-usage-contract.md)、编导与导演入口建立去强功效靶点、去绝对化效果保证及禁夸张“前黑后白”打光对比的三层防卡审红线（保持已锁哈希的 R15 `PRODUCT_BRIEF.md` 零字节改动），并在 `scripts/core/quality_rules.py` 与 `narrative_package.py submit-chat-review` 增加非阻断 `compliance_warnings` 提醒（自动豁免真实商品品名与已确认 `promotion_copy`）。架构边界、契约往返及全仓 2,308 项测试通过。[编导契约回归](../scripts/tests/test_creative_director_contract.py) · [架构边界回归](../scripts/tests/test_architecture_boundaries.py)
+
+### 《贤妻归我》成片复盘：多景别快切、克制表演与护肤品三段式美肤留白校准（2026-12-01）
+
+- **背景**：《贤妻归我》17 段成片实看暴露四类视听问题：① 长句单镜站桩超过 6.5–15 秒且缺少手部特写、吃瓜反应镜与空镜蒙太奇；② 剧场表演出现「青筋暴起/暴怒咆哮/O型嘴」等夸张词诱发模型五官扭曲；③ 对标场次留长过大且语速过慢导致句间干站拖沓；④ 护肤品 `real_use` 全流程挤在单段 20 秒走马灯且缺少用后好皮肤特写停留。
+- **决定**：
+  1. 在 [导演 Skill](../skills/storyboard-planner/SKILL.md) 与 [视频 Skill](../skills/voiceover-to-video-script/SKILL.md) 明确 `audio.dialogue` 原生按 `text` 子句跨镜切分规则（`>22` 字拆分 `2～5` 个 `1.8～5.0s` 不同景别短镜，单段 `14–22s` 含 `4～6` 次景别切换），禁用脸谱化咆哮词改用克制手部/眼神微动作支点；对标场次总长校准为 **`+8%～+15%`**、戏剧对白 **`4.7–5.3 字/秒`**。
+  2. 在 [产品使用契约](../skills/_shared/product-usage-contract.md) 与 [导演 Skill](../skills/storyboard-planner/SKILL.md) 增补护肤品 `real_use` 三段式高光预算（合计 `48–58s`，每关键质地动作 `3.5–5s` 微距停留，用后好皮肤多角度近景/微距特写 **`≥ 8s`**）。
+  3. 在 `scripts/core/quality_rules.py`（L2 纯规则层，零向上导入）升级 `scan_storyboard_pacing_issues` 与 `scan_segment_craft_warnings`：新增单镜 `>6.5s` 单调警告、场次 `≥40` 字无实操 `<3.5 字/秒` 或对标 `>1.25x` 拖沓警告、更新 `<= bm` 建议区间为 `+8%～+15%`，并新增夸张咆哮词检测；扩充 [节奏与工艺门禁测试](../scripts/tests/test_pacing_guardrails.py)。

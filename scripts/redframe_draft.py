@@ -547,6 +547,8 @@ def main():
         "  write-recreation   按已采用编导稿与 1:1 复刻分组写入红帧草稿、查重叠并拍三张验收图（支持 --preflight / --verify-only）\n"
         "  finalize-new       用实采刷新回读绑定首次直传计划并生成正式检查回执\n"
         "  resolve-creation   只读核对创建结果未知的视频草稿，更新原交付回执\n"
+        "  rename-canvas      同步画布标题并刷新核对\n"
+        "单节点首次生成或查原任务见 scripts/redframe_video_task.py --help。\n"
         "（不传子命令时默认执行底层 frozen/baseline 回读复验）"
     )
     parser = argparse.ArgumentParser(
@@ -717,7 +719,12 @@ def write_creative_cli(argv):
         capture_dir = args.capture_dir.resolve() if args.capture_dir else None
         if args.preflight:
             packet, canvas, _ = creative_packet(project)
-            result = {'ok': True, 'draft_count': len(packet['groups']), 'target_url': canvas['target_url']}
+            result = {
+                'ok': True,
+                'draft_count': len(packet['groups']),
+                'target_url': canvas['target_url'],
+                'canvas_title': canvas['canvas_title'],
+            }
         elif args.verify_only:
             sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
             from headless_edge import task_browser
@@ -735,6 +742,97 @@ def write_creative_cli(argv):
         return 2
 
 
+def rename_canvas_cli(argv, *, host_browser=None):
+    from scripts.core.io import project_lock
+    from scripts.core.project_kickoff import (
+        CANVAS_COMPLETION_STATUSES,
+        REQUEST_PATH,
+        default_product_category,
+        format_canvas_title,
+        load_kickoff,
+        parse_canvas_title,
+        require_canvas_title,
+    )
+    from scripts.core.redframe_image_ui import image_browser_session
+
+    parser = argparse.ArgumentParser(description='校验并同步红帧画布三段标题（如从 进行中/... 切换为 定稿/...）')
+    parser.add_argument('--project', type=Path, required=True)
+    parser.add_argument('--canvas-title', help='完整三段标题，如 定稿/都在看我/碳酸')
+    parser.add_argument('--completion-status', choices=CANVAS_COMPLETION_STATUSES, help='仅切换完成状况（进行中 或 定稿）')
+    parser.add_argument('--content-summary', help='内容概括（根据视频内容开头提炼）')
+    parser.add_argument('--category', help='产品品类简称，如 碳酸')
+    parser.add_argument('--preflight', action='store_true', help='仅更新/校验本地登记，不打开浏览器')
+    args = parser.parse_args(argv)
+    try:
+        project = args.project.resolve(strict=True)
+        kickoff = load_kickoff(project)
+        if not kickoff or not isinstance(kickoff.get('canvas'), dict):
+            raise ValueError('缺少项目开工画布配置')
+        canvas = dict(kickoff['canvas'])
+        if canvas.get('platform') != 'redframe' or not canvas.get('target_url') or not canvas.get('target_project_id'):
+            raise ValueError('缺少红帧目标画布 URL 或 target_project_id')
+        if args.canvas_title is not None or any(v is not None for v in (args.completion_status, args.content_summary, args.category)):
+            if args.canvas_title is not None:
+                parsed = parse_canvas_title(args.canvas_title)
+                if (args.completion_status and args.completion_status != parsed['completion_status']) or (
+                    args.content_summary and args.content_summary.strip() != parsed['content_summary']
+                ) or (args.category and args.category.strip() != parsed['category']):
+                    raise ValueError('--canvas-title 与分项参数不一致')
+                next_title = parsed['canvas_title']
+            else:
+                prior = parse_canvas_title(canvas['canvas_title']) if canvas.get('canvas_title') else {}
+                st = args.completion_status or prior.get('completion_status') or '进行中'
+                summary = args.content_summary.strip() if args.content_summary is not None else prior.get('content_summary')
+                cat = (
+                    args.category.strip()
+                    if args.category is not None
+                    else (prior.get('category') or default_product_category(kickoff.get('product')))
+                )
+                if not summary or not cat:
+                    raise ValueError('请提供完整 --canvas-title 或补齐 --content-summary 与 --category')
+                next_title = format_canvas_title(completion_status=st, content_summary=summary, category=cat)
+            with project_lock(project):
+                req_path = project / REQUEST_PATH
+                req = read_json(req_path)
+                req.setdefault('kickoff', {}).setdefault('canvas', {})['canvas_title'] = next_title
+                write_json(req_path, req)
+            canvas['canvas_title'] = next_title
+        canvas_title = require_canvas_title(canvas)
+        if args.preflight:
+            print(json.dumps({
+                'ok': True,
+                'mode': 'preflight',
+                'canvas_title': canvas_title,
+                'target_url': canvas['target_url'],
+                'target_project_id': canvas['target_project_id'],
+            }, ensure_ascii=False))
+            return 0
+        if host_browser is None:
+            sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
+            from headless_edge import task_browser as host_browser
+        with image_browser_session(
+            host_browser,
+            project_id=canvas['target_project_id'],
+            canvas_url=canvas['target_url'],
+        ) as ui:
+            ui.close_dialog()
+            ui.ensure_canvas_title(canvas_title)
+            ui.page.reload(wait_until='domcontentloaded', timeout=30_000)
+            observed = ui.read_canvas_title()
+            if observed != canvas_title:
+                raise ValueError(f'刷新后红帧画布标题未持久化（期望 {canvas_title!r}，实测 {observed!r}）')
+        print(json.dumps({
+            'ok': True,
+            'canvas_title': observed,
+            'target_url': canvas['target_url'],
+            'target_project_id': canvas['target_project_id'],
+        }, ensure_ascii=False))
+        return 0
+    except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError, ImageUIError) as exc:
+        print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+        return 2
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['finalize-new']:
         raise SystemExit(finalize_new_cli(sys.argv[2:]))
@@ -744,4 +842,6 @@ if __name__ == '__main__':
         raise SystemExit(write_recreation_cli(sys.argv[2:]))
     if sys.argv[1:2] == ['write-creative']:
         raise SystemExit(write_creative_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ['rename-canvas']:
+        raise SystemExit(rename_canvas_cli(sys.argv[2:]))
     raise SystemExit(main())
