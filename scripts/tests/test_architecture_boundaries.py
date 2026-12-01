@@ -78,6 +78,7 @@ L2_RULE_CONTRACT_MODULES = frozenset({
 })
 
 L2_DOMAIN_MODULES = frozenset({
+    "core.project_variant",
     "core.artifacts",
     "core.asset_refs",
     "core.canvas_readback",

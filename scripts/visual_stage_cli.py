@@ -18,7 +18,7 @@ if __package__:
     from .core.io import project_lock, project_locked, write_json
     from .core.production_handoff import _asset_readiness, load_kickoff
     from .core.product_reference_pack import resolve_product_pack
-    from .core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model
+    from .core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model, resolve_canvas_file
     from .core.redframe_image_ui import project_receipt_sources
     from .core.redframe_workspace import _canvas_id
     from .core.segment_planner import asset_kind, evaluate_same_scene_seam, narrative_asset_categories, plan_segments, same_space_seam
@@ -33,7 +33,7 @@ else:
     from core.io import project_lock, project_locked, write_json
     from core.production_handoff import _asset_readiness, load_kickoff
     from core.product_reference_pack import resolve_product_pack
-    from core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model
+    from core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model, resolve_canvas_file
     from core.redframe_image_ui import project_receipt_sources
     from core.redframe_workspace import _canvas_id
     from core.segment_planner import asset_kind, evaluate_same_scene_seam, narrative_asset_categories, plan_segments, same_space_seam
@@ -398,7 +398,7 @@ def cmd_capture_redframe_capability(args: argparse.Namespace) -> int:
     url, pid = canvas.get("target_url"), canvas.get("target_project_id")
     if not url or not pid:
         raise SystemExit("缺少红帧 target_url 或 target_project_id")
-    with open_workspace(task_browser, url, pid) as ws:
+    with open_workspace(task_browser, url, pid, canvas_file=resolve_canvas_file(canvas)) as ws:
         raw = ws.page.evaluate("""async () => {
             const r = await fetch('/api/ai/media/models', { credentials: 'include' });
             if (!r.ok) throw new Error('HTTP ' + r.status);

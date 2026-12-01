@@ -14,7 +14,7 @@ from .draft_delivery import DELIVERY_RECEIPT, _binding, draft_delivery_lock, loa
 from .io import read_json, sha256_json, write_json
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
-from .project_kickoff import load_kickoff, require_canvas_title
+from .project_kickoff import load_kickoff, require_canvas_title, canvas_file_kwargs, resolve_canvas_file
 from .quality_rules import is_featureless_layout_material
 from .project_state import load_project_state
 from .redframe_image_ui import _valid_face_certificate
@@ -602,7 +602,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             if m.get("requires_face_certification") and not is_featureless_layout_material(m)
         }
 
-        workspace = session.enter_context(open_workspace(host_browser, url, project_id))
+        workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
         page = workspace.page
         page.set_viewport_size({"width": 2480, "height": 1660})
         page.get_by_role("button", name="适应视图", exact=True).wait_for(timeout=60000)
@@ -868,6 +868,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             })
         frozen = {
             "mode": "creative_linked_v2",
+            **canvas_file_kwargs(resolve_canvas_file(canvas)),
             "revision": entry["revision"],
             "target_url": url,
             "target_project_id": project_id,
@@ -989,7 +990,7 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         )
         return (ns, es)
 
-    with open_workspace(host_browser, url, project_id) as workspace:
+    with open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))) as workspace:
         before_graph = workspace.read_canvas()
         before_sig = _graph_signature(before_graph)
         obs_nodes = _nodes(before_graph)

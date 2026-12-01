@@ -317,3 +317,12 @@ def test_write_conflict_keeps_phase_and_never_retries_stale_graph():
         RedframeWorkspace(page, 'project').write_canvas(graph, graph)
     assert exc.value.status == 409 and exc.value.phase == 'write'
     assert len(page.calls) == 1
+
+
+def test_custom_canvas_file_used_for_both_read_and_write():
+    graph = {'toonflowCanvas': True, 'nodes': [], 'edges': []}
+    page = PageReplies({'results': [{'status': 200, 'error': None, 'graph': graph}]},
+                       {'results': [{'status': 200, 'error': None, 'phase': 'write'}]})
+    workspace = RedframeWorkspace(page, 'project', canvas_file='画布2.json')
+    workspace.write_canvas(workspace.read_canvas(), graph)
+    assert [call['payload']['path'] for call in page.calls] == ['画布2.json', '画布2.json']

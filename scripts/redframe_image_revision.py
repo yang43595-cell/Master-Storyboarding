@@ -18,7 +18,7 @@ from scripts.core.project_kickoff import (
     normalize_redframe_image_model,
     load_kickoff,
     parse_canvas_title,
-    require_canvas_title,
+    require_canvas_title, resolve_canvas_file,
     resolve_product_pack,
 )
 from scripts.core.redframe_image_ui import (ImageUIError, _canvas_id, _ident, _one, image_browser_session,
@@ -112,7 +112,7 @@ def revision_plan(project, previous, request):
             source_assets[ident] = [scene['source']['asset_id'], scene['source'].get('output_kind')]
     return dict(target=target, old_target=old['target'], previous_target=spec.get('previous_target'),
                 source_assets=source_assets, output_kind=spec.get('image_output_kinds', {}).get(target),
-                project_id=submit['project_id'], canvas_url=canvas['target_url'], original_node=node,
+                canvas_file=resolve_canvas_file(canvas), project_id=submit['project_id'], canvas_url=canvas['target_url'], original_node=node,
                 request_sha256=hashlib.sha256(raw).hexdigest(), sources=sources, source_roles=roles,
                 prompt=prompt, settings=settings)
 
@@ -481,7 +481,7 @@ def create_plan(project, request, output_arg=None):
     return dict(
         target=target, output_path=destination.relative_to(project).as_posix(), destination=destination,
         output_kind=spec.get('output_kind') or (spec.get('image_output_kinds') or {}).get(target),
-        project_id=project_id, canvas_id=canvas_id, canvas_url=canvas_url, canvas_title=canvas_title,
+        canvas_file=resolve_canvas_file(canvas), project_id=project_id, canvas_id=canvas_id, canvas_url=canvas_url, canvas_title=canvas_title,
         request_sha256=hashlib.sha256(raw).hexdigest(), spec=spec,
         source_entries=entries, source_roles=roles, prompt=prompt, settings=settings,
     )
@@ -572,7 +572,8 @@ def create_cli(argv, *, host_browser=None):
             if host_browser is None:
                 sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
                 from headless_edge import task_browser as host_browser
-            with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url']) as ui:
+            with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url'],
+                                       canvas_file=plan.get('canvas_file')) as ui:
                 receipt['canvas_title'] = ui.ensure_canvas_title(plan['canvas_title'])
                 run_create(ui, project, plan, receipt, lambda: write_json(receipt_path, receipt),
                            recovered_node=args.recover_node)
@@ -631,7 +632,8 @@ def main(argv=None, *, host_browser=None):
             if host_browser is None:
                 sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
                 from headless_edge import task_browser as host_browser
-            with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url']) as ui:
+            with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url'],
+                                       canvas_file=plan.get('canvas_file')) as ui:
                 kickoff_canvas = (load_kickoff(project) or {}).get('canvas') or {}
                 if kickoff_canvas.get('canvas_title') and hasattr(ui, 'ensure_canvas_title'):
                     receipt['canvas_title'] = ui.ensure_canvas_title(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import json
 import sys
 from pathlib import Path
@@ -10,26 +11,26 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 if __package__:
-    from .core import stage_context as context
+    from .core import project_variant, stage_context as context
     from .core.io import project_lock, write_json
     from .core.project_kickoff import (
         CANVAS_COMPLETION_STATUSES,
         check_supplement_generation_readiness,
         default_product_category,
         format_canvas_title,
-        parse_canvas_title,
+        parse_canvas_title, validate_canvas_target,
     )
     from .core.production_handoff import _asset_readiness
     from .core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 else:
-    from core import stage_context as context
+    from core import project_variant, stage_context as context
     from core.io import project_lock, write_json
     from core.project_kickoff import (
         CANVAS_COMPLETION_STATUSES,
         check_supplement_generation_readiness,
         default_product_category,
         format_canvas_title,
-        parse_canvas_title,
+        parse_canvas_title, validate_canvas_target,
     )
     from core.production_handoff import _asset_readiness
     from core.stage_handoff import _confirmed_handoff_inputs, handoff, status
@@ -49,6 +50,14 @@ def parser() -> argparse.ArgumentParser:
     doc_cmd = commands.add_parser("doctor", help="一键全链路体检：账实差异、Schema兼容、资产就绪、画布配置与可执行修复命令")
     doc_cmd.add_argument("--project", required=True)
 
+    fork = commands.add_parser("fork-variant", help="预览或派生定稿变体")
+    fork.add_argument("--source", type=Path, required=True)
+    fork.add_argument("--mapping", type=Path, required=True)
+    fork.add_argument("--label")
+    fork.add_argument("--dest", type=Path)
+    fork.add_argument("--canvas-file", default="画布2.json")
+    fork.add_argument("--preview", action="store_true")
+
     canvas_cmd = commands.add_parser("set-canvas", help="登记或更新项目红帧画布地址、三段画布标题与模型规格")
     canvas_cmd.add_argument("--project", required=True)
     canvas_cmd.add_argument("--target-url", help="画布完整 URL；已登记画布仅更新标题或完成状态时可省略")
@@ -57,6 +66,7 @@ def parser() -> argparse.ArgumentParser:
     canvas_cmd.add_argument("--completion-status", choices=CANVAS_COMPLETION_STATUSES, help="画布完成状况：进行中 或 定稿")
     canvas_cmd.add_argument("--content-summary", help="拆解视频后根据视频内容开头提炼的内容概括，如 都在看我")
     canvas_cmd.add_argument("--category", help="产品品类简称，如 碳酸（造物者温泉酸面膜默认自动填 碳酸）")
+    canvas_cmd.add_argument("--canvas-file")
     canvas_cmd.add_argument("--platform")
     canvas_cmd.add_argument("--model")
     canvas_cmd.add_argument("--aspect-ratio")
@@ -190,6 +200,24 @@ def _resolve_requested_canvas_title(args: argparse.Namespace, old_canvas: dict, 
         raise context.StageContextError(str(exc)) from exc
 
 
+def cmd_fork_variant(args):
+    try:
+        source = args.source.expanduser().resolve(strict=True)
+        mapping = json.loads(args.mapping.read_text(encoding="utf-8-sig"))
+        if not isinstance(mapping, dict):
+            raise ValueError("mapping 须为 JSON 对象")
+        label = args.label or mapping.get("label")
+        if not isinstance(label, str) or not label.strip() or Path(label).name != label or chr(92) in label:
+            raise ValueError("label 须为单个名称")
+        dest = args.dest or source.with_name(f"{source.name}_变体_{label}_{date.today():%Y%m%d}")
+        if args.preview:
+            return {"preview": True, "label": label, "dest": str(dest),
+                    **project_variant.preview_variant(source, mapping, canvas_file=args.canvas_file)}
+        return project_variant.fork_variant(source, mapping, dest, label=label, canvas_file=args.canvas_file)
+    except (ValueError, OSError) as exc:
+        raise context.StageContextError(str(exc)) from exc
+
+
 def cmd_set_canvas(args: argparse.Namespace) -> dict:
     project = Path(args.project).expanduser().resolve(strict=True)
     context.require_production(project)
@@ -202,7 +230,7 @@ def cmd_set_canvas(args: argparse.Namespace) -> dict:
         if not url and old_canvas.get("create_new") is not True:
             raise context.StageContextError("请提供 --target-url，或先在已有画布配置上更新画布标题")
         pid = args.target_project_id or (_extract_project_id(url) if url else None)
-        if not pid and old_canvas.get("target_url") == url:
+        if not pid and (old_canvas.get("target_url") == url or old_canvas.get("variant_of_canvas")):
             pid = old_canvas.get("target_project_id")
         if url and not pid:
             raise context.StageContextError("请提供画布实际工作区的 --target-project-id；canvasId 不能定位工作区")
@@ -220,6 +248,19 @@ def cmd_set_canvas(args: argparse.Namespace) -> dict:
             next_canvas["target_project_id"] = pid
         if canvas_title is not None:
             next_canvas["canvas_title"] = canvas_title
+        if args.canvas_file is not None:
+            next_canvas["canvas_file"] = args.canvas_file
+        if old_canvas.get("variant_of_canvas") and (
+            old_canvas.get("variant_canvas_confirmed") is not True
+            or any(next_canvas.get(k) != old_canvas.get(k) for k in ("target_url", "canvas_file"))
+        ):
+            if not args.canvas_file or not args.target_url:
+                raise context.StageContextError("登记变体须同时提供 --target-url 和 --canvas-file")
+            next_canvas["variant_canvas_confirmed"] = True
+        try:
+            validate_canvas_target(next_canvas)
+        except ValueError as exc:
+            raise context.StageContextError(str(exc)) from exc
         kickoff["canvas"] = next_canvas
         if kickoff.get("decision_ref") and kickoff.get("product"):
             try:
@@ -320,8 +361,20 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
         rel: (project / rel).is_file()
         for rel in ("01_原始资料/复刻分段.json", "06_视频/复刻视频提示词.json", "06_视频/红帧分组稿_1比1.json", "06_视频/画布交付回执.json")
     }
+    extra = {}
+    if canvas and canvas.get("variant_of_canvas"):
+        confirmed = canvas.get("variant_canvas_confirmed") is True
+        hint = (f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' "
+                f"--target-url '<新增画布URL>' --canvas-file '{canvas['canvas_file']}'")
+        seeded = (project / project_variant.SEED_RECEIPT).is_file()
+        if confirmed:
+            hint = None if project_variant.seed_receipt_matches(project, canvas) else f".venv/bin/python scripts/redframe_variant_canvas.py seed --project '{project}'"
+        extra["variant_diagnostics"] = dict(confirmed=confirmed, canvas_file=canvas["canvas_file"],
+                                            seed_receipt_exists=seeded, fix_hint=hint)
+        if hint:
+            fixes.append(hint)
     return {
-        **st,
+        **st, **extra,
         "workflow": workflow,
         "canvas_configured": canvas_ok,
         "canvas_title": canvas_title,
@@ -339,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "status": status,
         "doctor": cmd_doctor,
+        "fork-variant": cmd_fork_variant,
         "set-canvas": cmd_set_canvas,
         "authorize-workflow": context.authorize_workflow,
         "accept-artifact": context.accept_artifact,

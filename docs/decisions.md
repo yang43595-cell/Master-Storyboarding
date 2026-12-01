@@ -648,3 +648,19 @@
   1. 在 [导演 Skill](../skills/storyboard-planner/SKILL.md) 与 [视频 Skill](../skills/voiceover-to-video-script/SKILL.md) 明确 `audio.dialogue` 原生按 `text` 子句跨镜切分规则（`>22` 字拆分 `2～5` 个 `1.8～5.0s` 不同景别短镜，单段 `14–22s` 含 `4～6` 次景别切换），禁用脸谱化咆哮词改用克制手部/眼神微动作支点；对标场次总长校准为 **`+8%～+15%`**、戏剧对白 **`4.7–5.3 字/秒`**。
   2. 在 [产品使用契约](../skills/_shared/product-usage-contract.md) 与 [导演 Skill](../skills/storyboard-planner/SKILL.md) 增补护肤品 `real_use` 三段式高光预算（合计 `48–58s`，每关键质地动作 `3.5–5s` 微距停留，用后好皮肤多角度近景/微距特写 **`≥ 8s`**）。
   3. 在 `scripts/core/quality_rules.py`（L2 纯规则层，零向上导入）升级 `scan_storyboard_pacing_issues` 与 `scan_segment_craft_warnings`：新增单镜 `>6.5s` 单调警告、场次 `≥40` 字无实操 `<3.5 字/秒` 或对标 `>1.25x` 拖沓警告、更新 `<= bm` 建议区间为 `+8%～+15%`，并新增夸张咆哮词检测；扩充 [节奏与工艺门禁测试](../scripts/tests/test_pacing_guardrails.py)。
+
+### 定稿项目派生与同项目画布登记（2026-12-02）
+
+#### 背景与原因
+
+《都在看我》的换角和换景需要保留已采用的源稿、人脸图、线稿及画布，并识别局部返修会影响哪些生成段。
+
+#### 决定与边界
+
+先只读预览，经确认后复制项目并登记来源、版本和影响。用户在同一红帧项目复制画布后，登记新 URL 与独立 JSON 文件名。生成授权和线上清理范围另行确认。
+
+#### 验证与依据
+
+本地通过源树哈希、画布请求替身和真实项目只读预览核对复制边界与补图分类。复制后的人脸认证、URL 定位、文件名及历史节点由首次红帧实测核对。[定稿变体](../skills/finalized-variant/SKILL.md)
+
+红帧实测无复制画布按钮，改用「+」新建空白画布并用 `redframe_variant_canvas.py seed` 剔除历史 MP4 和视频生成节点后写入，已验证 `faceCertification` 保留且新 URL 可按 canvasId 定位。

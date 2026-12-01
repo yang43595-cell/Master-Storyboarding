@@ -24,6 +24,7 @@ from scripts.core.draft_delivery import (
     store_creation_plan, update_draft_record,
 )
 from scripts.core.io import read_json, write_json
+from scripts.core.project_kickoff import canvas_file_kwargs, load_project_request, resolve_canvas_file
 from scripts.core.native_references import redframe_reference_labels
 from scripts.core.quality_evidence import draft_binding, fingerprint
 from scripts.core.redframe_image_ui import ImageUIError, RedframeImageUI, _ident
@@ -58,6 +59,17 @@ def verify_placements(occupied, planned):
             if overlap(rectangle, reserved):
                 raise ValueError(f'写前位置冲突：{ident} 与 {other}')
         checked[ident] = rectangle
+
+
+def plan_canvas_file(project, plan):
+    canvas = (load_project_request(project).get('kickoff') or {}).get('canvas') or {}
+    if 'variant_of_canvas' in canvas or canvas.get('canvas_file') or plan.get('canvas_file'):
+        filename = resolve_canvas_file(canvas)
+        if (plan.get('canvas_file', filename) != filename or
+                any(plan.get(k) != canvas.get(k) for k in ('target_url', 'target_project_id'))):
+            raise ValueError('计划与项目登记的目标画布不符')
+        return filename
+    return plan.get('canvas_file')
 
 
 def measured_placements(graph, sizes, target_ids):
@@ -293,6 +305,7 @@ def _write_draft_nodes(project, plan, drafts, bindings, existing, receipt, ui, b
 
 def _run_new_draft_batch(project, plan, write, *, host_browser, check_layout, collect_linked, resume):
     started = time.monotonic()
+    canvas_file = plan_canvas_file(project, plan)
     drafts = _check_new_plan(plan, allow_linked=True)
     linked = {segment: draft for segment, draft in drafts.items() if draft.get('realistic_face_slots')}
     if linked and collect_linked is None:
@@ -327,7 +340,7 @@ def _run_new_draft_batch(project, plan, write, *, host_browser, check_layout, co
     target, project_id = plan['target_url'], plan['target_project_id']
     tick = time.monotonic()
     timings = {'plan_check_seconds': round(tick - started, 3)}
-    with open_workspace(host_browser, target, project_id) as workspace:
+    with open_workspace(host_browser, target, project_id, **canvas_file_kwargs(canvas_file)) as workspace:
         ui = RedframeVideoDraftUI(workspace.page, project_id, target, workspace=workspace)
         ui.assert_target()
         before = canvas_nodes(workspace.read_canvas())
@@ -400,7 +413,7 @@ def resolve_draft_creation(project, plan, segment_id, *, host_browser, node_id=N
             raise ValueError(f'{segment_id} 缺准确创建前节点范围')
         baseline = {_ident(ident) for ident in baseline}
         target, project_id = plan['target_url'], plan['target_project_id']
-        with open_workspace(host_browser, target, project_id) as workspace:
+        with open_workspace(host_browser, target, project_id, **canvas_file_kwargs(plan_canvas_file(project, plan))) as workspace:
             ui = RedframeVideoDraftUI(workspace.page, project_id, target, workspace=workspace)
             workspace.page.reload(wait_until='domcontentloaded')
             ui.assert_target()
@@ -490,7 +503,7 @@ def retest(project, frozen, baseline, trusted_graph, dimensions, *, resave=False
     from headless_edge import task_browser
 
     timers, started = {}, time.monotonic()
-    with open_workspace(task_browser, frozen['target_url'], frozen['target_project_id']) as workspace:
+    with open_workspace(task_browser, frozen['target_url'], frozen['target_project_id'], **canvas_file_kwargs(plan_canvas_file(project, frozen))) as workspace:
         if resave:
             before = workspace.read_canvas()
             current = canvas_nodes(before)
@@ -771,6 +784,7 @@ def rename_canvas_cli(argv, *, host_browser=None):
         canvas = dict(kickoff['canvas'])
         if canvas.get('platform') != 'redframe' or not canvas.get('target_url') or not canvas.get('target_project_id'):
             raise ValueError('缺少红帧目标画布 URL 或 target_project_id')
+        canvas_file = resolve_canvas_file(canvas)
         if args.canvas_title is not None or any(v is not None for v in (args.completion_status, args.content_summary, args.category)):
             if args.canvas_title is not None:
                 parsed = parse_canvas_title(args.canvas_title)
@@ -804,7 +818,7 @@ def rename_canvas_cli(argv, *, host_browser=None):
                 'mode': 'preflight',
                 'canvas_title': canvas_title,
                 'target_url': canvas['target_url'],
-                'target_project_id': canvas['target_project_id'],
+                'target_project_id': canvas['target_project_id'], 'canvas_file': canvas_file,
             }, ensure_ascii=False))
             return 0
         if host_browser is None:
@@ -813,7 +827,7 @@ def rename_canvas_cli(argv, *, host_browser=None):
         with image_browser_session(
             host_browser,
             project_id=canvas['target_project_id'],
-            canvas_url=canvas['target_url'],
+            canvas_url=canvas['target_url'], **canvas_file_kwargs(canvas_file),
         ) as ui:
             ui.close_dialog()
             ui.ensure_canvas_title(canvas_title)
@@ -825,7 +839,7 @@ def rename_canvas_cli(argv, *, host_browser=None):
             'ok': True,
             'canvas_title': observed,
             'target_url': canvas['target_url'],
-            'target_project_id': canvas['target_project_id'],
+            'target_project_id': canvas['target_project_id'], 'canvas_file': canvas_file,
         }, ensure_ascii=False))
         return 0
     except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError, ImageUIError) as exc:

@@ -137,12 +137,12 @@ def _prompt_parts(data):
 class RedframeImageUI:
     """One task page. Creation, upload, wiring and submit are never retried here."""
 
-    def __init__(self, page, project_id, canvas_url, *, action_timeout_ms=7_000, workspace=None):
+    def __init__(self, page, project_id, canvas_url, *, canvas_file=None, action_timeout_ms=7_000, workspace=None):
         if not isinstance(action_timeout_ms, int) or not 0 < action_timeout_ms <= 15_000:
             raise ValueError('invalid image action timeout')
         self.page, self.project_id, self.canvas_id = page, _ident(project_id), _canvas_id(canvas_url)
         self.timeout = action_timeout_ms
-        self.workspace = workspace or RedframeWorkspace(page, project_id)
+        self.workspace = workspace or RedframeWorkspace(page, project_id, canvas_file=canvas_file)
         self._attempted = set()
         page.set_default_timeout(action_timeout_ms)
         page.set_default_navigation_timeout(30_000)
@@ -677,14 +677,14 @@ class RedframeImageUI:
 
 
 @contextmanager
-def image_browser_session(task_browser, *, project_id, canvas_url, action_timeout_ms=7_000):
+def image_browser_session(task_browser, *, project_id, canvas_url, canvas_file=None, action_timeout_ms=7_000):
     """Use the existing task_browser factory to open an isolated task session."""
     _canvas_id(canvas_url)
     with task_browser(redframe=True) as context:
         page = context.new_page()
         try:
             page.set_viewport_size({'width': 3000, 'height': 2200})
-            ui = RedframeImageUI(page, project_id, canvas_url, action_timeout_ms=action_timeout_ms)
+            ui = RedframeImageUI(page, project_id, canvas_url, canvas_file=canvas_file, action_timeout_ms=action_timeout_ms)
             block_media_preloads(page)
             page.goto(canvas_url, wait_until='domcontentloaded', timeout=30_000)
             ui.assert_target()

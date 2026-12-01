@@ -18,7 +18,7 @@ from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .product_reference_pack import resolve_product_pack
 from .project_kickoff import (
-    CANVAS_TITLE_METADATA_KEYS,
+    CANVAS_TITLE_METADATA_KEYS, CANVAS_VARIANT_KEYS, canvas_file_kwargs, resolve_canvas_file,
     load_kickoff,
     load_project_request,
     parse_canvas_title,
@@ -82,7 +82,7 @@ def current_recreation_narrative(project):
 
 def _inventory_canvas(project, receipt, group_canvas):
     kickoff = (load_project_request(project).get('kickoff') or {}).get('canvas') or {}
-    canvas = {**kickoff, **group_canvas}
+    canvas = {**kickoff, **{k: v for k, v in group_canvas.items() if k not in CANVAS_VARIANT_KEYS}}
     for field in ('target_url', 'target_project_id'):
         targets = {r[field] for r in (kickoff, group_canvas, receipt) if r.get(field)}
         if len(targets) != 1:
@@ -110,7 +110,7 @@ def recreation_groups(project, group_path, *, for_write=False, required_faces=No
         raise ValueError('缺少目标画布地址或项目 ID')
     group_canvas = groups.get('canvas') or {}
     if canvas['platform'] != 'redframe' or any(
-        group_canvas.get(k) != v for k, v in canvas.items() if k not in CANVAS_TITLE_METADATA_KEYS
+        group_canvas.get(k) != v for k, v in canvas.items() if k not in (CANVAS_TITLE_METADATA_KEYS | CANVAS_VARIANT_KEYS)
     ):
         raise ValueError('分组稿的画布和参数与开工决定不符')
     if for_write and 'redframe-ai.xmpaohong.com' in str(canvas.get('target_url', '')):
@@ -652,7 +652,7 @@ def _sync_recreation_canvas(project, group_path, receipt, host_browser):
         canvas = _inventory_canvas(project, receipt, {})
         packet = {'groups': _receipt_inventory_groups(state, receipt.get('segments', {})), 'canvas': canvas}
     url, project_id = canvas['target_url'], canvas['target_project_id']
-    with open_workspace(host_browser, url, project_id) as workspace:
+    with open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))) as workspace:
         synced = _sync_inventory(workspace, receipt, packet, source, set(), manual=True)
     if source and digest(path) != source['group_sha256']:
         raise ValueError('对齐期间分组稿已变化，请重新同步')
@@ -726,7 +726,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         workspace = None
         receipt.update(target_url=url, target_project_id=project_id)
         if scoped and not pending:
-            workspace = session.enter_context(open_workspace(host_browser, url, project_id))
+            workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
             previous = _sync_inventory(workspace, receipt, packet, source, required_faces)
         groups, unchanged_rows, prior = all_groups, {}, {}
         if changed_only and not scoped:
@@ -768,7 +768,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         if pack_receipt and pack_receipt.get('product_id') != bundle.get('product_id'):
             raise ValueError('原画布的产品包与本版分段不符')
         if workspace is None:
-            workspace = session.enter_context(open_workspace(host_browser, url, project_id))
+            workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
         if is_new_revision and not scoped:
             live_nodes = canvas_nodes(workspace.read_canvas())
             for group in groups:
@@ -1028,7 +1028,7 @@ def verify_recreation_canvas(project, group_path=None, *, host_browser, capture_
         )
         return (ns, es)
 
-    with open_workspace(host_browser, url, project_id) as workspace:
+    with open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))) as workspace:
         before_graph = workspace.read_canvas()
         before_sig = _graph_signature(before_graph)
         obs_nodes = _nodes(before_graph)

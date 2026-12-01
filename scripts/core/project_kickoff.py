@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .redframe_workspace import _canvas_id, _ident
+from .redframe_workspace import DEFAULT_CANVAS_FILE, _canvas_id, _ident, validated_canvas_file
 from .product_reference_pack import product_catalog, resolve_product_pack, validate_selection
 
 
@@ -21,6 +21,36 @@ PRODUCT_MODES = {"none", "retain", "replace", "insert"}
 IMAGE_PROVIDERS = {"imagegen", "dreamina", "chatgpt", "redframe"}
 IMAGE_SCOPES = ("required_asset_outputs", "required_assets_and_supplements")
 CANVAS_COMPLETION_STATUSES = ("进行中", "定稿")
+CANVAS_VARIANT_KEYS = frozenset({"canvas_file", "variant_of_canvas", "variant_canvas_confirmed"})
+
+
+def canvas_file_kwargs(filename):
+    """Keep legacy calls and hashed plans identical when targeting the default file."""
+    return {"canvas_file": filename} if filename and filename != DEFAULT_CANVAS_FILE else {}
+
+
+def validate_canvas_target(canvas):
+    filename = validated_canvas_file(canvas.get("canvas_file"))
+    if "variant_of_canvas" in canvas:
+        origin = canvas["variant_of_canvas"]
+        if not isinstance(origin, dict) or filename == validated_canvas_file(origin.get("canvas_file")):
+            raise ValueError("变体画布文件不能与源画布相同")
+        if not origin.get("target_url") or not origin.get("target_project_id"):
+            raise ValueError("源画布须提供 target_url 和 target_project_id")
+        if canvas.get("variant_canvas_confirmed") is True:
+            if _canvas_id(canvas.get("target_url") or "") == _canvas_id(origin["target_url"]):
+                raise ValueError("变体画布 canvasId 不能与源画布相同")
+            if canvas.get("target_project_id") != origin.get("target_project_id"):
+                raise ValueError("变体画布须位于同一红帧项目")
+    return filename
+
+
+def resolve_canvas_file(canvas):
+    if "variant_of_canvas" in canvas and canvas.get("variant_canvas_confirmed") is not True:
+        raise ValueError("变体画布尚未登记，先在红帧点 + 新增画布再 set-canvas --target-url --canvas-file")
+    return validate_canvas_target(canvas)
+
+
 CANVAS_TITLE_METADATA_KEYS = frozenset({"canvas_title", "completion_status", "content_summary", "category"})
 
 _CREATOR_MASK_ID = "creator-polishing-mask-2"
@@ -255,6 +285,7 @@ def validate_kickoff(kickoff, *, for_registration=False):
             "platform", "model", "aspect_ratio", "resolution"
         )):
             raise ValueError("画布须登记平台、模型、画幅和分辨率")
+        validate_canvas_target(canvas)
         if canvas.get("target_url") is not None:
             url = urlsplit(canvas["target_url"] if _text(canvas["target_url"]) else "")
             if url.scheme not in {"https", "http"} or not url.hostname or url.username or url.password:
@@ -350,6 +381,11 @@ def kickoff_project(project, answers=None):
             if not isinstance(request, dict):
                 raise StageContextError("项目需求必须是 JSON 对象")
             previous = request.get("kickoff")
+            registered = (previous.get("canvas") or {}) if isinstance(previous, dict) else {}
+            if "variant_of_canvas" in registered:
+                binding = CANVAS_VARIANT_KEYS | {"target_url", "target_project_id"}
+                if any((answers.get("canvas") or {}).get(k) != registered.get(k) for k in binding):
+                    raise StageContextError("变体开工须保留当前画布登记，修改目标请用 set-canvas")
             existing = previous.get("product") if isinstance(previous, dict) else None
             selected = answers["product"]
             if "reference_pack_revision" in selected:

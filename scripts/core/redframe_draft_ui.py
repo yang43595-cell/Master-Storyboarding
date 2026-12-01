@@ -110,13 +110,13 @@ def _native_content(ident, data, media, kinds, models, *, linked=False, read_sou
 
 
 @contextmanager
-def open_workspace(host_browser, target_url, project_id, *, block_media_preload: bool = True):
+def open_workspace(host_browser, target_url, project_id, *, canvas_file=None, block_media_preload: bool = True):
     with host_browser(redframe=True) as context:
         page = context.new_page()
         if block_media_preload:
             block_media_preloads(page)
         page.goto(target_url, wait_until='domcontentloaded', timeout=15000)
-        yield RedframeWorkspace(page, project_id)
+        yield RedframeWorkspace(page, project_id, canvas_file=canvas_file)
 
 
 class RedframeVideoDraftUI(RedframeImageUI):

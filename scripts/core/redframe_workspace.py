@@ -11,7 +11,20 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 
 REDFRAME_ORIGIN = "https://redframe-ai.xmpaohong.com:28888"
-_CANVAS_FILE = "画布1.json"
+DEFAULT_CANVAS_FILE = "画布1.json"
+_CANVAS_FILE = DEFAULT_CANVAS_FILE
+
+
+def validated_canvas_file(value: str | None) -> str:
+    if value is None or value == "":
+        return DEFAULT_CANVAS_FILE
+    if not isinstance(value, str) or not value.endswith(".json") or any(
+        part in value for part in ("/", chr(92), "..", chr(0))
+    ):
+        raise ValueError("canvas_file 须为单个 .json 文件名")
+    return value
+
+
 _RETRY_STATUSES = {408, 502, 503, 504}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _VIDEO_HISTORY_FIELDS = ('videoTask', 'draft', 'draftHistory', 'outputs')
@@ -231,12 +244,13 @@ def _canvas_video_records(graph):
 class RedframeWorkspace:
     """Use the existing page session, with bounded reads and single-attempt saves."""
 
-    def __init__(self, page, project_id, *, request_timeout_ms=8_000, read_budget_ms=30_000):
+    def __init__(self, page, project_id, *, canvas_file: str | None = None, request_timeout_ms=8_000, read_budget_ms=30_000):
         if not isinstance(project_id, str) or not _ID.fullmatch(project_id):
             raise ValueError('expected an exact Redframe project ID')
         if not 0 < request_timeout_ms <= read_budget_ms <= 60_000:
             raise ValueError('invalid Redframe request or read budget: require 0 < request_timeout_ms <= read_budget_ms <= 60000')
         self.page = page
+        self.canvas_file = validated_canvas_file(canvas_file)
         self.directory = f'/app/data/workspaces/{project_id}'
         self.timeout = request_timeout_ms
         self.read_budget = read_budget_ms
@@ -278,7 +292,7 @@ class RedframeWorkspace:
         return [{**item, 'attempts': history} for item, history in zip(first, attempts)]
 
     def read_canvas(self, *, budget_ms=None):
-        result, = self._read('canvas', {'path': _CANVAS_FILE}, budget_ms=budget_ms)
+        result, = self._read('canvas', {'path': self.canvas_file}, budget_ms=budget_ms)
         graph = result.get('graph')
         if result.get('error') is not None or result.get('status') != 200 or not _is_canvas(graph):
             attempts = result['attempts']
@@ -421,7 +435,7 @@ class RedframeWorkspace:
         if changed:
             raise ValueError('批量保存会改变视频生成记录：' + ', '.join(changed))
         result, = self._request('write', {
-            'path': _CANVAS_FILE, 'expected': expected_graph, 'graph': next_graph,
+            'path': self.canvas_file, 'expected': expected_graph, 'graph': next_graph,
         }, 1, min(self.read_budget, self.timeout * 2))
         status = result.get('status')
         if result.get('error') is not None or not isinstance(status, int) or not 200 <= status < 300:

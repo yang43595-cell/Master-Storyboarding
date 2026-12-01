@@ -13,7 +13,7 @@ if not __package__:
 
 from scripts.core.draft_delivery import draft_delivery_lock
 from scripts.core.io import read_json, sha256_json, write_json
-from scripts.core.project_kickoff import load_kickoff
+from scripts.core.project_kickoff import canvas_file_kwargs, load_kickoff, resolve_canvas_file
 from scripts.core.redframe_draft_ui import RedframeVideoDraftUI, _draft_data, _editor_node, canvas_nodes, open_workspace
 from scripts.core.redframe_image_ui import _ident
 from scripts.core.revision_store import require_production
@@ -65,7 +65,7 @@ def run(args, task_browser):
     path = (project / relative).resolve()
     if not path.is_relative_to(project):
         raise ValueError('生成回执须在本项目内')
-    with open_workspace(task_browser, target['target_url'], target['target_project_id']) as ws:
+    with open_workspace(task_browser, target['target_url'], target['target_project_id'], **canvas_file_kwargs(resolve_canvas_file(canvas))) as ws:
         ui = RedframeVideoDraftUI(ws.page, target['target_project_id'], target['target_url'], workspace=ws)
         ui.assert_target()
         if args.action == 'inspect':

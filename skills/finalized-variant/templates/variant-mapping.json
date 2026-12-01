@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0",
+  "label": "换角A",
+  "replacements": [
+    {"asset_id": "AST-02", "kind": "character", "direction": "将女一改为短发造型，保留动作和走位"}
+  ],
+  "dialogue_ids": [],
+  "reframe_shot_ids": [],
+  "notes": ""
+}
