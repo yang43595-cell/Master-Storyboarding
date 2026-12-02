@@ -53,9 +53,23 @@ def prune_canvas_for_variant(graph) -> tuple[dict, dict]:
     pruned = deepcopy(graph)
     nodes = pruned["nodes"]
     edges = pruned["edges"]
+    groups_with_children = {
+        n.get("parentNode") for n in nodes if isinstance(n, dict) and n.get("parentNode")
+    }
     removed = [n["id"] for n in nodes if n["type"] in {"remote-videoNode", "remote-videoGenerationNode"}]
     removed_ids = set(removed)
     kept = [n for n in nodes if n["id"] not in removed_ids]
+    surviving_parents = {
+        n.get("parentNode") for n in kept if isinstance(n, dict) and n.get("parentNode")
+    }
+    empty_groups = {
+        n["id"] for n in kept
+        if n.get("type") == "canvasGroup" and (n["id"] in groups_with_children) and (n["id"] not in surviving_parents)
+    }
+    if empty_groups:
+        removed.extend(n["id"] for n in kept if n["id"] in empty_groups)
+        removed_ids |= empty_groups
+        kept = [n for n in kept if n["id"] not in empty_groups]
     pruned["nodes"] = kept
     pruned["edges"] = [e for e in edges if e["source"] not in removed_ids and e["target"] not in removed_ids]
     stats = dict(before_nodes=len(nodes), after_nodes=len(kept), before_edges=len(edges),

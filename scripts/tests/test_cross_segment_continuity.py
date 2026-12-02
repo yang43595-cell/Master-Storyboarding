@@ -141,6 +141,12 @@ def test_xiaoguan_v1_cross_scene_same_office_and_single_mask_sup(tmp_path):
     segments[1]["materials"] = [m for m in segments[1]["materials"]
                                 if m.get("asset_id") != chars[-1] and chars[-1] not in m.get("entity_ids", [])]
     assert any("漏挂" in w and chars[-1] in w for w in warnings())
+    for s in shots[1:3]:
+        s["camera"]["framing"] = "中近景"
+        s["source_asset_requirement_ids"].remove(chars[-1])
+    assert all("漏挂" not in w for w in warnings())
+    segments[1]["parameters"] = {"aspect_ratio": "16:9"}
+    assert any("漏挂" in w for w in warnings())
     segments[1]["departed_character_ids"] = [chars[-1]]
     assert all("漏挂" not in w for w in warnings())
 
@@ -174,6 +180,37 @@ def test_status_reports_package_seams(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_kickoff", lambda project: {})
     assert cli.cmd_status(argparse.Namespace(project=tmp_path, package="video.json")) == 0
     assert "Jump Cut" in json.loads(capsys.readouterr().out)["seam_warnings"][0]
+
+
+@pytest.mark.parametrize("material,passes", [
+    (None, False),
+    ({"kind": "video", "role": "state_reference", "state_id": "film"}, False),
+    ({"kind": "image", "role": "layout", "state_id": "film"}, False),
+    ({"kind": "image", "role": "state_reference", "state_id": "other"}, False),
+    ({"kind": "image", "role": "state_reference", "state_id": "film", "source_shot_ids": ["SH-3"]}, False),
+    ({"kind": "image", "role": "state_reference", "state_id": "film", "source_shot_ids": ["SH-2"]}, True),
+])
+def test_explicit_seam_state_needs_matching_opening_image(tmp_path, material, passes):
+    from scripts.core.boundary_rules import validate_generation_boundaries
+
+    left = {**shot(1), "cut": {"exit": "动作完成"}}
+    board = scene([left, shot(2, framing="特写"), shot(3)])
+    segments = [
+        {"segment_id": "A", "source_shots": ["SH-1"]},
+        {"segment_id": "B", "source_shots": ["SH-2", "SH-3"],
+         "same_scene_split": {"from_segment_id": "A", "reason": "event_complete", "state_id": "film",
+                              "evidence": "动作完成", "source_boundary": {
+                                  "shot_id": "SH-1", "field": "cut.exit", "quote": "动作完成"}},
+         "materials": [material] if material else []},
+    ]
+    issues = scan_cross_segment_seam_issues(board, segments)
+    assert any("state_reference" in issue for issue in issues) is not passes
+    pkg = {"schema_version": "2.0", "generation_segments": segments}
+    if passes:
+        assert validate_generation_boundaries(pkg, board, tmp_path)["same_scene_boundaries_checked"] == 1
+    else:
+        with pytest.raises(ValueError, match="state_reference"):
+            validate_generation_boundaries(pkg, board, tmp_path)
 
 
 @pytest.mark.parametrize("source", ["source_narrative", "manifest", "current_manifest", "unavailable"])
@@ -305,6 +342,8 @@ def test_office_supplement_full_workflow(tmp_path, capsys):
     seam, = plan["recommended_seam_supplements"]
     assert [(m["mode"], m["roles"]) for m in seam["recommended_modes"]] == [
         ("scene_position_map", ["layout", "spatial_anchor"]), ("featureless_layout_anchor", ["layout", "state_reference"])]
+    assert all("平视主导机位" in m["composition"] and "scene_states" in m["composition"]
+               for m in seam["recommended_modes"])
     assert seam["boundary_shots"] == [left["shot_ids"][-1], right["shot_ids"][0]]
     assert seam["required_source_shot_ids"] == left["shot_ids"] + right["shot_ids"] == shots
 
@@ -579,3 +618,101 @@ def test_put_assets_explains_invalid_fields(tmp_path, field, value):
         narrative.main(["put-assets", "--project", str(tmp_path), "--package", "draft.json",
                         "--input", str(tmp_path / "assets.json")])
     assert json.loads((tmp_path / "draft.json").read_text()) == {"status": "draft"}
+
+
+def test_same_scene_earlier_props_context_and_two_tier_seam_warnings(tmp_path):
+    narrative = {
+        "asset_requirements": [
+            {"asset_id": "AST-CH-01", "category": "CHARACTER", "name": "林母"},
+            {"asset_id": "AST-LOC-01", "category": "LOCATION", "name": "餐厅"},
+            {"asset_id": "AST-LOC-02", "category": "LOCATION", "name": "卧室"},
+            {
+                "asset_id": "AST-PR-01",
+                "category": "PROP",
+                "name": "双层不锈钢保温饭盒",
+                "identity_constraints": ["米白外层双层保温饭盒，金属内胆"],
+            },
+            {
+                "asset_id": "AST-PR-02",
+                "category": "PROP",
+                "name": "透明塑料盒沙拉",
+                "image_decision": "无需独立图",
+                "identity_constraints": ["透明一次性塑料餐盒"],
+            },
+        ]
+    }
+    shots = [
+        {**shot(1, framing="中景"), "source_asset_requirement_ids": ["AST-CH-01", "AST-LOC-01", "AST-PR-01"],
+         "action": "林母将保温饭盒放在餐桌上并揭开盒盖", "cut": {"exit": "保温饭盒已揭盖置于桌面"}},
+        {**shot(2, framing="面部特写"), "source_asset_requirement_ids": ["AST-CH-01", "AST-LOC-01"],
+         "action": "林母抬头望向门口"},
+        {**shot(3, framing="过肩近景"), "source_asset_requirement_ids": ["AST-CH-01", "AST-LOC-01"],
+         "action": "林母收回视线"},
+        {**shot(4, framing="中景"), "source_asset_requirement_ids": ["AST-CH-01", "AST-LOC-02"],
+         "action": "林母走入卧室"},
+    ]
+    board = {"scenes": [{"scene_id": "S01", "shots": shots[:3]}, {"scene_id": "S02", "shots": shots[3:]}]}
+    ctx = {
+        "project": tmp_path,
+        "storyboard": board,
+        "narrative": narrative,
+        "ready_assets": {"AST-PR-01": ["AST-PR-01@PROP_MAIN"]},
+        **cli._shot_index(board),
+    }
+    earlier = cli._build_same_scene_earlier_props(ctx, ["SH-3"])
+    assert len(earlier) == 1
+    assert earlier[0]["asset_id"] == "AST-PR-01"
+    assert earlier[0]["binding"] == "AST-PR-01@PROP_MAIN"
+    assert earlier[0]["in_current_shots"] is False
+    assert earlier[0]["last_seen_shot"] == "SH-1"
+    assert earlier[0]["last_action"] == "保温饭盒已揭盖置于桌面"
+    assert earlier[0]["state_source"] == "director_plan"
+    assert cli._build_same_scene_earlier_props(ctx, ["SH-4"]) == []
+
+    seg1 = {
+        "segment_id": "SEG-01",
+        "source_shots": ["SH-1"],
+        "materials": [{"asset_id": "AST-CH-01"}, {"asset_id": "AST-PR-01", "role": "prop"}],
+        "prompt": "[分镜正文]\n中景：林母把双层不锈钢保温饭盒放到餐桌上并揭盖。\n[声音]\n<桌面轻响>，无 BGM。",
+    }
+    # Desktop completely out of frame & no mention -> 0 prop warnings
+    seg2_offscreen = {
+        "segment_id": "SEG-02",
+        "source_shots": ["SH-2"],
+        "materials": [{"asset_id": "AST-CH-01"}],
+        "prompt": "[分镜正文]\n面部特写：林母抬头望向玄关方向，神情克制。\n[声音]\n<室内安静底声>，无 BGM。",
+    }
+    assert scan_cross_segment_seam_issues(board, [seg1, seg2_offscreen], narrative=narrative) == []
+
+    # 2 cuts later: [声音] mentions generic "饭盒" -> Tier 2 check reminder (even if a layout map carries AST-PR-01 in entity_ids)
+    seg3_audio_generic = {
+        "segment_id": "SEG-03",
+        "source_shots": ["SH-3"],
+        "materials": [
+            {"asset_id": "AST-CH-01"},
+            {"artifact_id": "SUP-05", "role": "layout", "roles": ["layout", "spatial_anchor"],
+             "entity_ids": ["AST-CH-01", "AST-PR-01"], "path": "05_分镜/SUP-05_位置关系图.png"},
+        ],
+        "prompt": "[分镜正文]\n过肩近景：林母垂眸轻叹。\n[声音]\n<塑料饭勺轻碰饭盒边声>，无 BGM。",
+    }
+    w_tier2 = scan_cross_segment_seam_issues(board, [seg1, seg2_offscreen, seg3_audio_generic], narrative=narrative)
+    assert any("SEG-03 提及「饭盒」" in w and "AST-PR-01（双层不锈钢保温饭盒）" in w and "AST-PR-02" not in w and "排除纯画外音" in w for w in w_tier2)
+
+    # Visual body explicitly mentions "保温饭盒" without mounting AST-PR-01 -> Tier 1 missing-prop reminder
+    seg3_visual_exact = {
+        "segment_id": "SEG-03",
+        "source_shots": ["SH-3"],
+        "materials": [{"asset_id": "AST-CH-01"}],
+        "prompt": "[分镜正文]\n过肩近景：林母伸手将桌上的保温饭盒往中间推了推。\n[声音]\n<室内底声>，无 BGM。",
+    }
+    w_tier1 = scan_cross_segment_seam_issues(board, [seg1, seg2_offscreen, seg3_visual_exact], narrative=narrative)
+    assert any("SEG-03 正文提及前序同空间道具 AST-PR-01（双层不锈钢保温饭盒），疑似漏挂该道具母图" in w for w in w_tier1)
+
+    # Different physical space (SH-4 bedroom) -> chain broken, 0 prop warning
+    seg4_other_room = {
+        "segment_id": "SEG-04",
+        "source_shots": ["SH-4"],
+        "materials": [{"asset_id": "AST-CH-01"}],
+        "prompt": "[分镜正文]\n中景：林母走进卧室想起刚才的保温饭盒。\n[声音]\n<脚步声>，无 BGM。",
+    }
+    assert scan_cross_segment_seam_issues(board, [seg1, seg2_offscreen, seg4_other_room], narrative=narrative) == []

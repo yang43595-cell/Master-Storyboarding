@@ -1,10 +1,13 @@
 from contextlib import nullcontext
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import redframe_video_task as cli
+from scripts.core.draft_delivery import DELIVERY_RECEIPT
 from scripts.core.io import read_json, sha256_json, write_json
+from scripts.core.manifest_store import MANIFEST_PATH, digest
 from scripts.core.redframe_workspace import DEFAULT_CANVAS_FILE, REDFRAME_ORIGIN, RedframeWorkspace
 
 
@@ -97,3 +100,86 @@ def test_wrong_task_hint_never_pins_it_to_unknown_click_receipt():
     with pytest.raises(ValueError, match='指定任务 ID 不符'):
         cli.poll(ws, record, 0, lambda: pytest.fail('incorrect receipt saved'), expected_task='other-job')
     assert record == {'phase': 'submission_unknown'}
+
+
+def test_audit_canvas_compares_registered_variant_and_reads_outputs(tmp_path, monkeypatch, capsys):
+    target = {'target_url': f'{REDFRAME_ORIGIN}/#/workspace?canvasId=variant',
+              'target_project_id': 'project', 'canvas_file': '画布2.json'}
+    monkeypatch.setattr(cli, 'load_kickoff', lambda _: {'canvas': {**target, 'platform': 'redframe'}})
+    current_path = tmp_path / '06_视频/VID-R07.json'
+    write_json(current_path, {'generation_segments': [
+        {'segment_id': 'SEG-01', 'prompt': '近景：看向 @图片1 手背。 确认留膜。'},
+        {'segment_id': 'SEG-02', 'prompt': '中景：推门入室。'},
+    ]})
+    source = {'artifact_id': 'VID-R07', 'revision': 'R07', 'sha256': digest(current_path)}
+    old = {'artifact_id': 'VID-R06', 'revision': 'R06', 'sha256': 'a' * 64}
+    write_json(tmp_path / MANIFEST_PATH, {'artifacts': [
+        {'status': 'current', 'logical_id': 'video.prompt', 'artifact_id': 'VID-R07', 'revision': 'R07',
+         'checksum': source['sha256'], 'path_or_url': '06_视频/VID-R07.json'},
+        {'status': 'superseded', 'logical_id': 'video.prompt', 'artifact_id': 'VID-R06'},
+    ]})
+    readbacks = {
+        'R07': [
+            ('current', 'SEG-01', '近景：看向 @图片1 手背。 确认留膜。'),
+            ('overwritten', 'SEG-02', '中景：推门入室。'),
+        ],
+        'R06': [('historical', 'SEG-02', '旧版：留在走廊。')],
+    }
+    receipts = {}
+    for version, rows in readbacks.items():
+        directory = f'06_视频/草稿回读/{version}'
+        drafts = []
+        for node_id, segment, prompt in rows:
+            binding = {**target, 'source': source if version == 'R07' else old, 'segment_id': segment}
+            receipts[sha256_json(binding)] = {'binding': binding, 'node_id': node_id,
+                                             'phase': 'readback_complete', 'readback_path': directory}
+            drafts.append({'node_id': node_id, 'source_segment_id': segment, 'prompt': prompt})
+        frozen = {**target, 'revision': version, 'source_artifacts': [source if version == 'R07' else old],
+                  'drafts': drafts}
+        observed = {**target, 'revision': version, 'phase': 'after_refresh', 'drafts': drafts}
+        write_json(tmp_path / directory / 'frozen.json', frozen)
+        write_json(tmp_path / directory / 'observed.json', observed)
+        write_json(tmp_path / directory / 'formal_readback.json',
+                   {'ok': True, 'native_refresh_binding': 'selected_fields_match',
+                    'frozen_sha256': sha256_json(frozen), 'observed_sha256': sha256_json(observed)})
+    external = {**target, 'canvas_file': DEFAULT_CANVAS_FILE, 'source': source, 'segment_id': 'SEG-02'}
+    receipts[sha256_json(external)] = {'binding': external, 'node_id': 'untracked', 'phase': 'node_observed'}
+    write_json(tmp_path / DELIVERY_RECEIPT, {'draft_receipts': receipts})
+
+    def video(node_id, prompt, **data):
+        return {'id': node_id, 'type': 'remote-videoGenerationNode',
+                'data': {'label': node_id, 'prompt': prompt, **data}}
+
+    graph = {'nodes': [
+        video('current', ' 近景：看向 {{ref 1}} 手背。\n 确认留膜。 {{ref 2}} {{ref 3}} '),
+        video('overwritten', '旧版：留在走廊。', videoTask={'id': 'running', 'startedAt': 400},
+              draft={'sourceTaskId': 'done', 'createdAt': 300, 'path': 'assets/overwritten/out.mp4'},
+              outputs={'video': {'value': {'url': 'assets/overwritten/out.mp4'}}}),
+        video('historical', '旧版：留在走廊。', draftHistory={'assets/historical/old.mp4': {'taskId': 'old'}}),
+        video('untracked', '其他内容', videoTask={'id': 'pending'}),
+        {'id': 'image', 'type': 'remote-imageGenerationNode'},
+    ]}
+
+    def workspace(browser, url, project_id, **kw):
+        assert (browser, url, project_id, kw) == (sentinel, target['target_url'], 'project',
+                                                 {'canvas_file': target['canvas_file']})
+        return nullcontext(SimpleNamespace(read_canvas=lambda: graph))
+
+    sentinel = object()
+    monkeypatch.setattr(cli, 'open_workspace', workspace)
+    before = {path: path.read_bytes() for path in tmp_path.rglob('*.json')}
+    assert cli.main(['audit-canvas', '--project', str(tmp_path)], task_browser=sentinel) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report['current_artifact'] == source
+    rows = {row['node_id']: row for row in report['nodes']}
+    assert list(rows) == ['current', 'overwritten', 'historical', 'untracked']
+    assert rows['current']['label'] == 'current'
+    assert [(row['matches_current_artifact'], row['matches_delivery_receipt'], row['stale_overwrite_detected'])
+            for row in rows.values()] == [(True, True, False), (False, False, True),
+                                         (False, True, False), (False, None, False)]
+    assert [(row['has_video_output'], row['taskId'], row['output_path']) for row in rows.values()] == [
+        (False, None, None), (True, 'running', 'assets/overwritten/out.mp4'),
+        (True, 'old', 'assets/historical/old.mp4'), (False, 'pending', None),
+    ]
+    assert rows['overwritten']['output_task_id'] == 'done'
+    assert {path: path.read_bytes() for path in tmp_path.rglob('*.json')} == before

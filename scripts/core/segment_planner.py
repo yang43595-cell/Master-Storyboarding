@@ -13,7 +13,8 @@ EVENT_COMPLETE = re.compile(r"收束|收尾|完成|结束|落定|告一段落")
 PRODUCT_ACTION = re.compile(r"配料|掰管|挤料|搅拌|蘸取|刷涂|涂抹|薄涂")
 COST = {"time_ellipsis": 0, "state_change": 1, "reaction_landed": 2,
         "event_complete": 2, "axis_change": 2, "sentence_end": 11, "shot_boundary": 16,
-        "action_continues": 65, "question_answer": 65, "interruption": 65}
+        "action_continues": 180, "question_answer": 65, "interruption": 65}
+CUT_DENSITY_THRESHOLD = 0.32
 
 
 @dataclass(frozen=True)
@@ -81,7 +82,7 @@ def classify_boundary(left, right, state_change=False):
     if known:
         # A declared dependency takes precedence over a soft landing cue.
         protected = [h for h in known if COST[h] >= 65]
-        return Boundary(min(protected or known, key=COST.get), "explicit")
+        return Boundary(protected[0] if protected else min(known, key=COST.get), "explicit")
     handoff = cut.get("handoff", "")
     ending = cut.get("exit", "")
     if MOTION.search(handoff):
@@ -111,9 +112,13 @@ def asset_kind(asset_id, categories=None, roles=(), output_id=""):
     if category:
         if category in {"LOCATION", "SCENE", "ENVIRONMENT"}:
             return "location"
+        if category in {"PROP", "ORDINARY_PROP"}:
+            return "prop"
         return "character" if category in {"CHARACTER", "PERSON"} else "other"
     if asset_id.startswith("AST-LOC-") or {"scene", "scene_background", "environment"}.intersection(roles):
         return "location"
+    if asset_id.startswith("AST-PR-") or (not asset_id.startswith(("AST-PRD-", "SUP-")) and "prop" in roles):
+        return "prop"
     if asset_id.startswith("AST-CH-"):
         return "character"
     if (not asset_id.startswith(("AST-PR-", "AST-PRD-", "SUP-")) and "character" in roles
@@ -282,24 +287,32 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categ
     same_space = [same_space_seam(left, right, scene_ids[i], scene_ids[i + 1], boundaries[i].mandatory,
                                  asset_categories=asset_categories)
                   for i, (left, right) in enumerate(zip(shots, shots[1:]))]
+    space_crossings = [not same and "intercut" not in shots[i].get("cut_hints", [])
+                       and "intercut" not in shots[i].get("cut", {}).get("cut_hints", [])
+                       for i, same in enumerate(same_space)]
     seams = [evaluate_same_scene_seam(left, right) if same_space[i] else (0.0, None)
              for i, (left, right) in enumerate(zip(shots, shots[1:]))]
     references = [product_refs(s, product_catalog) for s in shots]
     operations = [len(PRODUCT_ACTION.findall(s.get("action", ""))) for s in shots]
 
-    # best[end] is the least cost of a complete prefix, including its outgoing cut.
+    # Minimize space crossings before scoring duration and outgoing edits.
+    # A short transition can still cross space when a legal split needs it.
     n = len(shots)
-    best = [0.0] + [inf] * n
+    unreachable = (inf, inf)
+    best = [(0, 0.0)] + [unreachable] * n
     previous = [None] * (n + 1)
     for start in range(n):
-        if best[start] == inf:
+        if best[start] == unreachable:
             continue
+        crossings, prefix_cost = best[start]
         seconds, actions = 0.0, 0
         refs, active_states = set(), {}
         for i in range(start, n):
             seconds = round(seconds + durations[i], 9)
             if seconds > max_duration or conflicting_states(active_states, shot_states[i]):
                 break
+            if i > start and space_crossings[i - 1]:
+                crossings += 1
             active_states.update(shot_states[i])
             refs.update(references[i])
             actions += operations[i]
@@ -308,29 +321,28 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categ
                 # Internal edits per second and distinct action clips are soft costs only.
                 density = (i - start) / seconds
                 warnings = []
-                if density > 0.5:
-                    warnings.append("段内切点密度超过每秒 0.5 次")
+                if density > CUT_DENSITY_THRESHOLD:
+                    warnings.append(f"段内切点密度超过每秒 {CUT_DENSITY_THRESHOLD} 次")
                 if len(refs) > 4:
                     warnings.append("产品动作视频超过 4 条")
-                cost = best[start] + _duration_cost(seconds, target_duration, bool(refs) or actions >= 2)
-                cost += max(0, density - 0.5) * 8 + max(0, len(refs) - 4) * 2
+                cost = prefix_cost + _duration_cost(seconds, target_duration, bool(refs) or actions >= 2)
+                cost += max(0, density - CUT_DENSITY_THRESHOLD) * 8 + max(0, len(refs) - 4) * 2
                 if i + 1 < n:
                     seam_cost, seam_warn = seams[i]
                     cost += COST[boundary.reason] + seam_cost
                     if seam_warn:
                         warnings.append(seam_warn)
-                    if not same_space[i] and not boundary.mandatory:
-                        cost -= 1
                     if boundary.source == "explicit" and COST[boundary.reason] < 65:
                         cost -= 2
-                if cost < best[i + 1]:
-                    best[i + 1] = cost
+                score = (crossings, cost)
+                if score < best[i + 1]:
+                    best[i + 1] = score
                     previous[i + 1] = (start, seconds, warnings)
             if boundary.mandatory:
                 break
 
-    if best[n] == inf:
-        stuck = max(i for i, cost in enumerate(best) if cost < inf)
+    if best[n] == unreachable:
+        stuck = max(i for i, score in enumerate(best) if score != unreachable)
         return {"segments": [], "diagnostics": [{"shot_id": shots[stuck]["shot_id"],
                 "reason": "no_legal_partition", "max_duration": max_duration,
                 "detail": "余下镜头无法在硬切点和相容状态范围内组成至少 4 秒的完整生成段"}]}

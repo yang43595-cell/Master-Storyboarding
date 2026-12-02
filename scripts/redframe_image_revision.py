@@ -1,12 +1,14 @@
 """Resume a single Redframe candidate from its existing production request and sources."""
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
 import sys
+import time
+from dataclasses import dataclass
 
 from PIL import Image
 
@@ -22,9 +24,10 @@ from scripts.core.project_kickoff import (
     require_canvas_title, resolve_canvas_file,
     resolve_product_pack,
 )
+from scripts.core.redframe_draft_ui import apply_group_layout_to_graph, plan_template_canvas_layout, probe_canvas_media_sizes
 from scripts.core.redframe_image_ui import (ImageUIError, _canvas_id, _ident, _one, image_browser_session,
-                                             image_resume_step, project_receipt_sources as _project_receipt_sources)
-from scripts.core.redframe_workspace import _image_output_path
+                                             image_resume_step, _valid_face_certificate, project_receipt_sources as _project_receipt_sources)
+from scripts.core.redframe_workspace import RedframeWorkspace, RedframeWorkspaceError, _image_output_path
 from scripts.core.revision_store import require_production
 
 def _resolve_model(raw_model):
@@ -184,31 +187,25 @@ def check_preparation(project, request, plan, actor_id, task_id, context_id):
 def new_card_point(ui, original_node):
     locator = ui.focus(original_node)
     box = locator.bounding_box()
-    point = ui.page.evaluate("""box => {
-      const origin = [box.x + box.width + 50, box.y];
-      const width = Math.max(160, box.width), height = Math.max(140, box.height);
-      const occupied = [...document.querySelectorAll('.vue-flow__node')].map(n=>n.getBoundingClientRect());
-      const points = [];
-      for (let y=100; y<innerHeight-180; y+=80) for (let x=100; x<innerWidth-220; x+=100) {
-        if (x+width < innerWidth-35 && y+height < innerHeight-55 &&
-            !occupied.some(r=>r.left<x+width && r.right>x && r.top<y+height && r.bottom>y) &&
-            [[0,0],[width,0],[0,height],[width,height]].every(([dx,dy]) =>
-            document.elementFromPoint(x+dx,y+dy)?.classList.contains('vue-flow__pane')))
-          points.push([x,y]);
-      }
-      return points.sort((a,b)=>Math.hypot(a[0]-origin[0],a[1]-origin[1])-
-        Math.hypot(b[0]-origin[0],b[1]-origin[1]))[0];
-    }""", box)
-    if not point:
-        raise ValueError('本视口没有可核实的候选空位')
-    return point
+    return viewport_empty_point(ui, origin=[box['x'] + box['width'] + 50, box['y']])
 
 
-def _scan_empty_point(ui, width=180, height=160):
+def _scan_empty_point(ui, width=540, height=480, origin=None):
     viewport = getattr(ui.page, 'viewport_size', None) or {}
     vw, vh = viewport.get('width'), viewport.get('height')
-    point = ui.page.evaluate("""({width, height, vw, vh}) => {
-      const occupied = [...document.querySelectorAll('.vue-flow__node')].map(n => n.getBoundingClientRect());
+    point = ui.page.evaluate("""({width, height, vw, vh, origin}) => {
+      const layer = document.querySelector('.vue-flow__transformationpane');
+      const transform = layer && getComputedStyle(layer).transform;
+      const scale = transform && transform !== 'none' ? new DOMMatrix(transform).a : 1;
+      width *= scale;
+      height *= scale;
+      const occupied = [...document.querySelectorAll('.vue-flow__node')].map(n => {
+        const r = n.getBoundingClientRect();
+        const reserve = n.classList.contains('vue-flow__node-remote-imageGenerationNode');
+        return {left:r.left, top:r.top, right:reserve ? Math.max(r.right,r.left+width) : r.right,
+                bottom:reserve ? Math.max(r.bottom,r.top+height) : r.bottom};
+      });
+      const points = [];
       const limitX = (vw ? Math.min(innerWidth, vw) : innerWidth) - 35 - width;
       const limitY = (vh ? Math.min(innerHeight, vh) : innerHeight) - 55 - height;
       for (let y = 80; y <= limitY; y += 60) {
@@ -216,26 +213,28 @@ def _scan_empty_point(ui, width=180, height=160):
           if (!occupied.some(r => r.left < x + width && r.right > x && r.top < y + height && r.bottom > y) &&
               [[0, 0], [width, 0], [0, height], [width, height]].every(([dx, dy]) =>
                 document.elementFromPoint(x + dx, y + dy)?.classList.contains('vue-flow__pane'))) {
-            return [x, y];
+            if (!origin) return [x, y];
+            points.push([x, y]);
           }
         }
       }
-      return null;
-    }""", {'width': width, 'height': height, 'vw': vw, 'vh': vh})
+      return points.sort((a,b) => Math.hypot(a[0]-origin[0],a[1]-origin[1]) -
+                                   Math.hypot(b[0]-origin[0],b[1]-origin[1]))[0];
+    }""", dict(width=width, height=height, vw=vw, vh=vh, origin=origin))
     if point and vw and vh and (not 0 < point[0] < vw or not 0 < point[1] < vh):
         return None
     return point
 
 
-def viewport_empty_point(ui, width=180, height=160):
-    point = _scan_empty_point(ui, width=width, height=height)
+def viewport_empty_point(ui, width=540, height=480, origin=None):
+    point = _scan_empty_point(ui, width=width, height=height, origin=origin)
     if point is not None:
         return point
     if callable(getattr(ui, 'fit_view', None)):
         ui.fit_view()
     else:
         ui._click(ui.page.get_by_role('button', name='适应视图', exact=True), 'fit canvas')
-    point = _scan_empty_point(ui, width=width, height=height)
+    point = _scan_empty_point(ui, width=width, height=height, origin=origin)
     if not point:
         raise ValueError('本视口没有可核实的候选空位')
     return point
@@ -276,14 +275,16 @@ def _resume_locked_node(ui, project, canvas_id, receipt, save, pick_point, recov
         return ui.resume_image_node(receipt, lambda _: save(), *point)
 
 
-def _finalize_image_output(ui, project, receipt, save, destination, *, output_kind):
+def _finalize_image_output(ui, project, receipt, save, destination, *, output_kind, arrange=True, refreshed_nodes=None):
     if not receipt.get('image_result'):
         receipt['image_result'] = ui.query(receipt, timeout=180)
         save()
     result = ui.finish_asset_image(project, receipt, save, output_kind=output_kind)
-    ui.page.reload(wait_until='domcontentloaded')
-    ui.assert_target()
-    node = _one(ui.workspace.read_canvas()['nodes'], result['node_id'])
+    if refreshed_nodes is None:
+        ui.page.reload(wait_until='domcontentloaded')
+        ui.assert_target()
+        refreshed_nodes = ui.workspace.read_canvas()['nodes']
+    node = _one(refreshed_nodes, result['node_id'])
     if _image_output_path(node) != result['output']:
         raise ValueError('刷新后未找到这次提交的原图')
     # The origin and node-owned output URL have been checked by assert_target/_image_output_path.
@@ -310,6 +311,22 @@ def _finalize_image_output(ui, project, receipt, save, destination, *, output_ki
                                sha256=checksum, dimensions=list(im.size))
     receipt['canvas_verified_phase'] = 'after_refresh'
     save()
+    if arrange:
+        _arrange_image_cards(ui)
+
+
+def _arrange_image_cards(ui):
+    if isinstance(getattr(ui, 'workspace', None), RedframeWorkspace):
+        try:
+            graph_now = ui.workspace.read_canvas()
+            hints = probe_canvas_media_sizes(ui.workspace, graph_now)
+            layout_plan, _ = plan_template_canvas_layout(
+                graph_now, draft_ids=None, size_hints=hints, protect_generated=True)
+            arranged = apply_group_layout_to_graph(graph_now, layout_plan)
+            if arranged != graph_now:
+                ui.workspace.write_canvas(graph_now, arranged)
+        except RedframeWorkspaceError:
+            pass
 
 
 def _write_configure_submit(ui, node, parts, settings, sources, receipt, save):
@@ -482,16 +499,28 @@ def _selected_pack(kickoff):
             if product and product.get('mode', 'none') != 'none' and 'reference_pack_revision' in product else None)
 
 
-def create_plan(project, request, output_arg=None):
+def create_plan(project, request, output_arg=None, *, target_spec=None, upload=False):
     require_production(project)
     raw = request.read_bytes()
-    spec = json.loads(raw)
+    spec = json.loads(raw) if target_spec is None else target_spec
     target = _single_target(spec)
     if spec.get('previous_target'):
         raise ValueError('已绑定 previous_target 的请求须走单图返修入口')
     ast, _, output = target.partition('@')
     kickoff = load_kickoff(project) or {}
     canvas, grant = kickoff.get('canvas') or {}, kickoff.get('image_generation') or {}
+    if upload:
+        if canvas.get('platform') != 'redframe':
+            raise ValueError('直传需要项目已登记的红帧画布')
+        destination = project_path(project, spec['output_path'])
+        if destination.suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp'}:
+            raise ValueError('直传仅接受项目内的 PNG/JPEG/WebP 图片')
+        return dict(target=target, destination=destination, output_path=destination.relative_to(project).as_posix(),
+                    project_id=_ident(canvas['target_project_id']), canvas_id=_canvas_id(canvas['target_url']),
+                    canvas_title=require_canvas_title(canvas), canvas_url=canvas['target_url'],
+                    canvas_file=resolve_canvas_file(canvas), output_kind=spec.get('output_kind')
+                    or (spec.get('image_output_kinds') or {}).get(target), spec=spec,
+                    request_sha256=hashlib.sha256(raw).hexdigest())
     if canvas.get('platform') != 'redframe' or grant.get('provider') != 'redframe':
         raise ValueError('项目开工单缺少红帧画布或生图授权')
     project_id = _ident(canvas.get('target_project_id'))
@@ -590,22 +619,41 @@ def run_create(ui, project, plan, receipt, save, *, recovered_node=None):
                 ui.ensure_asset_card(project, ast, kind, src_id, entry['sha256'], receipt, save)
             sources[src_id] = entry['sha256']
 
-        def pick_card_point():
-            if sources:
-                try:
-                    return new_card_point(ui, list(sources)[-1])
-                except (ValueError, ImageUIError, AttributeError, TypeError):
-                    pass
-            return viewport_empty_point(ui)
-
-        node = _resume_locked_node(ui, project, plan['canvas_id'], receipt, save, pick_card_point, recovered_node)
-        ui.rename(node, plan['destination'].stem)
-        parts = [plan['prompt']]
-        for i, (source, role) in enumerate(zip(sources, plan['source_roles']), 1):
-            ui.connect(source, node)
-            parts.append(dict(index=i, source_id=source, text=role))
-        _write_configure_submit(ui, node, parts, plan['settings'], sources, receipt, save)
+        _submit_create(ui, project, plan, receipt, save, sources, plan['source_roles'], recovered_node)
     _finalize_image_output(ui, project, receipt, save, plan['destination'], output_kind=plan['output_kind'])
+    if plan['spec'].get('requires_face_certification'):
+        result = receipt['image_result']
+        _certify_output(ui, receipt, save, result['node_id'], result['output'], receipt['file']['sha256'])
+    if receipt.pop('batch_error', None):
+        save()
+
+
+def _submit_create(ui, project, plan, receipt, save, sources, roles, recovered_node=None):
+    def pick_card_point():
+        if sources:
+            try:
+                return new_card_point(ui, list(sources)[-1])
+            except (ValueError, ImageUIError, AttributeError, TypeError):
+                pass
+        return viewport_empty_point(ui)
+
+    node = _resume_locked_node(ui, project, plan['canvas_id'], receipt, save, pick_card_point, recovered_node)
+    ui.rename(node, plan['destination'].stem)
+    parts = [plan['prompt']]
+    for i, (source, role) in enumerate(zip(sources, roles), 1):
+        ui.connect(source, node)
+        parts.append(dict(index=i, source_id=source, text=role))
+    _write_configure_submit(ui, node, parts, plan['settings'], sources, receipt, save)
+
+
+def _create_complete(project, plan, receipt):
+    if receipt.get('batch_error') or image_resume_step(project, receipt) != 'review_local_file':
+        return False
+    if plan['spec'].get('requires_face_certification'):
+        result = receipt['image_result']
+        record = receipt.get('face_certifications', {}).get(result['node_id'], {})
+        return _valid_face_certificate(record.get('faceCertification'), result['output'], receipt['file']['sha256'])
+    return True
 
 
 def create_cli(argv, *, host_browser=None):
@@ -636,7 +684,7 @@ def create_cli(argv, *, host_browser=None):
         receipt = _existing_create_receipt(receipt_path, plan)
         plan['destination'] = project_path(project, receipt.get('output_path', plan['output_path']))
         _bind_receipt(project, ownership, receipt_path, receipt)
-        if image_resume_step(project, receipt) != 'review_local_file':
+        if not _create_complete(project, plan, receipt):
             if host_browser is None:
                 sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
                 from headless_edge import task_browser as host_browser
@@ -662,10 +710,302 @@ def _existing_create_receipt(path, plan):
     return receipt
 
 
+@dataclass
+class BatchImage:
+    request: Path
+    path: Path
+    ownership: Path
+    plan: dict
+    receipt: dict
+    sources: dict
+    roles: list
+    error: str = ''
+
+    def save(self):
+        write_json(self.path, self.receipt)
+
+    def fail(self, exc):
+        self.error = str(exc)
+        self.receipt['batch_error'] = self.error
+        self.save()
+
+
+def _batch_specs(spec):
+    targets = spec.get('targets')
+    if targets is None:
+        if len(_image_targets(spec)) == 1:
+            return [spec]
+        targets = _image_targets(spec)
+    if not isinstance(targets, list) or not targets:
+        raise ValueError('targets 须为非空数组')
+    common = {k: v for k, v in spec.items() if k not in ('targets', 'target', 'image_targets')}
+    rows = []
+    for item in targets:
+        row = {**common, **(item if isinstance(item, dict) else {'target': item})}
+        target = _single_target(row)
+        if target in spec.get('output_paths', {}):
+            row['output_path'] = spec['output_paths'][target]
+        rows.append(row)
+    return rows
+
+
+def _batch_jobs(project, requests, upload):
+    jobs = []
+    used_paths = set(requests)
+    used_targets = set()
+    for request in requests:
+        raw = request.read_bytes()
+        rows = _batch_specs(json.loads(raw))
+        for index, row in enumerate(rows, 1):
+            plan = create_plan(project, request, target_spec=row, upload=upload)
+            if plan['request_sha256'] != hashlib.sha256(raw).hexdigest():
+                raise ValueError('预检期间请求已变化')
+            if upload:
+                with Image.open(plan['destination']) as im:
+                    im.verify()
+                plan['upload_sha256'] = sha256_file(plan['destination'])
+            suffix = f'.{index}' if len(rows) > 1 else ''
+            path = project_path(project, row.get('receipt') or request.with_name(
+                f'{request.stem}{suffix}.{"upload" if upload else "create"}.receipt.json'))
+            ownership = _request_ownership(project, plan)
+            if len(rows) > 1 or upload:
+                ownership = ownership.with_stem(ownership.stem + suffix + ('.upload' if upload else ''))
+            path = _owned_receipt(project, ownership, path)
+            if (path.suffix != '.json' or path in used_paths or path.is_relative_to(ownership.parent)
+                    or plan['target'] in used_targets):
+                raise ValueError('批次内目标和回执须唯一且独立于请求与登记目录')
+            used_targets.add(plan['target'])
+            used_paths.add(path)
+            if upload:
+                receipt = read_json(path) if path.exists() else dict(
+                    mode='upload-sources', target=plan['target'], request_sha256=plan['request_sha256'])
+                if (receipt.get('mode'), receipt.get('target'), receipt.get('request_sha256')) != (
+                        'upload-sources', plan['target'], plan['request_sha256']):
+                    raise ValueError(f'回执已被占用：{path}')
+                if receipt.get('file', {}).get('sha256', plan['upload_sha256']) != plan['upload_sha256']:
+                    raise ValueError('已登记的直传源图字节发生变化，请另建请求和回执')
+            else:
+                receipt = _existing_create_receipt(path, plan)
+                destination = project_path(project, receipt['output_path'])
+                # The downloaded format determines the suffix.
+                stem = destination.with_suffix('')
+                if stem in used_paths:
+                    raise ValueError('多目标须分别指定 output_path')
+                used_paths.add(stem)
+                plan['destination'] = destination
+            jobs.append(BatchImage(request, path, ownership, plan, receipt, {}, []))
+    return jobs
+
+
+def _canvas_image_hashes(ui, nodes):
+    """Return only observed original bytes, keyed by native node identity."""
+    observed = {}
+    for start in range(0, len(nodes), 12):
+        batch = nodes[start:start + 12]
+        rows = ui.workspace.digest_image_outputs(batch)
+        for node, row in zip(batch, rows, strict=True):
+            if row['node_id'] != node['id']:
+                raise ValueError('画布原件摘要与请求节点不一致')
+            if row.get('status') == 200 and row.get('sha256') and not row.get('error'):
+                observed[node['id']] = (row['sha256'], _image_output_path(node))
+    return observed
+
+
+def _prepare_batch_sources(ui, project, jobs, upload):
+    need = [j for j in jobs if upload or not j.receipt.get('image_submission') and j.plan['source_entries']]
+    if not need:
+        return
+    ui.assert_target()
+    nodes = [n for n in ui.workspace.read_canvas()['nodes'] if n['type'] in
+             ('remote-imageNode', 'remote-imageGenerationNode') and _image_output_path(n)]
+    observed = _canvas_image_hashes(ui, nodes)
+    known = {sha: ident for ident, (sha, _) in observed.items()}
+    indexed = {n["id"]: n for n in nodes}
+    for job in need:
+        plan = job.plan
+        if upload:
+            entries = [dict(path=plan['destination'], sha256=plan['upload_sha256'], asset=None)]
+        else:
+            entries = plan['source_entries']
+        try:
+            for index, entry in enumerate(entries):
+                sha, path = entry['sha256'], entry['path']
+                node_id = known.get(sha)
+                if not upload:
+                    preferred = _match_source_node(entry, index, plan['spec'], known, indexed)
+                    if preferred and observed.get(preferred, (None,))[0] == sha:
+                        node_id = preferred
+                if node_id is None:
+                    if sha256_file(path) != sha:
+                        raise ValueError(f'源图已变化：{path}')
+                    node_id = ui.upload_source(path, *viewport_empty_point(ui))
+                    node = _one(ui.workspace.read_canvas()['nodes'], node_id)
+                    verified = _canvas_image_hashes(ui, [node])
+                    if verified.get(node_id, (None,))[0] != sha:
+                        raise ValueError(f'上传后源卡字节变化：{node_id}')
+                    known[sha] = node_id
+                    observed.update(verified)
+                    indexed[node_id] = node
+                    ui.rename(node_id, path.stem)
+                _, url = observed[node_id]
+                job.receipt.setdefault('uploaded_sources', {})[sha] = node_id
+                job.save()
+                asset = entry['asset']
+                if upload and plan['target'].startswith('AST-'):
+                    asset = (plan['target'].partition('@')[0], plan['output_kind'])
+                if asset:
+                    ui.ensure_asset_card(project, *asset, node_id, sha, job.receipt, job.save,
+                                         verified_source=(url, sha))
+                if upload and plan['spec'].get('requires_face_certification'):
+                    _certify_output(ui, job.receipt, job.save, node_id, url, sha)
+                if node_id in job.sources:
+                    slot = list(job.sources).index(node_id)
+                    job.roles[slot] += '\n' + plan['source_roles'][index]
+                else:
+                    job.sources[node_id] = sha
+                    if not upload:
+                        job.roles.append(plan['source_roles'][index])
+        except Exception as exc:
+            job.fail(exc)
+
+
+def _certify_output(ui, receipt, save, node_id, url, sha):
+    cert = ui.ensure_face_certification(node_id, sha, receipt.setdefault('face_certification_attempts', {}),
+                                        save, expected_url=url)
+    receipt.setdefault('face_certifications', {})[node_id] = cert
+    save()
+
+
+def _poll_batch(ui, jobs, timeout=180):
+    pending = [j for j in jobs if not j.error and not j.receipt.get('image_result')]
+    deadline = time.monotonic() + timeout
+    while pending:
+        ui.assert_target()
+        nodes = ui.workspace.read_canvas()['nodes']
+        for job in pending.copy():
+            record = job.receipt['image_submission']
+            try:
+                if (record.get('project_id'), record.get('canvas_id')) != (
+                        job.plan['project_id'], job.plan['canvas_id']):
+                    raise ValueError('提交回执与目标画布不符')
+                node = _one(nodes, record['node_id'], {'remote-imageGenerationNode'})
+                url = _image_output_path(node)
+                if not url or url == record.get('previous_output'):
+                    if time.monotonic() < deadline:
+                        continue
+                    raise ValueError(f"未读到新原图，保留原提交供续查：{node['id']}")
+                job.receipt['image_result'] = dict(node_id=node['id'], output=url, status='output_observed',
+                                                   task_id=None, visual_quality_verified=False)
+                job.save()
+            except Exception as exc:
+                job.fail(exc)
+            pending.remove(job)
+        if pending:
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def _run_batch(ui, project, jobs, upload):
+    title = ui.ensure_canvas_title(jobs[0].plan['canvas_title'])
+    for job in jobs:
+        job.receipt.update(canvas_title=title, canvas_file=job.plan['canvas_file'],
+                           canvas_id=job.plan['canvas_id'], project_id=job.plan['project_id'])
+        job.receipt.pop('batch_error', None)
+        job.save()
+    _prepare_batch_sources(ui, project, jobs, upload)
+    if not upload:
+        for job in jobs:
+            if not job.error and not job.receipt.get('image_submission'):
+                try:
+                    _submit_create(ui, project, job.plan, job.receipt, job.save, job.sources, job.roles)
+                except Exception as exc:
+                    job.fail(exc)
+        _poll_batch(ui, jobs)
+    ui.page.reload(wait_until='domcontentloaded')
+    ui.assert_target()
+    nodes = ui.workspace.read_canvas()['nodes']
+    for job in jobs:
+        if job.error:
+            continue
+        try:
+            plan, receipt = job.plan, job.receipt
+            if upload:
+                node_id, = job.sources
+                node = _one(nodes, node_id)
+                sha = plan['upload_sha256']
+                if (_canvas_image_hashes(ui, [node]).get(node_id, (None,))[0] != sha
+                        or sha256_file(plan['destination']) != sha):
+                    raise ValueError('刷新后源卡或本地图字节变化')
+                cert = receipt.get('face_certifications', {}).get(node_id)
+                if cert and node['data'].get('faceCertification') != cert['faceCertification']:
+                    raise ValueError('刷新后源卡认证变化')
+                with Image.open(plan['destination']) as im:
+                    receipt.update(node_id=node_id, canvas_verified_phase='after_refresh',
+                                   file=dict(path=plan['output_path'], sha256=sha, dimensions=list(im.size)))
+                job.save()
+            else:
+                _finalize_image_output(ui, project, receipt, job.save, plan['destination'],
+                                       output_kind=plan['output_kind'], arrange=False, refreshed_nodes=nodes)
+                if plan['spec'].get('requires_face_certification'):
+                    result = receipt['image_result']
+                    _certify_output(ui, receipt, job.save, result['node_id'], result['output'], receipt['file']['sha256'])
+        except Exception as exc:
+            job.fail(exc)
+    if not upload:
+        _arrange_image_cards(ui)
+
+
+def batch_cli(argv, *, upload, host_browser=None):
+    parser = argparse.ArgumentParser(description='单画布多目标；按请求分别保存回执，重试沿用原提交')
+    parser.add_argument('--project', type=Path, required=True)
+    parser.add_argument('--requests', type=Path, nargs='+', required=True)
+    parser.add_argument('--apply', action='store_true')
+    args = parser.parse_args(argv)
+    project = args.project.resolve(strict=True)
+    requests = [project_path(project, path) for path in args.requests]
+    jobs = _batch_jobs(project, requests, upload)
+    if len({(j.plan['project_id'], j.plan['canvas_url'], j.plan['canvas_file']) for j in jobs}) != 1:
+        raise ValueError('本批请求须属于同一画布')
+    if not args.apply:
+        return dict(ok=True, mode='preflight', items=[dict(target=j.plan['target'], receipt=str(j.path),
+                    output_path=j.plan['output_path']) for j in jobs])
+    with ExitStack() as stack:
+        for job in sorted(jobs, key=lambda j: j.ownership):
+            path = stack.enter_context(_locked_receipt(project, job.ownership, job.path))
+            if sha256_file(job.request) != job.plan['request_sha256'] or path != job.path:
+                raise ValueError('预检后请求或回执归属变化，请重试')
+            if path.exists():
+                if upload:
+                    previous = read_json(path)
+                    if any(previous.get(k) != job.receipt.get(k) for k in ('mode', 'target', 'request_sha256')):
+                        raise ValueError('源卡回执归属变化')
+                    job.receipt = previous
+                else:
+                    job.receipt = _existing_create_receipt(path, job.plan)
+                    job.plan['destination'] = project_path(project, job.receipt['output_path'])
+            for record in (job.receipt, job.receipt.get('image_submission') or {}):
+                if any(record.get(k, job.plan[k]) != job.plan[k] for k in ('canvas_id', 'project_id', 'canvas_file')):
+                    raise ValueError('原回执已绑定其他项目或画布')
+            _bind_receipt(project, job.ownership, path, job.receipt)
+        active = [job for job in jobs if upload or not _create_complete(project, job.plan, job.receipt)]
+        if active:
+            if host_browser is None:
+                sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
+                from headless_edge import task_browser as host_browser
+            plan = active[0].plan
+            with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url'],
+                                       canvas_file=plan['canvas_file']) as ui:
+                _run_batch(ui, project, active, upload)
+    return dict(ok=all(not j.error for j in jobs), mode='apply', items=[
+        dict(target=j.plan['target'], receipt=str(j.path), **({'error': j.error} if j.error else
+             dict(file=j.receipt['file'], next_step='review_local_file'))) for j in jobs])
+
+
 def main(argv=None, *, host_browser=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ['prepare-request']:
         return prepare_request(argv[1:])
+    if argv[:1] in (['batch-create'], ['upload-sources']):
+        return batch_cli(argv[1:], upload=argv[0] == 'upload-sources', host_browser=host_browser)
     if argv[:1] == ['create']:
         return create_cli(argv[1:], host_browser=host_browser)
     parser = argparse.ArgumentParser(description='核对单图返修；--apply 沿原画布运行一张并保存候选')
@@ -720,6 +1060,9 @@ def main(argv=None, *, host_browser=None):
 
 if __name__ == '__main__':
     try:
-        print(json.dumps(main(), ensure_ascii=False))
+        result = main()
+        print(json.dumps(result, ensure_ascii=False))
+        if result.get("ok") is False:
+            sys.exit(1)
     except (OSError, ValueError, KeyError, RuntimeError, ImportError) as exc:
         sys.exit(str(exc))

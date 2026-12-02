@@ -634,10 +634,10 @@ def test_write_creative_restores_images_and_reloads_before_capture(tmp_path, mon
     monkeypatch.setattr(creative, '_position', lambda *_: None)
     monkeypatch.setattr(creative, '_configure_creative', lambda *_: None)
     monkeypatch.setattr(creative, '_digest_slots_batched', lambda *_: {'draft': []})
-    monkeypatch.setattr(creative, '_collect', lambda *_: (None, [], [], None))
+    monkeypatch.setattr(creative, '_collect', lambda *_, **kw: (None, [], [], None))
     monkeypatch.setattr(creative, '_freeze_creative_row', lambda *_: dict(node_id='draft'))
     monkeypatch.setattr(creative, '_serialize_creative', lambda *_: ('prompt', []))
-    monkeypatch.setattr(creative, '_observed_creative_row', lambda *_: {})
+    monkeypatch.setattr(creative, '_observed_creative_row', lambda *_, **kw: {})
     monkeypatch.setattr(creative, 'compare_creative_readback', lambda *_: dict(ok=True))
     monkeypatch.setattr(creative, '_checkpoint_structured_readback', lambda *_: observe('readback'))
 
@@ -656,3 +656,76 @@ def test_write_creative_restores_images_and_reloads_before_capture(tmp_path, mon
     assert ('write', 'abort') in events
     assert all(result == 'abort' for _, result in events[:-2])
     assert events[-3:] == [('readback', 'abort'), ('domcontentloaded', 'load'), ('capture', 'load')]
+
+
+def test_seven_group_template_builds_native_canvas_groups_and_variant_prunes_empty_video_group():
+    from scripts.core.project_variant import prune_canvas_for_variant
+    from scripts.core.redframe_draft_ui import apply_group_layout_to_graph, plan_template_canvas_layout
+
+    raw_graph = {
+        "toonflowCanvas": True,
+        "nodes": [
+            {"id": "ref1", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "01_男一_脸部对标"}},
+            {"id": "ref2", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "03_女二_穿搭对标"}},
+            {"id": "tpl_h", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "大头照_通用灰模_3x4_R01"}},
+            {"id": "tpl_o", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "服装三视图_通用灰模_4x3_R02"}},
+            {"id": "f1_h", "type": "remote-imageGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "AST-02_女一_大头照"}},
+            {"id": "f1_o", "type": "remote-imageGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "AST-02_女一_服装三视图_R03"}},
+            {"id": "c1", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "dfc33b65c2_人物1×4.png"}},
+            {"id": "s1", "type": "remote-imageGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "AST-05_集团前厅长廊_16x9", "ratio": "16:9"}},
+            {"id": "p1", "type": "remote-imageGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "AST-07_浅燕麦色羊绒披肩"}},
+            {"id": "m1", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "手持透明碗_面膜"}},
+            {"id": "v1", "type": "remote-videoNode", "position": {"x": 0, "y": 0}, "data": {"label": "动作·ACTION-07"}},
+            {"id": "sb1", "type": "remote-imageNode", "position": {"x": 0, "y": 0}, "data": {"label": "分镜·SUP-AXIS-01"}},
+            {"id": "seg1", "type": "remote-videoGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "R08｜SEG-01｜开场", "ratio": "9:16"}},
+            {"id": "seg2", "type": "remote-videoGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "R08｜SEG-02｜展开", "ratio": "9:16"}},
+            {"id": "old_seg", "type": "remote-videoGenerationNode", "position": {"x": 0, "y": 0}, "data": {"label": "R05｜SEG-01｜旧稿", "ratio": "9:16"}},
+        ],
+        "edges": [],
+    }
+    plan, managed = plan_template_canvas_layout(
+        raw_graph,
+        char_ids=["c1"],
+        scene_ids=["s1"],
+        prop_image_ids=["m1"],
+        action_video_ids=["v1"],
+        storyboard_ids=["sb1"],
+        draft_ids=["seg1", "seg2"],
+    )
+    group_ids = [g["id"] for g in plan.groups]
+    assert group_ids == [
+        "group-01-references",
+        "group-02-templates",
+        "group-03-char-parts",
+        "group-04-characters",
+        "group-05-scenes",
+        "group-06-props-storyboards",
+        "group-07-video-drafts",
+        "group-08-history",
+    ]
+    gmap = {g["id"]: g for g in plan.groups}
+    # Video drafts box sits right-aligned ABOVE Box 6 (props/storyboards)
+    g6, g7 = gmap["group-06-props-storyboards"], gmap["group-07-video-drafts"]
+    assert round(g7["position"]["x"] + g7["dimensions"]["width"], 1) == round(g6["position"]["x"] + g6["dimensions"]["width"], 1)
+    assert g7["position"]["y"] + g7["dimensions"]["height"] <= g6["position"]["y"] - 150.0
+    # Paired character parts sit on the same row: [head, outfit]
+    assert plan.relative_positions["f1_h"][1] == plan.relative_positions["f1_o"][1] == 56.0
+    assert plan.relative_positions["f1_h"][0] < plan.relative_positions["f1_o"][0]
+    assert "old_seg" not in managed and plan.parent_by_node["old_seg"] == "group-08-history"
+
+    applied = apply_group_layout_to_graph(raw_graph, plan)
+    # Parent canvasGroup nodes must precede all child card nodes for VueFlow
+    types = [n["type"] for n in applied["nodes"]]
+    assert types[:8] == ["canvasGroup"] * 8
+    assert "canvasGroup" not in types[8:]
+    by_id = {n["id"]: n for n in applied["nodes"]}
+    assert by_id["c1"]["parentNode"] == "group-04-characters"
+    assert by_id["c1"]["position"] == {"x": 28.0, "y": 56.0}
+    assert by_id["c1"]["expandParent"] is False
+
+    pruned, _ = prune_canvas_for_variant(applied)
+    pruned_ids = {n["id"] for n in pruned["nodes"]}
+    assert "group-07-video-drafts" not in pruned_ids
+    assert "group-08-history" not in pruned_ids
+    assert {"group-01-references", "group-02-templates", "group-03-char-parts", "group-04-characters", "group-05-scenes", "group-06-props-storyboards"} <= pruned_ids
+

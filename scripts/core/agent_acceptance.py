@@ -5,6 +5,7 @@ evidence, not the truth of a message, actual inspection, or creative quality.
 """
 from __future__ import annotations
 
+import sys
 import hashlib
 import re
 import json
@@ -125,6 +126,115 @@ def prepare_self_check_template(project, artifact_id, output, *, auto_accept):
     return entry, target, None
 
 
+def add_patch_arguments(parser):
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--patch-json", required=True, help="局部返修 JSON 文件，- 读标准输入")
+    parser.add_argument("--from-package")
+    parser.add_argument("--artifact-id")
+    parser.add_argument("--change-id")
+    parser.add_argument("--reason")
+    parser.add_argument("--observation")
+    parser.add_argument("--auto-accept", action="store_true")
+
+
+def patch_revision(project, args, logical_id, prefix, build, review):
+    """Validate a complete package and atomically publish the authorized revision ledgers."""
+    from . import revision_control as rc
+    from .artifacts import artifact_is_adopted, load_manifest, project_path, validate_candidate_submission
+    from .io import TRANSACTION_ROOT, preview_revision_ledgers
+    from .project_state import load_project_state
+
+    rc.ensure_clean_repo_for_external_rework(project)
+    if args.auto_accept and not all(str(x or "").strip() for x in (args.reason, args.observation)):
+        raise ValueError("--auto-accept 须提供 --reason 和 --observation")
+    path = Path(args.patch_json)
+    if not path.is_absolute() and not path.is_file():
+        path = project / path
+    patch = json.load(sys.stdin) if args.patch_json == "-" else read_json(path)
+    if not isinstance(patch, dict) or not patch:
+        raise ValueError("--patch-json 须为非空对象")
+    with project_lock(project):
+        manifest = load_manifest(project)
+        state = load_project_state(project)
+        baseline = rc._current_by_logical(manifest, logical_id, allow_stale=True)
+        base_path = project_path(project, baseline["path_or_url"])
+        valid = (artifact_is_adopted(baseline, state, project) if baseline["status"] == "current"
+                 else baseline.get("agent_acceptance") or baseline.get("user_approved"))
+        if not valid or sha256_file(base_path) != baseline.get("checksum"):
+            raise ValueError("返修基底缺少有效采用记录或原件字节已变化")
+        src = project_path(project, args.from_package) if args.from_package else base_path
+        out = project_path(project, args.out)
+        if not src.is_relative_to(project) or not out.is_relative_to(project) or out.suffix != ".json":
+            raise ValueError("返修包须使用项目内的 JSON 路径")
+        artifact_id = args.artifact_id or f"{prefix}-{args.revision}"
+        report = out.with_name(out.stem + ".self-check.json")
+        owned = [out, report] if args.auto_accept else [out]
+        if (out.is_relative_to(project / TRANSACTION_ROOT) or
+                out.is_relative_to(project / "00_项目管理/.patch-revision-preview")):
+            raise ValueError("返修输出路径与事务目录冲突")
+        if any(p.exists() for p in owned) or any(
+                entry.get("path_or_url") and project_path(project, entry["path_or_url"]) in owned
+                for entry in manifest["artifacts"]):
+            raise ValueError("返修输出路径已存在或已登记，请保留原文件并指定新路径")
+        if args.revision == baseline["revision"] or any(
+                row["artifact_id"] == artifact_id for row in manifest["artifacts"]):
+            raise ValueError("返修须指定新的修订和产物 ID")
+        base = read_json(src)
+        relative = out.relative_to(project).as_posix()
+        entry = dict(artifact_id=artifact_id, logical_id=logical_id, type=logical_id,
+                     path_or_url=relative, revision=args.revision, status="candidate", user_approved=False)
+        with preview_revision_ledgers(project, owned) as (ledgers, write_output):
+            if args.auto_accept:
+                active = rc.show_change(project)["active_change"]
+                skill = skill_for_artifact(entry)
+                if active:
+                    if (args.change_id and args.change_id != active["change_id"] or
+                            [t["artifact_id"] for t in active["targets"]] != [baseline["artifact_id"]]):
+                        raise ValueError("待决变更与本次返修不匹配")
+                    pending = active.get("candidate_receipt") or {}
+                    if pending and pending.get("artifact_id") != artifact_id:
+                        raise ValueError("待决变更已有其他候选，请先核对其处置")
+                    change_id = active["change_id"]
+                    auth = rc._assert_workflow_authorization(project, active, entry, state)["id"]
+                else:
+                    grants = [g["id"] for g in state.get("workflow_authorizations", [])
+                              if g.get("status") == "active" and skill in g.get("skills", [])
+                              and g.get("project_path") == str(project)]
+                    preferred = (baseline.get("agent_acceptance") or {}).get("authorization_id")
+                    if preferred not in grants and len(grants) != 1:
+                        raise ValueError("缺少唯一适用的流程授权，请按原授权开启变更")
+                    auth = preferred if preferred in grants else grants[0]
+                    change_id = args.change_id or f"CHG-{prefix}-{args.revision}"
+                    rc.open_change(project, change_id=change_id, tier="T1", logical_ids=[logical_id],
+                                   reason=args.reason, authorization_id=auth)
+            try:
+                payload, deps, observations = build(project, base, patch, args, baseline)
+            except (KeyError, TypeError) as exc:
+                raise ValueError(f"局部返修字段缺失或类型无效：{exc}") from exc
+            write_output(out, payload)
+            entry.update(depends_on=deps, checksum=sha256_file(out))
+            if not args.auto_accept:
+                validate_candidate_submission(project, entry, manifest)
+            result = {"package": relative, "artifact_id": artifact_id, "sha256": entry["checksum"],
+                      "accepted": False}
+            if args.auto_accept:
+                rc.record_candidate(project, change_id=change_id, artifact_id=artifact_id,
+                                    logical_id=logical_id, artifact_type=logical_id, candidate_path=relative,
+                                    revision=args.revision, depends_on=deps, expected_checksum=entry["checksum"])
+                reviewed = review(project, artifact_id, auth, report, args.observation, observations, write_output)
+                result.update(accepted=reviewed["accepted"], self_check=reviewed["self_check"], change_id=change_id)
+            updates = {path: (read_json(staged) if path.suffix == ".json" else staged.read_bytes())
+                       for path, staged in ledgers.items()}
+            updates.update({path: path.read_bytes() for path in owned})
+        rc._commit_json_transaction_unlocked(project, updates, reason=f"patch revision {artifact_id}")
+        if args.auto_accept:
+            saved = next(row for row in load_manifest(project)["artifacts"] if row["artifact_id"] == artifact_id)
+            selected = load_project_state(project)
+            if artifact_id not in selected["current_artifacts"] or not artifact_is_adopted(saved, selected, project):
+                raise ValueError("返修提交后的正式采用回读未通过")
+        return result
+
+
 def accept_artifact(args):
     """Adopt/select one exact artifact and optionally preflight its saved segment."""
     from . import artifacts as artifact_api, revision_control as revision_api
@@ -133,6 +243,7 @@ def accept_artifact(args):
     from .project_state import load_project_state
     from .io import read_stage_json
     project = Path(args.project).expanduser().resolve()
+    revision_api.ensure_clean_repo_for_external_rework(project)
     report_path = project_path(project, args.self_check_json)
     change_id = getattr(args, 'change_id', None)
     frozen_path = getattr(args, 'preflight_json', None)

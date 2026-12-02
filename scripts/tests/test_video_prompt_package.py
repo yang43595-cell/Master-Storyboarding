@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-LIVE_PROJECT = Path("/Users/liuyang/Desktop/公主护肤日_流程实测_20261126")
+LIVE_PROJECT = Path(os.environ.get("MSB_TEST_EXAMPLE_PROJECT", "/Users/liuyang/Desktop/公主护肤日_流程实测_20261126"))
 
 
 def test_video_prompt_cli_help_and_redframe_write_creative_help() -> None:
@@ -494,7 +495,7 @@ def test_creative_asset_grouping_and_aspect_width_layout(tmp_path: Path) -> None
     pos, _ = rc._layout_module_rows({}, [["n2", "n1"]], start_x=100.0, start_y=50.0, gap_x=90.0, size_hints=hints)
     assert pos["n1"][0] >= pos["n2"][0] + hints["n2"][0] + 90.0
 
-    # Five-zone left-to-right ordering: Character -> Environment -> Product/Action -> Storyboard -> Video Drafts
+    # Template groups 4–6 run left to right; video drafts sit above the asset band.
     graph = {
         "nodes": [
             {"id": "n1", "type": "remote-imageNode", "data": {"label": "人物·F1-FACE"}},
@@ -518,12 +519,16 @@ def test_creative_asset_grouping_and_aspect_width_layout(tmp_path: Path) -> None
         draft_ids=["d1"],
         size_hints=hints,
     )
-    assert z_pos["n1"][0] < z_pos["n2"][0] < z_pos["s1"][0] < z_pos["n4"][0] < z_pos["v1"][0] < z_pos["n3"][0] < z_pos["d1"][0]
+    # Wide 1x4 boards (n2) sort ahead of single portraits (n1) inside Character group
+    assert z_pos["n2"][0] < z_pos["n1"][0] < z_pos["s1"][0] < z_pos["n4"][0]
+    assert z_pos["n4"][1] < z_pos["v1"][1] < z_pos["n3"][1]
+    assert z_pos["d1"][1] < z_pos["n1"][1]
+    assert {z_pos.parent_by_node[n] for n in ("n4", "v1", "n3")} == {"group-06-props-storyboards"}
     assert z_pos["old1"][1] > z_pos["n1"][1] + 300.0
     assert set(managed) == {"n1", "n2", "s1", "n4", "v1", "n3"}
     assert rc._card_display_name("PROD-BOX", images["PROD-BOX"], "image") == "产品·BOX"
     assert rc._card_display_name("ACT-01", {}, "video") == "动作·ACT-01"
-    assert rc._draft_columns(9) == 4
+    assert rc._draft_columns(9) == 5
 
 
 def test_supplement_shot_scope_gate_and_director_show_scene_and_verify_only_flag(tmp_path: Path) -> None:

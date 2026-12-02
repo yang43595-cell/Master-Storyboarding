@@ -1,6 +1,6 @@
 """Seed a registered blank variant canvas from its finalized source."""
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 from pathlib import Path
 import sys
@@ -49,7 +49,7 @@ def _seed(project, *, dry_run):
     from headless_edge import task_browser
 
     with open_workspace(task_browser, identity["target_url"], identity["target_project_id"],
-                        canvas_file=identity["canvas_file"]) as target:
+                        canvas_file=identity["canvas_file"], image_preload_scope=ExitStack()) as target:
         source = RedframeWorkspace(target.page, source_identity["target_project_id"],
                                    canvas_file=source_identity["canvas_file"],
                                    target_url=source_identity["target_url"], allow_other_canvas=True)

@@ -295,7 +295,17 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
     monkeypatch.setattr(rf, 'current_recreation_narrative', lambda _: (
         {'checksum': packet['narrative_sha256']}, read_json(tmp_path / 'narrative.json')))
     monkeypatch.setattr(rf, 'load_kickoff', lambda _: {})
-    monkeypatch.setattr(rf, 'open_workspace', lambda *_: nullcontext(ws))
+    from contextlib import contextmanager
+    suspended = []
+
+    @contextmanager
+    def open_mock(*args, image_preload_scope, **kwargs):
+        with image_preload_scope:
+            suspended.append(True)
+            image_preload_scope.callback(suspended.pop)
+            yield ws
+
+    monkeypatch.setattr(rf, 'open_workspace', open_mock)
     created = []
 
     def create(*_, **__):
@@ -317,12 +327,15 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
     monkeypatch.setattr(draft_ui, '_insert_references', insert)
     for name in ['_reload', '_fit']:
         monkeypatch.setattr(rf, name, lambda *_: None)
-    monkeypatch.setattr(rf, 'verify_and_capture_layout', lambda *_, **__: dict(screenshots={}, min_gap_px=10))
+    def capture(*args, **kwargs):
+        assert not suspended
+        return dict(screenshots={}, min_gap_px=10)
+    monkeypatch.setattr(rf, 'verify_and_capture_layout', capture)
     positions = []
     monkeypatch.setattr(rf, '_position', lambda _, p: positions.append(p))
     with pytest.raises(ValueError, match='已生成'):
         rf.write_recreation(tmp_path, path, host_browser=None, rebuild_segments=['A'])
-    assert not created
+    assert not created and not suspended
     original = deepcopy(ws.graph['nodes'])
     def stop(*args):
         raise RuntimeError('interrupted after creation')

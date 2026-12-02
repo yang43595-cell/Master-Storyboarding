@@ -11,6 +11,9 @@ import json
 import copy
 import hashlib
 import uuid
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -56,6 +59,28 @@ from .revision_store import (
     inspect_revision_status as _store_inspect_revision_status,
     show_change as _store_show_change,
 )
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def ensure_clean_repo_for_external_rework(project_root: Path):
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("MSB_ALLOW_DIRTY_REPO") == "1":
+        return
+    project = project_root.resolve()
+    if any(project.is_relative_to(root.resolve()) for root in
+           (REPO_ROOT, Path("/tmp"), Path("/private/tmp"), Path(tempfile.gettempdir()))):
+        return
+    if not (REPO_ROOT / ".git").exists():
+        return
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", "scripts", "skills", "schemas"],
+            capture_output=True, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("无法核验仓库源码状态，请检查 Git 后重试") from exc
+    if status.stdout.strip():
+        raise ValueError("检测到仓库源码（scripts/skills/schemas）存在未提交改动：推进业务项目返修时禁止顺手修改底层框架代码或陪跑全仓单测；请先恢复仓库干净状态专注当前项目交片，框架优化点记入项目 00_项目管理/待优化记录.md 结案后单修（确属人工授权联调可设 MSB_ALLOW_DIRTY_REPO=1）。")
 
 
 class _DeliveryProjectBindingError(RevisionControlError):
@@ -243,6 +268,7 @@ def open_change(
     evidence_refs: list[str] | None = None,
     authorization_id: str | None = None,
 ) -> dict[str, Any]:
+    ensure_clean_repo_for_external_rework(project)
     if tier not in TIER_VALUES:
         raise RevisionControlError(f"未知 tier：{tier}")
     if len(set(logical_ids)) != 1:

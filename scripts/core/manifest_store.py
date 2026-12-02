@@ -10,7 +10,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from .io import canonical_json_bytes, read_json
+from .io import canonical_json_bytes, ledger_read_path, read_json
 
 MANIFEST_PATH = Path("00_项目管理") / "artifact_manifest.json"
 
@@ -35,7 +35,7 @@ else:
 
 def load_manifest(project_root: Path, *, read_json_fn=read_json) -> dict[str, Any]:
     """读取桌面项目产物清单；不存在时返回空清单。"""
-    path = project_root / MANIFEST_PATH
+    path = ledger_read_path(project_root / MANIFEST_PATH)
     if not path.exists():
         return _Manifest({"schema_version": "1.0", "artifacts": []})
     value = read_json_fn(path)

@@ -989,7 +989,7 @@
     "cutHints": {
       "type": "array",
       "uniqueItems": true,
-      "items": {"enum": ["time_ellipsis", "state_change", "reaction_landed", "event_complete", "axis_change", "sentence_end", "shot_boundary", "action_continues", "question_answer", "interruption"]}
+      "items": {"enum": ["time_ellipsis", "state_change", "reaction_landed", "event_complete", "axis_change", "sentence_end", "shot_boundary", "action_continues", "question_answer", "interruption", "intercut"]}
     },
     "cut": {
       "type": "object",

@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO))
 
 if __package__:
     from .core import artifacts
+    from .core.agent_acceptance import add_patch_arguments, patch_revision
     from .core.asset_refs import effective, read_choices
     from .core.io import project_lock, project_locked, read_json, write_json
     from .core.quality_rules import scan_storyboard_pacing_issues
@@ -28,6 +29,7 @@ if __package__:
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import artifacts
+    from core.agent_acceptance import add_patch_arguments, patch_revision
     from core.asset_refs import effective, read_choices
     from core.io import project_lock, project_locked, read_json, write_json
     from core.quality_rules import scan_storyboard_pacing_issues
@@ -597,7 +599,7 @@ def register(root, out, artifact_id, change_id=None):
 
 
 @project_locked
-def self_check_template(root, artifact_id, authorization_id, agent_id, output, observation=None, auto_accept=False):
+def self_check_template(root, artifact_id, authorization_id, agent_id, output, observation=None, auto_accept=False, *, write_report=write_json):
     """Write the self-check skeleton (or completed report when observation is passed) with exact bindings."""
     from datetime import datetime, timezone
     if __package__:
@@ -642,7 +644,7 @@ def self_check_template(root, artifact_id, authorization_id, agent_id, output, o
     active = rc.show_change(root).get("active_change") or {}
     chg_id = active.get("change_id") if (active.get("candidate_receipt") or {}).get("artifact_id") == artifact_id else None
     chg_flag = f" --change-id '{chg_id}'" if chg_id else ""
-    write_json(target, report)
+    write_report(target, report)
     res = {"self_check": rel_sc, "checks": len(report["checks"]),
            "fill": "逐项填 result（pass / not_applicable+reason）、observation、locator；全部真实通过后把 verdict 改为 pass",
            "core_checks_must_pass": ["PLAN-PACKAGE", "PLAN-CONTINUITY"],
@@ -656,6 +658,60 @@ def self_check_template(root, artifact_id, authorization_id, agent_id, output, o
         res["accepted"] = adopted.get("ok", True)
         res["change_id"] = chg_id
     return res
+
+
+def _patch_board(root, base, patch, args, baseline):
+    entry, story = _narrative(root)
+    extras = set(patch) - {*HEADER_FIELDS, "scenes", "shots"}
+    if extras:
+        raise ValueError(f"导演 patch 含未知字段：{sorted(extras)}")
+    for field in ("scenes", "shots"):
+        if field in patch and not isinstance(patch[field], list):
+            raise ValueError(f"{field} 须为数组")
+    scenes = {s["scene_id"]: s for s in base["scenes"]}
+    replaced_scenes = set()
+    for scene in patch.get("scenes", []):
+        sid = scene["scene_id"]
+        if sid in replaced_scenes:
+            raise ValueError(f"重复场次：{sid}")
+        replaced_scenes.add(sid)
+        scenes[sid] = scene
+    shots = {sid: {row["shot_id"]: row for row in sc["shots"]} for sid, sc in scenes.items()}
+    if any(len(shots[sid]) != len(sc["shots"]) for sid, sc in scenes.items()):
+        raise ValueError("场内镜号重复")
+    replaced_shots = set()
+    for row in patch.get("shots", []):
+        sid, shot = row["scene_id"], row["shot"]
+        key = (sid, shot["shot_id"])
+        if sid not in scenes or key in replaced_shots:
+            raise ValueError(f"场次不存在或 patch 镜号重复：{key}")
+        replaced_shots.add(key)
+        shots[sid][key[1]] = shot
+    for sid, scene in scenes.items():
+        scene["shots"] = list(shots[sid].values())
+        if sid in replaced_scenes or base.get("schema_version") != "5.0":
+            fill_derived(scene, story)
+        else:
+            supplied = [shot for shot in scene["shots"] if (sid, shot["shot_id"]) in replaced_shots]
+            if supplied:
+                fill_derived({**scene, "shots": supplied}, story)
+    package = {**base, "schema_version": "5.0", "revision": args.revision, "status": "candidate",
+               "source_narrative": {"artifact_id": entry["artifact_id"], "logical_id": "narrative.package",
+                                    "revision": entry["revision"], "path": entry["path_or_url"]},
+               "source_paragraph_ids": list(_order(story)),
+               "source_dialogue_ids": [d["dialogue_id"] for d in story["dialogues"]],
+               "source_asset_requirement_ids": [a["asset_id"] for a in effective(story, read_choices(root))],
+               "scenes": _sort_scenes(scenes.values(), _order(story))}
+    _apply_header(package, {key: patch[key] for key in HEADER_FIELDS if key in patch})
+    pacing = scan_storyboard_pacing_issues(package)
+    if pacing["blocking_errors"]:
+        raise ValueError("镜头语速超出自然上限：" + "；".join(pacing["blocking_errors"]))
+    return package, ["narrative.package"], None
+
+
+def _review_patch(root, artifact_id, authorization, report, observation, _details, write_report):
+    return self_check_template(root, artifact_id, authorization, "storyboard-planner",
+                               report, observation=observation, auto_accept=True, write_report=write_report)
 
 
 def main(argv=None):
@@ -680,6 +736,8 @@ def main(argv=None):
     splan.add_argument("--plan", required=True, help="分组计划 JSON 文件；- 读标准输入")
     gbrief = commands.add_parser("group-brief", parents=[common], help="分场导演只读领取本组规则、交接棒与本组原文")
     gbrief.add_argument("--group-id", required=True)
+    patch = commands.add_parser("patch-revision", parents=[common], help="克隆已采用导演包，按场或镜返修")
+    add_patch_arguments(patch)
     start = commands.add_parser("init", parents=[common])
     start.add_argument("--header", help="含 director_rules 的 JSON 文件，- 读标准输入（--from-package 时可省略）")
     start.add_argument("--from-package", help="可选：从旧版导演包克隆场次与规则并重绑当前编导稿（自动无损升级 v4->v5）")
@@ -706,8 +764,14 @@ def main(argv=None):
     proj_arg = getattr(args, "project", None) or getattr(args, "project_root", None)
     if proj_arg is None:
         parser.error("the following arguments are required: --project")
+    if args.command == "patch-revision" and not (args.out_sub or args.out_root):
+        parser.error("patch-revision requires --out")
     args.out = getattr(args, "out_sub", None) or getattr(args, "out_root", None) or "03_导演/storyboard-package.json"
     root = proj_arg.expanduser().resolve(strict=True)
+    if args.command == "patch-revision":
+        result = patch_revision(root, args, "storyboard.package", "DIR", _patch_board, _review_patch)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.command == "register":
         result = register(root, args.out, args.artifact_id, args.change_id)
         print(json.dumps(result, ensure_ascii=False, indent=2))

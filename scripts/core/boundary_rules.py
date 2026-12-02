@@ -21,6 +21,7 @@ from .quality_rules import (
     MAX_GENERATION_SEGMENT_SECONDS,
     generation_duration_values,
     required_visuals,
+    seam_state_reference_issue,
     validate_required_visuals,
     validate_scene_state_coverage,
     validate_shot_durations,
@@ -654,6 +655,8 @@ def _validate(payload, storyboard, root, *, require_physical, delivery_platform,
         split = right.get("same_scene_split")
         _need(isinstance(split, dict) and split.get("from_segment_id") == left["segment_id"]
               and _text(split.get("evidence")), "同场景默认合并；拆段须说明具体依据，不能按固定秒数、镜头数或图片数拆分")
+        if issue := seam_state_reference_issue(right, after[0]):
+            raise ValueError(issue)
         reason = split.get("reason")
         _need(reason in {"model_duration_exceeded", "execution_limit", "event_complete", "time_ellipsis", "state_change"},
               "缺少真实承载限制或导演已有事件/时间边界的拆段理由")

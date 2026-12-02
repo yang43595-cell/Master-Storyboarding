@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-LIVE_PROJECT = Path("/Users/liuyang/Desktop/公主护肤日_流程实测_20261126")
+LIVE_PROJECT = Path(os.environ.get("MSB_TEST_EXAMPLE_PROJECT", "/Users/liuyang/Desktop/公主护肤日_流程实测_20261126"))
 
 
 def test_stage_guidance_surfaces_core_method_and_product_docs() -> None:
@@ -60,10 +61,10 @@ def test_textual_stage_guidance_verifies_locked_brief_without_requiring_action_c
     })
 
     director = build_stage_guidance(project, "storyboard-planner")
-    assert director["product_docs"] == [str(brief)]
+    assert [REPO / doc for doc in director["product_docs"]] == [brief]
     assert [Path(doc).name for doc in director["method_docs"]] == ["导演规划方法.md", "方法.md"]
     narrative = build_stage_guidance(project, "creative-director")
-    assert narrative["product_docs"] == [str(brief)]
+    assert [REPO / doc for doc in narrative["product_docs"]] == [brief]
     assert [Path(doc).name for doc in narrative["method_docs"]] == ["编导方法.md", "方法.md"]
     with pytest.raises(ValueError, match="unavailable.mp4"):
         product_reference_pack.resolve_product_pack(product)

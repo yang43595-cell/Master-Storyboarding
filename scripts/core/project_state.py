@@ -8,7 +8,7 @@ from copy import copy
 from pathlib import Path
 from typing import Any
 
-from .io import project_locked, sha256_json, write_json, write_text
+from .io import ledger_read_path, project_locked, sha256_json, write_json, write_text
 from .manifest_store import MANIFEST_PATH, current_artifacts, load_manifest
 
 
@@ -85,7 +85,7 @@ class _ProjectState(dict):
 
 
 def load_project_state(project_root: Path) -> dict[str, Any]:
-    path = project_root / "00_项目管理" / "project_state.json"
+    path = ledger_read_path(project_root / "00_项目管理" / "project_state.json")
     if not path.is_file():
         return _ProjectState(new_project_state(), None)
     value = json.loads(path.read_text(encoding="utf-8"))

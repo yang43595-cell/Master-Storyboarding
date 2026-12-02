@@ -194,12 +194,15 @@ def _preview_segments(ctx, current):
             "covering_supplements": covered_by, "character_assets": chars, "location_assets": locations,
             "confirmed_references": refs,
             "recommended_modes": [
-                {"mode": "scene_position_map", "roles": ["layout", "spatial_anchor"],
-                 "composition": "45°俯斜视全屋空间位置关系示意图（非成片分镜画面）：仅输入场景母图（或纯文本）提取门窗桌椅隔断拓扑，"
-                                "用纯白无五官素体人偶/站坐点位标定各角色相对左右前后方位与朝向；不输入人物脸图、不画五官衣纹与戏剧镜头景深，"
-                                "免人脸认证，下游视频段仅作方位约束且严禁作为分镜画面出现。"},
-                {"mode": "featureless_layout_anchor", "roles": ["layout", "state_reference"],
-                 "composition": "纯白底无五官粗线稿构图示意，仅锁定人物与家具相对构图，免人脸认证，不借用线稿画风。"},
+                {"mode": mode, "roles": roles,
+                 "composition": "按导演指定的平视主导机位绘制纯白底空心黑线构图约束图（凡有已确认场景母版必须传入作家具结构基准，"
+                                "严禁脱离场景母版纯文本盲画家具，实看须与场景母版逐件核对沙发、躺椅、桌椅与墙面地标一致）。锁定 180° 同侧轴线和屏幕左中右，"
+                                "禁止以俯视替代平视左右。用对应角色的发型轮廓、身高姿态、所靠或坐卧的具体家具、"
+                                "头脚与视线朝向区分身份。禁止彩色服装色块、五官和中英文标签。"
+                                "跨区移位或换座按 scene_states 分段绑定对应状态图。9:16 中近景和特写只约束框内可见角色，"
+                                "远处角色可留在画外，回全景核验原位。仅作方位约束，免人脸认证，禁止作为成片分镜。"}
+                for mode, roles in (("scene_position_map", ["layout", "spatial_anchor"]),
+                                    ("featureless_layout_anchor", ["layout", "state_reference"]))
             ],
         }
     for chain in chains:

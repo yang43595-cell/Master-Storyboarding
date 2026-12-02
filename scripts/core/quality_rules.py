@@ -1,7 +1,7 @@
 """Pure lower-L2 quality, packaging, duration, scene-state, and audio validation rules."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import copy
 import hashlib
 import json
@@ -9,8 +9,15 @@ import math
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from .segment_planner import asset_kind, evaluate_same_scene_seam, same_space_seam
+from .segment_planner import (
+    asset_kind,
+    classify_framing_tier,
+    evaluate_same_scene_seam,
+    narrative_asset_categories,
+    same_space_seam,
+)
 from .media_types import MEDIA_EXTENSIONS
 from .prompt_body import (
     dialogue_comparison_text,
@@ -1017,8 +1024,232 @@ def _declared_departure(cid, rows):
     return False
 
 
-def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
-                                   asset_categories: Mapping[str, str] | None = None) -> list[str]:
+def seam_state_reference_issue(segment, opening_shot):
+    split = segment.get("same_scene_split")
+    if not isinstance(split, dict) or "state_id" not in split:
+        return None
+    state_id = split["state_id"]
+    refs = segment.get("materials") or segment.get("candidate_upload_order") or []
+    if _text(state_id):
+        for ref in refs:
+            if (isinstance(ref, dict) and ref.get("kind") == "image" and ref.get("state_id") == state_id
+                    and "state_reference" in _material_roles(ref)):
+                try:
+                    if opening_shot in reference_shot_ids(ref, segment):
+                        return None
+                except ValueError:
+                    continue
+    return (f"{segment.get('segment_id')}（{opening_shot}）同场拆段状态 {state_id!r}"
+            " 缺少覆盖下段首镜的 state_reference 图")
+
+
+_SECTION_HEADER_RE = re.compile(
+    r'(?:^|\n)\s*(?:\[|【)\s*(格式与风格|素材分工|分镜正文|画面正文|声音|音效|约束|限制)\s*(?:\]|】)'
+)
+_GENERIC_PROP_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (('饭盒', '便当', '餐盒', '食盒', '保温桶'), ('饭盒', '便当盒', '餐盒', '食盒')),
+    (('砂锅', '炖盅', '汤煲', '汤锅'), ('砂锅', '炖盅', '汤煲', '汤锅')),
+    (('手提箱', '行李箱', '拉杆箱', '皮箱'), ('手提箱', '行李箱', '拉杆箱', '皮箱')),
+    (('礼盒', '礼品盒', '包装盒'), ('礼盒', '礼品盒')),
+    (('保温杯', '马克杯', '水杯', '茶杯'), ('保温杯', '马克杯', '水杯', '茶杯')),
+    (('手提包', '挎包', '公文包'), ('手提包', '挎包', '公文包')),
+)
+_ALL_GENERIC_PROP_TERMS = frozenset(term for _, generics in _GENERIC_PROP_GROUPS for term in generics)
+_PROP_MODIFIER_HEAD_RE = re.compile(
+    r'(?:(?:保温|不锈钢|双层|三层|搪瓷|玻璃|塑料|木质|竹编|复古|老旧|旧|破旧'
+    r'|棕色|黑色|白色|米白|红色|粉色|丝带|黑金|雕花|紫砂|粗陶|陶瓷|牛皮|真皮|铝合金|银色)+'
+    r'(?:饭盒|便当盒|餐盒|食盒|保温桶|保温壶|砂锅|炖盅|汤煲|汤锅|手提箱|行李箱|拉杆箱|皮箱|礼盒|礼品盒|手提包|挎包|公文包|首饰盒)'
+    r'|保温桶|保温壶)'
+)
+_PROP_SINGLE_MOD_HEAD_RE = re.compile(
+    r'(?:保温|不锈钢|双层|三层|搪瓷|玻璃|塑料|木质|竹编|复古|老旧|旧|破旧'
+    r'|棕色|黑色|白色|米白|红色|粉色|丝带|黑金|雕花|紫砂|粗陶|陶瓷|牛皮|真皮|铝合金|银色)'
+    r'(?:饭盒|便当盒|餐盒|食盒|保温桶|保温壶|砂锅|炖盅|汤煲|汤锅|手提箱|行李箱|拉杆箱|皮箱|礼盒|礼品盒|手提包|挎包|公文包|首饰盒)'
+)
+_NEGATED_CLAUSE_RE = re.compile(r'(?:严禁|禁止|不得|不可|不要|切勿|杜绝|不含|不出现|没有|无)[^，。；;\n<>]{0,12}')
+_FACE_ONLY_EXEMPT_RE = re.compile(
+    r'(?:仅取面部|仅定五官|只取面部|只定五官|仅参考面部)(?![与和及]?[衣服穿])'
+    r'|不(?:取|参考|借用)(?:服装|衣着|穿搭)'
+)
+_WARDROBE_REWRITE_RE = re.compile(r'衬衫|西装|外套|开衫|毛衣|睡衣|围裙|长裙|亚麻裙|西装裤|套装|穿搭')
+_NEGATED_APRON_RE = re.compile(r'(?:不穿|不系|不戴|不含|不带|未系|未穿|无|没有)[^，。；;\n]{0,6}围裙')
+_SPLIT_SCREEN_RHETORIC_RE = re.compile(
+    r'将画面一分为二|把画面一分为二|画面一分为二|画面左右分割|画面上下分割|左右分屏|双画面分屏'
+)
+_DIRECTOR_EXPLICIT_SPLIT_SCREEN_RE = re.compile(
+    r'双画面分屏|同屏双画面|分屏对切|split[-\s]?screen',
+    re.IGNORECASE,
+)
+_DENSE_TEXT_SCREEN_RE = re.compile(
+    r'聊天记录界面|聊天记录列表|多条聊天记录|多条消息列表|多行聊天记录|多行文字屏幕'
+    r'|滑动屏幕[^。；\n]{0,18}聊天记录|翻看[^。；\n]{0,12}聊天记录界面'
+    r'|密排小字|密集文字屏幕|密集小字屏幕'
+    r'|(?:正面|微距|特写)[^。；\n]{0,20}(?:聊天界面|微信界面|短信列表|消息列表)'
+)
+_SCREEN_ASSET_TOKEN_RE = re.compile(r'屏幕|聊天|界面|消息|微信|短信|screen|chat|phone[_-]?ui', re.IGNORECASE)
+
+
+def _split_prompt_zones(prompt: str) -> tuple[str, str, str]:
+    """Return (material_section, visual_body, audio_body) excluding [约束]."""
+    raw = prompt if isinstance(prompt, str) else ''
+    if not raw.strip():
+        return '', '', ''
+    matches = list(_SECTION_HEADER_RE.finditer(raw))
+    if not matches:
+        return '', raw, ''
+    sections: dict[str, list[str]] = {}
+    leading = raw[:matches[0].start()].strip()
+    for idx, match in enumerate(matches):
+        label = match.group(1)
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        sections.setdefault(label, []).append(raw[match.end():end].strip())
+    material_sec = '\n'.join(sections.get('素材分工', []))
+    audio_sec = '\n'.join([*sections.get('声音', []), *sections.get('音效', [])])
+    if '分镜正文' in sections or '画面正文' in sections:
+        visual_sec = '\n'.join([*sections.get('分镜正文', []), *sections.get('画面正文', [])])
+    else:
+        visual_parts = [leading] if leading else []
+        for label, chunks in sections.items():
+            if label not in {'格式与风格', '素材分工', '声音', '音效', '约束', '限制'}:
+                visual_parts.extend(chunks)
+        visual_sec = '\n'.join(visual_parts)
+    return material_sec, visual_sec, audio_sec
+
+
+def _build_prop_lexicon(
+    narrative: Mapping[str, Any] | None,
+    categories: Mapping[str, str] | None,
+) -> dict[str, dict[str, Any]]:
+    lexicon: dict[str, dict[str, Any]] = {}
+    if not isinstance(narrative, Mapping):
+        return lexicon
+    for row in narrative.get('asset_requirements') or []:
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get('image_decision') or '').strip() == '无需独立图':
+            continue
+        aid = str(row.get('asset_id') or '').strip()
+        if not aid or asset_kind(aid, categories) != 'prop':
+            continue
+        prop_name = str(row.get('name') or '').strip()
+        if not prop_name:
+            continue
+        constraints = [str(c).strip() for c in (row.get('identity_constraints') or []) if isinstance(c, str) and c.strip()]
+        corpus = ' '.join([prop_name, *constraints])
+        generic_list: list[str] = []
+        for triggers, generics in _GENERIC_PROP_GROUPS:
+            if any(t in corpus for t in triggers):
+                for g in generics:
+                    if g not in generic_list:
+                        generic_list.append(g)
+        if prop_name in _ALL_GENERIC_PROP_TERMS and prop_name not in generic_list:
+            generic_list.append(prop_name)
+        exact_set: set[str] = set()
+        for cand in (prop_name, re.sub(r'^[\u4e00-\u9fff]{1,4}的', '', prop_name)):
+            cand = cand.strip()
+            if len(cand) >= 2 and cand not in _ALL_GENERIC_PROP_TERMS and not cand.startswith('AST-'):
+                exact_set.add(cand)
+        for rx in (_PROP_MODIFIER_HEAD_RE, _PROP_SINGLE_MOD_HEAD_RE):
+            for hit in rx.findall(corpus):
+                if len(hit) >= 2 and hit not in _ALL_GENERIC_PROP_TERMS:
+                    exact_set.add(hit)
+        lexicon[aid] = {
+            'name': prop_name,
+            'exact_phrases': sorted(exact_set, key=lambda s: (-len(s), s)),
+            'generic_terms': generic_list,
+        }
+    return lexicon
+
+
+def _extract_image_ref_clauses(material_section: str) -> dict[str, list[str]]:
+    ref_pat = re.compile(r'@(?:图片|视频)\d+')
+    clauses_by_ref: dict[str, list[str]] = {}
+    for line in material_section.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line_refs = ref_pat.findall(line)
+        if not line_refs:
+            continue
+        if len(set(line_refs)) == 1 and line_refs.count(line_refs[0]) == 1:
+            clauses_by_ref.setdefault(line_refs[0], []).append(line)
+            continue
+        for sentence in re.split(r'[；;。]', line):
+            s_refs = ref_pat.findall(sentence)
+            if not s_refs:
+                continue
+            if len(set(s_refs)) == 1:
+                clauses_by_ref.setdefault(s_refs[0], []).append(sentence.strip())
+            else:
+                active_refs: list[str] = []
+                for sub in re.split(r'[，,]', sentence):
+                    sub_s = sub.strip()
+                    if not sub_s:
+                        continue
+                    sub_refs = list(dict.fromkeys(ref_pat.findall(sub_s)))
+                    if sub_refs:
+                        active_refs = sub_refs
+                        for r in active_refs:
+                            clauses_by_ref.setdefault(r, []).append(sub_s)
+                    elif active_refs:
+                        for r in active_refs:
+                            clauses_by_ref[r][-1] = f'{clauses_by_ref[r][-1]}，{sub_s}'
+    return clauses_by_ref
+
+
+def _director_allows_split_screen(director_shots: Sequence[Mapping[str, Any]] | None) -> bool:
+    if not director_shots:
+        return False
+    chunks: list[str] = []
+    for shot in director_shots:
+        if not isinstance(shot, Mapping):
+            continue
+        for key in ('action', 'purpose'):
+            val = shot.get(key)
+            if isinstance(val, str) and val:
+                chunks.append(val)
+        cam = shot.get('camera')
+        if isinstance(cam, Mapping):
+            chunks.extend(str(v) for v in cam.values() if isinstance(v, str) and v)
+        elif isinstance(cam, str) and cam:
+            chunks.append(cam)
+        for rv in shot.get('required_visuals') or []:
+            if isinstance(rv, Mapping) and isinstance(rv.get('prompt_clause'), str):
+                chunks.append(rv['prompt_clause'])
+            elif isinstance(rv, str):
+                chunks.append(rv)
+    return bool(_DIRECTOR_EXPLICIT_SPLIT_SCREEN_RE.search('\n'.join(chunks)))
+
+
+def _has_screen_reference_material(materials: list[dict] | None, material_section: str) -> bool:
+    img_mats = [
+        m for m in (materials or [])
+        if isinstance(m, Mapping) and m.get('kind', 'image') == 'image' and not is_featureless_layout_material(m)
+    ]
+    for m in img_mats:
+        aid = str(m.get('asset_id') or '')
+        if aid.startswith(('AST-CH-', 'AST-LOC-', 'AST-ENV-')):
+            continue
+        if any('screen' in str(r).lower() for r in _material_roles(m)):
+            return True
+        basenames = [Path(str(m[k])).name for k in ('path', 'path_or_url', 'abs_path') if m.get(k)]
+        hay = ' '.join([str(m.get('artifact_id') or ''), aid, str(m.get('output_id') or ''), *basenames])
+        if _SCREEN_ASSET_TOKEN_RE.search(hay):
+            return True
+    if (materials is None or img_mats) and material_section:
+        if re.search(r'@图片\d+[^；;。\n]{0,30}(?:手机屏幕|屏幕界面|聊天界面|聊天记录|消息界面|屏幕内容)', material_section):
+            return True
+    return False
+
+
+def scan_cross_segment_seam_issues(
+    storyboard: dict,
+    segments: list[dict],
+    *,
+    asset_categories: Mapping[str, str] | None = None,
+    narrative: Mapping[str, Any] | None = None,
+) -> list[str]:
+    categories = asset_categories or (narrative_asset_categories(narrative) if isinstance(narrative, Mapping) else None)
     index = {}
     states = {}
     for scene in storyboard.get("scenes", []):
@@ -1033,9 +1264,9 @@ def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
         right_scene, right = index[right_id]
         a, b = states.get(left_id, {}), states.get(right_id, {})
         conflict = any(a[k] != b[k] for k in a.keys() & b.keys())
-        return same_space_seam(left, right, left_scene, right_scene, conflict, asset_categories=asset_categories)
+        return same_space_seam(left, right, left_scene, right_scene, conflict, asset_categories=categories)
 
-    shot_lists, materials, present, mounted = [], [], [], []
+    shot_lists, materials, present, mounted, mounted_images = [], [], [], [], []
     for seg in segments:
         try:
             ids = source_shot_ids(seg) or []
@@ -1045,11 +1276,18 @@ def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
         refs = [m for m in seg.get("materials") or seg.get("candidate_upload_order") or [] if isinstance(m, dict)]
         materials.append(refs)
         characters = {aid for m in refs if (aid := m.get("asset_id") or _material_id(m))
-                      and asset_kind(aid, asset_categories, _material_roles(m), m.get("output_id") or "") == "character"}
+                      and asset_kind(aid, categories, _material_roles(m), m.get("output_id") or "") == "character"}
         declared = {aid for sid in ids if sid in index for aid in index[sid][1].get("source_asset_requirement_ids", [])
-                    if asset_kind(aid, asset_categories) == "character"}
+                    if asset_kind(aid, categories) == "character"}
         present.append(characters | declared)
         mounted.append(characters | {aid for m in refs for aid in m.get("entity_ids") or []})
+        mounted_images.append({
+            aid
+            for m in refs
+            if m.get("kind", "image") == "image" and not is_featureless_layout_material(m)
+            for aid in [m.get("asset_id") or _material_id(m), *(m.get("entity_ids") or [])]
+            if isinstance(aid, str) and aid
+        })
 
     warnings = []
     continuous_edges = set()
@@ -1057,13 +1295,17 @@ def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
         if not before or not after or before[-1] not in index or after[0] not in index:
             continue
         left_id, right_id = before[-1], after[0]
+        split = segments[i + 1].get("same_scene_split")
+        if isinstance(split, dict) and split.get("from_segment_id") == segments[i].get("segment_id"):
+            if issue := seam_state_reference_issue(segments[i + 1], right_id):
+                warnings.append(issue)
         if not continuous(left_id, right_id):
             continue
         continuous_edges.add(i)
         _, warning = evaluate_same_scene_seam(index[left_id][1], index[right_id][1])
         shared = present[i] & present[i + 1]
-        if len(shared) >= 2 and not (_anchor_keys(materials[i], shared, asset_categories)
-                                     & _anchor_keys(materials[i + 1], shared, asset_categories)):
+        if len(shared) >= 2 and not (_anchor_keys(materials[i], shared, categories)
+                                     & _anchor_keys(materials[i + 1], shared, categories)):
             advice = (f"同空间连续拆段共享角色（{', '.join(sorted(shared))}），跨段易发生左右站位翻转或背景陈设漂移；"
                       "建议在 05_分镜 补 1 张非分镜画面的「场次位置关系约束图（SUP-*，"
                       'roles: ["layout", "spatial_anchor"]）」同时挂入相邻段，仅约束人物与家具相对方位，不作为成片镜头出现')
@@ -1074,9 +1316,76 @@ def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
                 continuous(a, b) for a, b in zip(before, before[1:])):
             missing = (present[i - 1] & present[i + 1]) - mounted[i]
             rows = [index[shot_lists[i - 1][-1]][1], segments[i], *(index[s][1] for s in before)]
+            vertical = (segments[i].get("parameters") or {}).get("aspect_ratio", "9:16") == "9:16"
+            tight_framing = vertical and all(
+                (tier := classify_framing_tier(index[s][1].get("camera", {}).get("framing", ""))) and tier[0] >= 3
+                for s in before)
             for cid in sorted(missing):
+                if tight_framing and cid not in present[i]:
+                    continue  # A distant character can remain outside a tight frame.
                 if not _declared_departure(cid, rows):
                     warnings.append(f"{segments[i].get('segment_id')} 漏挂前后段共享的背景在场角色 {cid}，人物易凭空消失后闪现")
+
+    prop_lexicon = _build_prop_lexicon(narrative, categories)
+    if prop_lexicon:
+        active_props: dict[str, None] = {}
+        for idx, seg in enumerate(segments):
+            if idx > 0 and (idx - 1) not in continuous_edges:
+                active_props.clear()
+            unmounted = [pid for pid in active_props if pid not in mounted_images[idx] and pid in prop_lexicon]
+            if idx > 0 and unmounted:
+                seg_id = str(seg.get("segment_id") or f"SEG-{idx + 1:02d}")
+                _, visual_body, audio_body = _split_prompt_zones(str(seg.get("prompt") or ""))
+                vis_clean = _NEGATED_CLAUSE_RE.sub("", visual_body)
+                aud_clean = _NEGATED_CLAUSE_RE.sub("", audio_body)
+                tier1_pids: set[str] = set()
+                for pid in unmounted:
+                    meta = prop_lexicon[pid]
+                    if any(ep in vis_clean for ep in meta["exact_phrases"]):
+                        warnings.append(f"{seg_id} 正文提及前序同空间道具 {pid}（{meta['name']}），疑似漏挂该道具母图")
+                        tier1_pids.add(pid)
+                tier2_groups: dict[str, list[str]] = {}
+                for pid in unmounted:
+                    if pid in tier1_pids:
+                        continue
+                    meta = prop_lexicon[pid]
+                    hit_word = next((gt for gt in meta["generic_terms"] if gt in vis_clean), None)
+                    if hit_word is None:
+                        hit_word = next(
+                            (w for w in [*meta["exact_phrases"], *meta["generic_terms"]] if w in aud_clean),
+                            None,
+                        )
+                    if hit_word:
+                        tier2_groups.setdefault(hit_word, []).append(pid)
+                for hit_word, pids in tier2_groups.items():
+                    cands = "、".join(f"{p}（{prop_lexicon[p]['name']}）" for p in pids)
+                    warnings.append(
+                        f"{seg_id} 提及「{hit_word}」（前序同空间候选道具：{cands}）；"
+                        "请核对该道具本段是否镜内可见（排除纯画外音），若入画请补挂对应母图并对齐器物材质"
+                    )
+            ids = [sid for sid in shot_lists[idx] if sid in index]
+            tail_ids = list(ids)
+            for k in range(len(ids) - 1):
+                if not continuous(ids[k], ids[k + 1]):
+                    active_props.clear()
+                    tail_ids = ids[k + 1:]
+            tail_set = set(tail_ids)
+            for m in materials[idx]:
+                if m.get("kind", "image") != "image":
+                    continue
+                m_shots = m.get("source_shot_ids")
+                if isinstance(m_shots, list) and m_shots and tail_set and not (set(m_shots) & tail_set):
+                    continue
+                for aid in [m.get("asset_id") or _material_id(m), *(m.get("entity_ids") or [])]:
+                    if (isinstance(aid, str) and aid.startswith("AST-")
+                            and asset_kind(aid, categories, _material_roles(m), m.get("output_id") or "") == "prop"):
+                        active_props[aid] = None
+            for sid in tail_ids:
+                for aid in index[sid][1].get("source_asset_requirement_ids", []):
+                    if isinstance(aid, str) and aid in prop_lexicon and (
+                        aid.startswith("AST-PR-") or asset_kind(aid, categories) == "prop"
+                    ):
+                        active_props[aid] = None
     return warnings
 
 
@@ -1087,6 +1396,8 @@ def scan_segment_craft_warnings(
     source_audio: list[dict] | None = None,
     materials: list[dict] | None = None,
     segment_id: str = '',
+    narrative: Mapping[str, Any] | None = None,
+    director_shots: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Non-blocking craft guardrails distilled from real Seedance 2.5 post-mortems."""
     text = prompt if isinstance(prompt, str) else ''
@@ -1094,9 +1405,11 @@ def scan_segment_craft_warnings(
         return []
     prefix = f'{segment_id}: ' if segment_id else ''
     warnings: list[str] = []
+    pre_constraints = re.split(r'(?:\[|【)\s*(?:约束|限制)\s*(?:\]|】)', text, maxsplit=1)[0]
+    material_section, visual_body, _ = _split_prompt_zones(text)
 
     if product_id == 'creator-polishing-mask-2' and _CREATOR_MASK_ON_SKIN_RE.search(text):
-        hit = _CREATOR_MASK_MISLEADING_FILM_RE.search(text.partition('[约束]')[0])
+        hit = _CREATOR_MASK_MISLEADING_FILM_RE.search(pre_constraints)
         if hit:
             warnings.append(
                 f'{prefix}检测到「{hit.group(0)}」——造物者温泉酸真人上脸确认质地为'
@@ -1157,6 +1470,83 @@ def scan_segment_craft_warnings(
                 f'{prefix}本段绑定了粗线稿/构图故事板，建议在 [素材分工] 显式声明'
                 '「仅取构图与动作顺序，不借用黑白粗线画风、分格黑框与底部文字」'
             )
+
+    if material_section and isinstance(narrative, Mapping) and materials:
+        char_wardrobes: dict[str, list[dict[str, Any]]] = {
+            str(req['asset_id']): [w for w in (req.get('wardrobe_states') or []) if isinstance(w, Mapping)]
+            for req in (narrative.get('asset_requirements') or [])
+            if isinstance(req, Mapping) and req.get('asset_id') and req.get('wardrobe_states')
+        }
+        ref_clauses = _extract_image_ref_clauses(material_section)
+        img_counter = 0
+        for mat in materials:
+            if not isinstance(mat, Mapping):
+                continue
+            if mat.get('kind', 'image') == 'image':
+                img_counter += 1
+            else:
+                continue
+            ref_tag = str(mat.get('reference') or f'@图片{img_counter}')
+            raw_ref = str(mat.get('ref') or '')
+            ast_id = str(mat.get('asset_id') or (raw_ref.split('@', 1)[0] if raw_ref else '')).strip()
+            out_id = str(mat.get('output_id') or (raw_ref.split('@', 1)[1] if '@' in raw_ref else '')).strip()
+            ws_list = char_wardrobes.get(ast_id) or []
+            if not ws_list or ref_tag not in ref_clauses:
+                continue
+            clause = '；'.join(ref_clauses[ref_tag])
+            if _FACE_ONLY_EXEMPT_RE.search(clause):
+                continue
+            bound_ws = next((w for w in ws_list if str(w.get('output_id') or '') == out_id and out_id), None)
+            if bound_ws is None and len(ws_list) == 1 and not ws_list[0].get('output_id'):
+                cand_name = str(ws_list[0].get('name') or '').strip()
+                if cand_name and not cand_name.endswith('默认造型'):
+                    bound_ws = ws_list[0]
+            if bound_ws is None:
+                continue
+            bound_name = str(bound_ws.get('name') or '').strip()
+            other_hit = next(
+                (
+                    str(w.get('name') or '').strip()
+                    for w in ws_list
+                    if w is not bound_ws
+                    and _text(w.get('name'))
+                    and str(w.get('name')).strip() != bound_name
+                    and str(w.get('name')).strip() in clause
+                ),
+                None,
+            )
+            apron_mismatch = (
+                '围裙' not in bound_name
+                and '围裙' in _NEGATED_APRON_RE.sub('', clause)
+            )
+            binding_desc = f'{ast_id}@{out_id}' if out_id else ast_id
+            if other_hit or apron_mismatch:
+                wrong_label = other_hit or '围裙'
+                warnings.append(
+                    f'{prefix}[素材分工] 中 {ref_tag}（绑定 {binding_desc}，所绑造型「{bound_name}」）'
+                    f'写出了不一致造型「{wrong_label}」，请核对所绑 output_id 图面实际服装与 [素材分工] 基准行一致'
+                )
+            elif bound_name and bound_name not in clause and _WARDROBE_REWRITE_RE.search(clause):
+                warnings.append(
+                    f'{prefix}[素材分工] 中 {ref_tag}（绑定 {binding_desc}）改写了衣着词但未包含标准造型名「{bound_name}」，'
+                    f'建议在基准行直接带出「{bound_name}」以防漏写外搭引发跨段脱穿跳变'
+                )
+
+    split_hit = _SPLIT_SCREEN_RHETORIC_RE.search(_NEGATED_CLAUSE_RE.sub('', pre_constraints))
+    if split_hit and not _director_allows_split_screen(director_shots):
+        warnings.append(
+            f'{prefix}检测到「{split_hit.group(0)}」——Seedance 2.5 易将修辞性分割词硬切为独立双画面分屏；'
+            '请改写为「同一连续实景空间内，透过前景门框/隔断竖梃纵深遮挡局部，两人仍共用同一背景空间」'
+        )
+
+    screen_zone = _NEGATED_CLAUSE_RE.sub('', visual_body or pre_constraints)
+    screen_hit = _DENSE_TEXT_SCREEN_RE.search(screen_zone)
+    if screen_hit and not _has_screen_reference_material(materials, material_section):
+        warnings.append(
+            f'{prefix}检测到无屏幕参考图的密集文字屏幕描写（「{screen_hit.group(0)}」），480p 直出极易汉字粘连乱码；'
+            '请按「观众是否必须读懂原文」二分：无需逐字读懂时改拍滑动动作/屏幕微光或过肩+看屏反应；'
+            '必须读懂原文时优先挂已确认屏幕资产图或走后期贴屏（即便保留 ≤2 行大字短句，也必须在最终输出尺寸与正常播放倍速下逐字验读字形与停留时长）'
+        )
 
     roar_hit = _EXAGGERATED_ROAR_RE.search(text)
     if roar_hit:

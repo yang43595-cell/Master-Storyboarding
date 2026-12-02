@@ -450,6 +450,8 @@ def test_seed(source, graph, monkeypatch, case):
         target.page.reload.assert_called_once()
     else:
         assert not (source / SEED_RECEIPT).exists()
+    if opener.called:
+        assert opener.call_args.kwargs["image_preload_scope"] is not None
 
 
 def test_seed_recovers_after_remote_save_and_local_interruption(source, graph, monkeypatch):

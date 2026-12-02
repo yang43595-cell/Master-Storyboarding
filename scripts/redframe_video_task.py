@@ -1,23 +1,162 @@
-"""Inspect, submit once or query one reviewed Redframe video node in the registered project."""
+"""Audit a registered Redframe canvas, or inspect, submit once and query a reviewed node."""
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.core.draft_delivery import draft_delivery_lock
+from scripts.core.draft_delivery import _observed_rows, draft_delivery_lock, load_draft_receipt, readback_bundle
 from scripts.core.io import read_json, sha256_json, write_json
+from scripts.core.manifest_store import current_artifacts, load_manifest, project_path
+from scripts.core.media_types import MEDIA_EXTENSIONS
+from scripts.core.native_references import redframe_source_prompt
 from scripts.core.project_kickoff import canvas_file_kwargs, canvas_target_identity, load_kickoff
+from scripts.core.prompt_body import submitted_prompt_body
 from scripts.core.redframe_draft_ui import RedframeVideoDraftUI, _draft_data, _editor_node, canvas_nodes, open_workspace
 from scripts.core.redframe_image_ui import _ident
 from scripts.core.revision_store import require_production
-from scripts.core.redframe_workspace import DEFAULT_CANVAS_FILE, RedframeWorkspaceError, _retryable, validated_canvas_file
+from scripts.core.redframe_workspace import (
+    DEFAULT_CANVAS_FILE, RedframeWorkspaceError, _retryable, _slot_path, _video_output_path,
+    validated_canvas_file,
+)
+
+
+_REF_TOKEN = r'\{\{\s*ref\s+\d+\s*\}\}'
+_TRAILING_REFS = re.compile(rf'(?:\s*{_REF_TOKEN})+\s*\Z')
+_REF_LABEL = re.compile(r'@\s*(?:图片|视频|音频)\s*\d+')
+
+
+def _audit_prompt(value):
+    text = value.replace('\ufeff', '') if isinstance(value, str) else ''
+    return ' '.join(_TRAILING_REFS.sub('', text).split())
+
+
+def _prompts_match(actual, expected):
+    if not expected:
+        return False
+    if actual == expected:
+        return True
+    # Canvas text stores inline mentions as native tokens. Compare their text
+    # positions here. Reference identity has its own formal delivery checks.
+    return (bool(re.search(_REF_TOKEN, actual))
+            and re.sub(_REF_TOKEN, '@REF', actual) == _REF_LABEL.sub('@REF', expected))
+
+
+def _generation_summary(node):
+    data = node['data']
+    task = data.get('videoTask') or {}
+    draft = data.get('draft') or {}
+    history = data.get('draftHistory') or {}
+    output_path = _video_output_path(node)
+    results, tasks = [], []
+    for key, result in [*(history.items() if isinstance(history, dict) else ()), (None, draft)]:
+        if not isinstance(result, dict):
+            continue
+        path = result.get('path') or key
+        generated_by = result.get('sourceTaskId') or result.get('taskId')
+        created = result.get('createdAt')
+        timestamp = created if type(created) is int else 0
+        if generated_by:
+            tasks.append((timestamp, generated_by))
+        if _slot_path(path, node['id']) and Path(path).suffix.lower() in MEDIA_EXTENSIONS['video']:
+            results.append((timestamp, path, generated_by))
+    task_id = (task.get('id') or task.get('taskId')) if isinstance(task, dict) else None
+    started = task.get('startedAt') if isinstance(task, dict) else None
+    if task_id:
+        tasks.append((started if type(started) is int else float('inf'), task_id))
+    available = [item for item in results if not output_path or item[1] == output_path]
+    _, saved_path, output_task_id = max(reversed(available), key=lambda item: item[0], default=(0, None, None))
+    output_path = output_path or saved_path
+    _, latest_task_id = max(reversed(tasks), key=lambda item: item[0], default=(0, None))
+    return {'has_video_output': bool(output_path),
+            'taskId': latest_task_id,
+            'output_path': output_path, 'output_task_id': output_task_id}
+
+
+def _audit_canvas(project, target, graph):
+    entries = [entry for entry in current_artifacts(load_manifest(project))
+               if entry.get('logical_id') == 'video.prompt']
+    if len(entries) > 1:
+        raise ValueError('项目有多个当前 video.prompt 版本')
+    source, prompts = None, {}
+    if entries:
+        entry, = entries
+        path = project_path(project, entry['path_or_url'])
+        if not path.is_relative_to(project):
+            raise ValueError('当前 video.prompt 须在本项目内')
+        raw = path.read_bytes()
+        checksum = hashlib.sha256(raw).hexdigest()
+        if entry['checksum'] != checksum:
+            raise ValueError('当前 video.prompt 字节与已采用版本不符')
+        source = {'artifact_id': entry['artifact_id'], 'revision': entry['revision'], 'sha256': checksum}
+        for row in json.loads(raw)['generation_segments']:
+            segment = row['segment_id']
+            if segment in prompts:
+                raise ValueError(f'当前 video.prompt 重复生成段：{segment}')
+            prompts[segment] = _audit_prompt(redframe_source_prompt(
+                submitted_prompt_body(row), row.get('materials', [])))
+
+    records = {}
+    for record in load_draft_receipt(project)['draft_receipts'].values():
+        binding = record['binding']
+        if (record.get('node_id') and binding.get('target_url') == target['target_url']
+                and binding.get('target_project_id') == target['target_project_id']
+                and validated_canvas_file(binding.get('canvas_file')) == target['canvas_file']):
+            records.setdefault(record['node_id'], []).append(record)
+
+    readbacks, nodes = {}, []
+    for node_id, node in canvas_nodes(graph).items():
+        if node.get('type') != 'remote-videoGenerationNode':
+            continue
+        node_records = records.get(node_id, [])
+        current = [row for row in node_records if row['binding']['source'] == source]
+        candidates = {row['binding']['segment_id'] for row in current or node_records}
+        prompt = _audit_prompt(node['data'].get('prompt'))
+        if not candidates and prompt:
+            candidates = {key for key, value in prompts.items() if _prompts_match(prompt, value)}
+        segment = next(iter(candidates)) if len(candidates) == 1 else None
+        expected = prompts.get(segment)
+        matches = _prompts_match(prompt, expected)
+        matches_receipt, verified_current = None, False
+        for record in current or node_records:
+            if record['binding']['segment_id'] != segment or record['phase'] != 'readback_complete':
+                continue
+            path = record.get('readback_path')
+            if not path:
+                continue
+            if path not in readbacks:
+                try:
+                    readbacks[path] = readback_bundle(project, path)
+                except FileNotFoundError:
+                    readbacks[path] = None
+            if not (bundle := readbacks[path]):
+                continue
+            frozen, observed, report = (bundle[key] for key in ('frozen', 'observed', 'formal_readback'))
+            if (report.get('ok') is not True or report.get('native_refresh_binding') != 'selected_fields_match'
+                    or report.get('frozen_sha256') != sha256_json(frozen)
+                    or report.get('observed_sha256') != sha256_json(observed)
+                    or _observed_rows(frozen, observed, {**record['binding'], **target}).get(segment) != node_id):
+                continue
+            for row in observed.get('drafts', []):
+                if row.get('node_id') != node_id or row.get('source_segment_id') != segment:
+                    continue
+                prior = _audit_prompt(row.get('prompt'))
+                if prior:
+                    matches_receipt = bool(matches_receipt or _prompts_match(prompt, prior))
+                    verified_current |= (record['binding']['source'] == source and _prompts_match(prior, expected))
+        nodes.append({'node_id': node_id, 'label': node['data'].get('label'), 'segment_id': segment,
+                      **_generation_summary(node), 'matches_current_artifact': matches,
+                      'matches_delivery_receipt': matches_receipt,
+                      'stale_overwrite_detected': verified_current and not matches})
+    return {**target, 'current_artifact': source, 'nodes': nodes}
 
 
 def reviewed_node(graph, node_id):
@@ -59,6 +198,11 @@ def run(args, task_browser):
     canvas = (load_kickoff(project) or {}).get('canvas') or {}
     if canvas.get('platform') != 'redframe':
         raise ValueError('项目尚未登记红帧画布')
+    if args.action == 'audit-canvas':
+        target = canvas_target_identity(canvas)
+        with open_workspace(task_browser, target['target_url'], target['target_project_id'],
+                            **canvas_file_kwargs(target['canvas_file'])) as ws:
+            return _audit_canvas(project, target, ws.read_canvas())
     node_id = _ident(args.node_id)
     target = {**canvas_target_identity(canvas), 'node_id': node_id}
     directory = project / '06_视频/单节点生成'
@@ -128,6 +272,8 @@ def run(args, task_browser):
 def main(argv=None, *, task_browser=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest='action', required=True)
+    audit = subs.add_parser('audit-canvas', help='只读核对登记画布上的视频产出与当前采用提示词')
+    audit.add_argument('--project', required=True, type=Path)
     for action, description in [('inspect', '只读核对空草稿'), ('submit', '已授权节点首次提交，重复调用只查询'),
                                 ('query', '只读查询原节点任务及匹配成片')]:
         sub = subs.add_parser(action, help=description)
@@ -149,7 +295,7 @@ def main(argv=None, *, task_browser=None):
             from headless_edge import task_browser
         result = run(args, task_browser)
         print(json.dumps(result, ensure_ascii=False))
-        return 0 if args.action == 'inspect' or result['phase'] in {'task_observed', 'output_observed'} else 2
+        return 0 if args.action in {'audit-canvas', 'inspect'} or result['phase'] in {'task_observed', 'output_observed'} else 2
     except Exception as exc:
         # Playwright is optional for --help. Report its native timeout/navigation errors here as well.
         print(json.dumps({'ok': False, 'error_type': type(exc).__name__, 'error': str(exc).split('Call log:')[0].strip()},

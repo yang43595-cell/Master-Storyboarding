@@ -279,7 +279,7 @@ class RedframeImageUI:
         if not viewport or not 0 < x < viewport['width'] or not 0 < y < viewport['height']:
             raise ValueError('creation point must be in the task viewport')
         # The caller selects a visually checked empty point; no fixed screen coordinate.
-        before = {node['id'] for node in self.workspace.read_canvas()['nodes']}
+        before = {node['id'] for node in self.workspace.read_canvas()['nodes'] if node.get('type') != 'canvasGroup'}
         if save_baseline:
             save_baseline(sorted(before))
         self.page.mouse.click(x, y, button='right')
@@ -417,11 +417,11 @@ class RedframeImageUI:
         return self._wait_canvas(lambda graph: verified(_one(graph['nodes'], node_id)),
                           '等待原源卡认证；未确认前不能引用', timeout=60)
 
-    def ensure_asset_card(self, project, asset_id, output_kind, node_id, sha256, receipt, save, *, expected_url=None):
+    def ensure_asset_card(self, project, asset_id, output_kind, node_id, sha256, receipt, save, *, expected_url=None, verified_source=None):
         """Check the same asset on upload, replenishment and reuse."""
         if _project_face_asset(project, asset_id, output_kind):
             result = self.ensure_face_certification(node_id, sha256, receipt.setdefault('face_certification_attempts', {}), save,
-                                                    expected_url=expected_url)
+                                                    expected_url=expected_url, verified_source=verified_source)
             records = receipt.setdefault('face_certifications', {})
             if records.get(node_id) != result:
                 records[node_id] = result

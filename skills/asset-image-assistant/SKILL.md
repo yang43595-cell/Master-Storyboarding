@@ -27,7 +27,7 @@ description: 在叙事包正式采用后直接按已登记 AST 需求核对和�
 - **只为真实缺口生图**：先复用合用图；确需新生成时核对开工单 `image_generation` 授权，每批最多 8 张目标图。交用户审核时只发候选目录绝对路径、准确文件名与对应 AST，不内嵌大图载荷。
 - **场景母图全景硬规格**：新制场景母图一律用 16:9（或指定超宽画幅）退到房间一角朝对角线拍全景，同框露出入口、通道与全部行动区，禁止拍成单张桌椅占满画面的中景局部；复刻场景母图还须实看可辨的生活痕迹与台面商品摆放。上脸膜态卡从该角色已确认大头照生成，登记来源输出及字节，独立建卡过本图人脸认证后交视频段接线；真人实拍参考仅供制卡时核对。
 - **红帧生图与人脸认证**：仅当本轮实际调用红帧生图时，按需查阅 [红帧生图 SOP](../_shared/redframe-operations.md#生图) 办理源卡上传与带脸人物源卡认证；涉及造物者抛光面膜真人上脸效果生图时，再读 `outline` 中 `on_demand_docs` 给出的真人上脸生图模板。
-  - 首次生新图直接运行 `python -m scripts.redframe_image_revision create --project "<项目>" --request <请求.json> --receipt <回执.json> --output <目标图> --apply`。返修由轻量终端子代理运行同一模块的入口 `--project <项目> --previous <原回执> --request <新请求> --receipt <新回执> --apply`，省略 `create`，严禁手写临时 Playwright 坐标脚本。
+  - 首次生新图直接运行 `python -m scripts.redframe_image_revision create --project "<项目>" --request <请求.json> --receipt <回执.json> --output <目标图> --apply`。返修由轻量终端子代理运行同一模块的入口 `--project <项目> --previous <原回执> --request <新请求> --receipt <新回执> --apply`，省略 `create`，严禁手写临时 Playwright 坐标脚本。多张图用 `python -m scripts.redframe_image_revision batch-create --project "<项目>" --requests 请求1.json 请求2.json --apply`，同一会话先提交全部目标再统一回收。每项目标指定 `output_path`，可用 `receipt` 指定独立回执。
 
 ## 三、硬禁区（常规执行免读外部文档）
 

@@ -5,10 +5,13 @@ import hashlib
 import inspect
 import json
 import os
+import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
+import shutil
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -180,6 +183,81 @@ def file_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterator[Non
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+# A compound revision reads its own provisional ledgers under the existing project lock.
+# Other readers continue to see the committed version until the single journal commit.
+_peer = sys.modules.get("core.io" if __name__ == "scripts.core.io" else "scripts.core.io")
+_ledger_preview = getattr(_peer, "_ledger_preview", None) or ContextVar("ledger_preview", default=None)
+
+
+_REVISION_PREVIEW = PROJECT_LOCK_RELATIVE.parent / ".patch-revision-preview"
+
+
+def _release_preview(project, directory):
+    """Release only provisional hard links owned by this preparation, even after a crash."""
+    if directory != directory.resolve() or not directory.is_dir():
+        raise ValueError(f"返修暂存目录异常：{directory}")
+    record = directory / "outputs.json"
+    if not record.exists():
+        directory.rmdir()  # Only reclaim an empty, interrupted preparation.
+        return
+    metadata = read_json(record)
+    if record.is_symlink() or not isinstance(metadata, dict) or metadata.get("kind") != "patch-revision-preview":
+        raise ValueError(f"无法识别返修暂存凭据：{record}")
+    for index, relative in enumerate(metadata["outputs"]):
+        path = project / relative
+        source = directory / f"output-{index}"
+        if (Path(relative).is_absolute() or path != path.resolve() or not path.is_relative_to(project)
+                or path.is_relative_to(directory) or path.suffix != ".json"):
+            raise ValueError(f"返修暂存文件路径异常：{path}")
+        if source.is_file() and path.is_file() and path.samefile(source):
+            path.unlink()
+    shutil.rmtree(directory)
+
+
+@contextmanager
+def preview_revision_ledgers(project, outputs):
+    directory = project / _REVISION_PREVIEW
+    directory.mkdir(mode=0o700)
+    staged = {}
+    sources = {path: directory / f"output-{i}" for i, path in enumerate(outputs)}
+    token = _ledger_preview.set((project, directory, staged))
+    try:
+        write_json(directory / "outputs.json", {"kind": "patch-revision-preview",
+                   "outputs": [path.relative_to(project).as_posix() for path in outputs]})
+
+        def write_output(path, value):
+            path = Path(path)
+            write_json(sources[path], value)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Validators open the exact final path and bind it into their fingerprints.
+            # A hard link cannot replace an existing file and remains identifiable after interruption.
+            os.link(sources[path], path)
+
+        yield staged, write_output
+    finally:
+        _ledger_preview.reset(token)
+        _release_preview(project, directory)
+
+
+def ledger_read_path(path):
+    preview = _ledger_preview.get()
+    return preview[2].get(path, path) if preview else path
+
+
+def stage_revision_ledgers(project, updates):
+    preview = _ledger_preview.get()
+    if preview is None or preview[0] != project:
+        return False
+    for path, value in updates.items():
+        destination = preview[1] / "ledgers" / path.relative_to(project)
+        if isinstance(value, bytes):
+            write_bytes(destination, value)
+        else:
+            write_json(destination, value)
+        preview[2][path] = destination
+    return True
+
+
 def recover_transactions(project: Path, *, read_json_fn=None) -> list[dict[str, Any]]:
     """Finish committed intents and safely close prepared-but-undecided work."""
     from .errors import RevisionControlError
@@ -312,6 +390,14 @@ def project_lock(project_root: Path):
     """Recover decided writes before another project writer reads its inputs."""
     project_root = Path(project_root).resolve()
     with file_lock(project_root / PROJECT_LOCK_RELATIVE):
+        directory = project_root / _REVISION_PREVIEW
+        preview = _ledger_preview.get()
+        if preview and preview[0] == project_root:
+            # The enclosing patch holds this lock and has already recovered the journals.
+            yield
+            return
+        if directory.exists():
+            _release_preview(project_root, directory)
         recover_transactions(project_root)
         yield
 

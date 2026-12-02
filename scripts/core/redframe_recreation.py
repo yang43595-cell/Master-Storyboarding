@@ -50,6 +50,8 @@ from .redframe_draft_ui import (
     _nodes,
     _position,
     _read_images,
+    read_image_hashes,
+    fallback_card_size,
     _reload,
     _reuse_or_create,
     _serialize,
@@ -59,6 +61,8 @@ from .redframe_draft_ui import (
     _video_data,
     _wire_image_slots,
     open_workspace,
+    plan_template_canvas_layout,
+    probe_canvas_media_sizes,
     verify_and_capture_layout,
 )
 
@@ -607,8 +611,8 @@ def _sync_inventory(workspace, receipt, packet, source, faces, *, manual=False, 
     if conflicts:
         raise CanvasInventoryConflict(conflicts)
     expected_hashes = {k: m['sha256'] for k, m in {**pack, **materials}.items() if m.get('sha256')}
-    hashes = {r['node_id']: r['sha256'] for r in workspace.digest_image_outputs(
-        [nodes[i] for k, i in assets.items() if k in expected_hashes])}
+    ids = dict.fromkeys(i for k, i in assets.items() if k in expected_hashes)
+    hashes = read_image_hashes(workspace, [nodes[i] for i in ids])
     for key in assets.keys() & expected_hashes.keys():
         if hashes.get(assets[key]) != expected_hashes[key]:
             raise ValueError(f'{key} 同名素材卡实际字节与分组稿不符')
@@ -820,10 +824,13 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         def save():
             write_json(project / DELIVERY_RECEIPT, receipt)
 
+        image_preloads = ExitStack()
         workspace = None
         receipt.update(target_url=url, target_project_id=project_id, canvas_file=canvas_file)
         if scoped and not pending:
-            workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
+            workspace = session.enter_context(open_workspace(
+                host_browser, url, project_id, image_preload_scope=image_preloads,
+                **canvas_file_kwargs(resolve_canvas_file(canvas))))
             previous = _sync_inventory(workspace, receipt, packet, source, required_faces, project=project)
         groups, unchanged_rows, prior = all_groups, {}, {}
         if changed_only and not scoped:
@@ -868,7 +875,9 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         if pack_receipt and pack_receipt.get('product_id') != bundle.get('product_id'):
             raise ValueError('原画布的产品包与本版分段不符')
         if workspace is None:
-            workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
+            workspace = session.enter_context(open_workspace(
+                host_browser, url, project_id, image_preload_scope=image_preloads,
+                **canvas_file_kwargs(resolve_canvas_file(canvas))))
         if is_new_revision and not scoped:
             live_nodes = canvas_nodes(workspace.read_canvas())
             for group in groups:
@@ -927,18 +936,65 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         image_checks = _read_images(ui, used_images)
         if any(image_checks[state['assets'][key]] != material['sha256'] for key, material in images.items()):
             raise ValueError('源素材卡的实际字节与分组稿不符')
-        new_asset_ids = [state['assets'][k] for k in images if k not in existing_pack and k not in reused_assets]
-        asset_y = 270
-        if (changed_only or scoped) and new_asset_ids:
+        def _recreation_template_plan(cur_graph):
+            merged_assets = {**previous.get('assets', {}), **state.get('assets', {})}
+            c_ids, s_ids, p_ids = [], [], []
+            for akey, aid in merged_assets.items():
+                mat_path = str((images.get(akey) or {}).get('path') or '')
+                if (
+                    (akey in required_faces and '膜态' not in akey and '上脸' not in akey and '膜态' not in mat_path)
+                    or akey.startswith(('AST-CH-', '人物'))
+                    or '1×4' in akey or '1x4' in akey.lower()
+                    or '1×4' in mat_path or '1x4' in mat_path.lower()
+                ):
+                    c_ids.append(aid)
+                elif akey.startswith(('AST-ENV-', 'AST-LOC-', '场景')) or any(
+                    tok in akey for tok in ('长廊', '办公室', '客厅', '前厅', '卧室', '环境')
+                ):
+                    s_ids.append(aid)
+                else:
+                    p_ids.append(aid)
+            merged_nodes = {**previous.get('nodes', {}), **state.get('nodes', {})}
+            d_ids = [merged_nodes[g['id']] for g in all_groups if g['id'] in merged_nodes]
+            ret_ids = list(set(previous.get('retired_nodes', [])) | set(state.get('retired_nodes', [])))
+            hints = probe_canvas_media_sizes(workspace, cur_graph)
+            plan_pos, _ = plan_template_canvas_layout(
+                cur_graph,
+                char_ids=c_ids,
+                scene_ids=s_ids,
+                prop_image_ids=p_ids,
+                draft_ids=d_ids,
+                retired_ids=ret_ids,
+                size_hints=hints,
+            )
+            return plan_pos
+
+        if targets:
+            new_asset_ids = [state['assets'][k] for k in images if k not in existing_pack and k not in reused_assets]
             moving = set(new_asset_ids) | set(state['nodes'].values())
-            asset_y = max((float(n['position']['y']) + float(n.get('dimensions', {}).get('height') or 420)
-                           for n in nodes.values() if n['id'] not in moving), default=asset_y) + 220
-        asset_positions = {ident: (720 + 300 * (i % 5), asset_y + 290 * (i // 5))
-                           for i, ident in enumerate(new_asset_ids)}
+            # Group containers carry absolute bounds; their children use relative positions.
+            fixed = [n for n in nodes.values() if n['id'] not in moving and not n.get('parentNode')]
+            y = max((n['position']['y'] + (n.get('dimensions', {}).get('height') or fallback_card_size(n)[1])
+                     for n in fixed), default=50) + 220
+            asset_positions = {}
+            hints = probe_canvas_media_sizes(workspace, graph)
+            for start in range(0, len(new_asset_ids), 4):
+                x, height = 720, 0
+                for ident in new_asset_ids[start:start + 4]:
+                    w, h = fallback_card_size(nodes[ident])
+                    hw, hh = hints.get(ident, (0, 0))
+                    asset_positions[ident] = (x, y)
+                    x += max(w, hw) + 48
+                    height = max(height, h, hh)
+                y += height + 48
+        else:
+            asset_positions = _recreation_template_plan(graph)
         _position(ui, asset_positions)
         attempts = receipt.setdefault("face_certification_attempts", {})
         for key in sorted(required_faces.intersection(images)):
-            ui.ensure_face_certification(state["assets"][key], images[key]["sha256"], attempts, save)
+            ident = state["assets"][key]
+            ui.ensure_face_certification(ident, images[key]["sha256"], attempts, save,
+                                         verified_source=(_image_output_path(nodes[ident]), image_checks[ident]))
         created_any_node = False
         for group in groups:
             was_known = group['id'] in state['nodes']
@@ -958,24 +1014,19 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             print('草稿节点', key, ident, flush=True)
         if created_any_node:
             _reload(ui)
-        base_y = 340 + 290 * math.ceil(len(asset_positions) / 5)
-        if reuse_previous_layout:
-            new_ids = set(state['nodes'].values())
-            base_y = max((float(node['position']['y']) + float(node.get('dimensions', {}).get('height') or 420)
-                          for node in workspace.read_canvas()['nodes'] if node['id'] not in new_ids),
-                         default=base_y) + 220
-        draft_positions = {state['nodes'][g['id']]: (720 + 370 * (i % 4), base_y + 470 * (i // 4))
-                           for i, g in enumerate(groups)}
-        placement_graph = canvas_nodes(workspace.read_canvas())
+        placement_raw = workspace.read_canvas()
+        placement_graph = canvas_nodes(placement_raw)
         for ident in state['nodes'].values():
             _video_data(placement_graph[ident])
         if targets:
             moving = set(state['nodes'].values())
             right = max(float(n['position']['x']) + float(n.get('dimensions', {}).get('width') or 420)
-                        for ident, n in placement_graph.items() if ident not in moving)
+                        for ident, n in placement_graph.items() if ident not in moving and not n.get('parentNode'))
             draft_positions = {state['nodes'][g['id']]: (right + 220 + i * 550,
                                placement_graph[previous['nodes'][g['id']]]['position']['y'])
                                for i, g in enumerate(groups)}
+        else:
+            draft_positions = _recreation_template_plan(placement_raw)
         _position(ui, draft_positions)
         _wire_image_slots(ui, groups, state)
         for group in groups:
@@ -1052,9 +1103,11 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             | {v: k for k, v in state['nodes'].items()}
         )
         img_wait_ids = {
-            nid for nid in set(state['assets'].values())
-            if nid in observed and _image_output_path(observed[nid])
+            nid for nid, n in observed.items()
+            if n.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'} and _image_output_path(n)
         }
+        image_preloads.close()
+        _reload(ui)
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=set(state['assets'].values()),
@@ -1139,7 +1192,10 @@ def verify_recreation_canvas(project, group_path=None, *, host_browser, capture_
         before_sig = _graph_signature(before_graph)
         obs_nodes = _nodes(before_graph)
         asset_ids = set((state.get('assets') or {}).values())
-        img_wait_ids = {nid for nid in asset_ids if nid in obs_nodes and _image_output_path(obs_nodes[nid])}
+        img_wait_ids = {
+            nid for nid, n in obs_nodes.items()
+            if n.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'} and _image_output_path(n)
+        }
         layout_report = verify_and_capture_layout(
             workspace.page,
             asset_ids=asset_ids,

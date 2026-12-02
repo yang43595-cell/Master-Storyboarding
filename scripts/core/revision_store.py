@@ -15,6 +15,8 @@ from .io import (
     TRANSACTION_ROOT,
     canonical_json_bytes,
     project_locked,
+    ledger_read_path,
+    stage_revision_ledgers,
     read_json,
     read_transaction_record,
     recover_transactions as _io_recover_transactions,
@@ -96,7 +98,7 @@ def _control_default() -> dict[str, Any]:
 
 
 def _load_control(project: Path, *, read_json_fn=read_json) -> dict[str, Any]:
-    path = project / CONTROL_RELATIVE
+    path = ledger_read_path(project / CONTROL_RELATIVE)
     if not path.is_file():
         if path.exists() or path.is_symlink():
             raise RevisionControlError("change_control.json 不是可读取的普通文件")
@@ -162,6 +164,8 @@ def _commit_json_transaction_unlocked(
         updates[project / MANAGE / "project_state.md"] = render_project_state_markdown(
             state_view or state_value
         ).encode("utf-8")
+    if stage_revision_ledgers(project, updates):
+        return {"state": "staged", "files": [path.relative_to(project).as_posix() for path in updates]}
     transaction_id = transaction_id or f"REV-TX-{uuid.uuid4().hex[:16]}"
     tx_dir = _transaction_dir(project, transaction_id)
     if tx_dir.exists():

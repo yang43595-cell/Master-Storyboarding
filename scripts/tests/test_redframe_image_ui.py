@@ -400,12 +400,11 @@ def test_query_rejects_other_canvas_receipt():
     assert workspace.waits == []
 
 
-def test_local_editor_keeps_multiline_text_and_recovers_focus_after_menu_selection():
+def test_local_editor_keeps_multiline_text_and_recovers_focus_after_menu_selection(monkeypatch):
     """Local contenteditable behavior only; this HTML is NOT captured Redframe DOM."""
-    playwright = pytest.importorskip('playwright.sync_api')
-    edge = Path('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
-    if not edge.is_file():
-        pytest.skip('local headless Edge required for the isolated editor behavior test')
+    pytest.importorskip("playwright.sync_api")
+    monkeypatch.syspath_prepend(str(Path.home() / ".local/share/codex-headless-browser"))
+    host = pytest.importorskip("headless_edge")
     html = '''<div id="node"><div contenteditable="true" aria-label="生成提示词"></div>
       <button id="refs" aria-label="引用参考素材">引用参考素材</button></div>
       <button id="item" style="display:none">图片1</button><input id="other">
@@ -422,31 +421,27 @@ def test_local_editor_keeps_multiline_text_and_recovers_focus_after_menu_selecti
         document.querySelector('#other').focus();
       };
       </script>'''
-    with playwright.sync_playwright() as runtime:
-        browser = runtime.chromium.launch(executable_path=str(edge), headless=True)
-        try:
-            page = browser.new_page()
-            page.route('**/*', lambda route: route.abort())
-            page.set_content(html)
-            ui = RedframeImageUI(page, 'project', URL, workspace=Workspace())
-            # Only exercise editor writes. No target/site identity or persistence is
-            # certified by this local behavior test; those use recorded-field tests.
-            ui.assert_target = lambda: None
-            ui.focus = lambda _node_id: page.locator('#node')
-            ui._wait_canvas = lambda _predicate, _operation: None
-            prompt = ui.write_prompt('target', ['first line\nsecond line',
-                {'index': 1, 'source_id': 'source', 'text': '：description'}, '\nfinal line'])
-            actual = page.get_by_label('生成提示词').evaluate('''element => {
-              const clone = element.cloneNode(true);
-              clone.querySelectorAll('.imageReference').forEach(chip => chip.replaceWith(document.createTextNode(chip.dataset.value)));
-              document.body.appendChild(clone);
-              const text = clone.innerText; clone.remove(); return text;
-            }''')
-            assert actual == prompt == 'first line\nsecond line{{ref 1}}：description\nfinal line'
-            assert page.locator('#other').input_value() == ''
-            assert page.get_by_label('生成提示词').locator('.imageReference').count() == 1
-        finally:
-            browser.close()
+    with host.task_browser() as context:
+        page = context.new_page()
+        page.route('**/*', lambda route: route.abort())
+        page.set_content(html)
+        ui = RedframeImageUI(page, 'project', URL, workspace=Workspace())
+        # Only exercise editor writes. No target/site identity or persistence is
+        # certified by this local behavior test; those use recorded-field tests.
+        ui.assert_target = lambda: None
+        ui.focus = lambda _node_id: page.locator('#node')
+        ui._wait_canvas = lambda _predicate, _operation: None
+        prompt = ui.write_prompt('target', ['first line\nsecond line',
+            {'index': 1, 'source_id': 'source', 'text': '：description'}, '\nfinal line'])
+        actual = page.get_by_label('生成提示词').evaluate('''element => {
+          const clone = element.cloneNode(true);
+          clone.querySelectorAll('.imageReference').forEach(chip => chip.replaceWith(document.createTextNode(chip.dataset.value)));
+          document.body.appendChild(clone);
+          const text = clone.innerText; clone.remove(); return text;
+        }''')
+        assert actual == prompt == 'first line\nsecond line{{ref 1}}：description\nfinal line'
+        assert page.locator('#other').input_value() == ''
+        assert page.get_by_label('生成提示词').locator('.imageReference').count() == 1
 
 
 def test_resume_image_node_checkpoints_creation_and_reuses_exact_node(monkeypatch):
@@ -579,7 +574,7 @@ def test_write_creative_certifies_from_active_image_check_before_layout(tmp_path
     monkeypatch.setattr(creative, '_fit', fit)
     with pytest.raises(LayoutReached):
         creative.write_creative(tmp_path, host_browser=None)
-    assert events == ['digest', 'digest', 'certified', 'position', 'fit']
+    assert events == ['digest', 'certified', 'position', 'fit']
 
 
 @pytest.mark.parametrize('cached', [

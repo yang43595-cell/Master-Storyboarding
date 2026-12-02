@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
 from contextlib import ExitStack
 from copy import deepcopy
@@ -23,9 +24,12 @@ from .quality_rules import is_featureless_layout_material
 from .project_state import load_project_state
 from .redframe_image_ui import _ident
 from .redframe_draft_ui import (
+    IMAGE_CARD_HEIGHT,
     _SEEDANCE_MODEL,
     _SEEDANCE_REFERENCE_MODES,
+    GroupLayoutPlan,
     RedframeVideoDraftUI,
+    clean_video_draft,
     _collect,
     _draft_data,
     _fit,
@@ -44,7 +48,11 @@ from .redframe_draft_ui import (
     _verify_parameters,
     _video_data,
     _wire_image_slots,
+    draft_row_columns,
+    fallback_card_size,
     open_workspace,
+    plan_template_canvas_layout,
+    probe_canvas_media_sizes,
     verify_and_capture_layout,
 )
 from .redframe_workspace import _image_output_path, _video_output_path, validated_canvas_file
@@ -76,6 +84,155 @@ def _read_videos_batched(ui, video_nodes: list[dict[str, Any]], batch_size: int 
             if row.get("status") == 200 and row.get("sha256"):
                 out[row["node_id"]] = row["sha256"]
     return out
+
+
+def _cached_outputs(reader, output_path):
+    cache = {}
+
+    def read(ui, nodes):
+        keys = {(n["id"], output_path(n)): n for n in nodes}
+        missing = [n for key, n in keys.items() if key not in cache]
+        if missing:
+            hashes = reader(ui, missing)
+            for n in missing:
+                cache[n["id"], output_path(n)] = hashes.get(n["id"])
+        return {ident: cache[ident, path] for ident, path in keys}
+    return read
+
+
+def _find_source_hashes(ui, candidates, materials, states, field, reader, output_path):
+    # Resolve registered source cards first. Only search unknown cards while a hash is missing.
+    indexed = {n["id"]: n for n in candidates}
+    wanted = {m["sha256"] for m in materials.values()}
+    hits = {}
+    missing_keys = set(materials)
+    for state in states:
+        bindings = state.get(field, {})
+        ids = {bindings.get(key) for key in missing_keys}
+        pending = [indexed[i] for i in indexed if i in ids and i not in hits]
+        if pending:
+            hits.update(reader(ui, pending))
+        missing_keys = {k for k in missing_keys if hits.get(bindings.get(k)) != materials[k]["sha256"]}
+        if not missing_keys:
+            return hits
+    previous = {}
+    for state in reversed(states):
+        for row in state.get("rows", []):
+            for media in row.get("ordered_media", []):
+                previous[media["node_id"], media.get("path")] = media.get("sha256")
+        for ident, media in state.get("source_outputs", {}).items():
+            previous[ident, media["path"]] = media["sha256"]
+    remaining = [n for n in candidates if n["id"] not in hits and
+                 previous.get((n["id"], output_path(n))) in wanted | {None}]
+    for start in range(0, len(remaining), 8):
+        if wanted.issubset(hits.values()):
+            break
+        hits.update(reader(ui, remaining[start:start + 8]))
+    return hits
+
+
+def _restore_source_bindings(current, history, field, materials, hashes):
+    for key, material in materials.items():
+        for state in [current, *history]:
+            ident = state.get(field, {}).get(key)
+            if ident and hashes.get(ident) == material["sha256"]:
+                current[field][key] = ident
+                break
+
+
+def _reusable_prompt(group, node, graph, image_ids, slots, canvas, prior_row):
+    ident = node["id"]
+    data = node["data"]
+    sources = [image_ids.get(m["reference"][1:]) for m in group["materials"] if _media_kind(m) == "image"]
+    incoming = [(e["source"], e.get("sourceHandle"), e.get("targetHandle"))
+                for e in graph["edges"] if e["target"] == ident]
+    if incoming != [(source, "image", "in") for source in sources]:
+        return None
+    if any(ref.get("dataType") != "VIDEO" for ref in data.get("localReferences", {}).get("in", [])):
+        return None
+    if any(slot.get("status") != 200 or not slot.get("sha256") for slot in slots):
+        raise ValueError(f"{ident} 视频槽未读到实际字节")
+    if [s["sha256"] for s in slots] != [m["sha256"] for m in group["materials"] if _media_kind(m) == "video"]:
+        return None
+    # An interleaved image/video reorder is invisible in either list considered alone.
+    if prior_row and [r["node_id"] for r in prior_row["ordered_media"]] != [
+        ident if _media_kind(m) == "video" else image_ids[m["reference"][1:]] for m in group["materials"]
+    ]:
+        return None
+    try:
+        _verify_parameters(data, data["duration"], canvas, populated=True)
+        _, identities, tokens, _ = _collect(group, ident, graph, image_ids, slots, read_source=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return _serialize_creative(group, identities, tokens)
+
+
+def _plan_draft_updates(workspace, groups, states, graph, available_images, canvas, existing, selected):
+    state = states[0]
+    nodes = _nodes(graph)
+    prior_nodes = {}
+    prior_rows = {}
+    for prior in reversed(states):
+        prior_nodes.update({sid: ident for sid, ident in prior.get("nodes", {}).items()
+                            if ident in nodes or prior is state})
+        prior_rows.update({r["node_id"]: r for r in prior.get("rows", [])})
+    candidates = {prior_nodes[g["id"]] for g in groups if g["id"] in prior_nodes
+                  and nodes.get(prior_nodes[g["id"]], {}).get("type") == "remote-videoGenerationNode"}
+    prior_slots = _digest_slots_batched(workspace, [nodes[i] for i in candidates]) if candidates else {}
+    configure = []
+    durations = {}
+    actions = {}
+    for group in groups:
+        sid = group["id"]
+        ident = prior_nodes.get(sid)
+        desired = None
+        if ident in candidates:
+            desired = _reusable_prompt(group, nodes[ident], graph, available_images,
+                                       prior_slots[ident], canvas, prior_rows.get(ident))
+        if desired is not None:
+            data = nodes[ident]["data"]
+            generated = not clean_video_draft(nodes[ident])
+            # The native CLI label is revision｜segment｜title. An inherited card can
+            # retain its origin revision when the business title and inputs match.
+            old_label = data.get("label") or ""
+            new_label = group["node_name"]
+            prefix, sep, tail = old_label.partition("｜")
+            new_prefix, _, new_tail = new_label.partition("｜")
+            revision_only = (sep and tail.startswith(sid + "｜") and tail == new_tail
+                             and re.fullmatch(r"R\d+", prefix) and re.fullmatch(r"R\d+", new_prefix))
+            unchanged = (desired == (data.get("prompt"), data.get("promptModel"))
+                         and data.get("duration") == group["generate_duration_seconds"])
+            if unchanged and (generated or selected is not None and sid not in selected) and (
+                    old_label == new_label or revision_only):
+                actions[sid] = "generated_reused" if generated else "unchanged_reused"
+                state["nodes"][sid] = ident
+                continue
+            if generated:
+                desired = None
+        if desired is not None:
+            prompt, rich = desired
+            data = nodes[ident]["data"]
+            content_change = (data.get("prompt"), data.get("promptModel"), data["duration"]) != (
+                prompt, rich, group["generate_duration_seconds"])
+            if (content_change or data.get("label") != group["node_name"]) and selected is not None and sid not in selected:
+                raise ValueError(f"{sid} 的名称、正文或时长变化，请加入 --segments")
+            if data["duration"] != group["generate_duration_seconds"]:
+                durations[ident] = group["generate_duration_seconds"]
+            if content_change or data.get("label") != group["node_name"]:
+                actions[sid] = "in_place_updated"
+            else:
+                actions[sid] = "unchanged_reused"
+            state["nodes"][sid] = ident
+        elif selected is not None and sid not in selected:
+            raise ValueError(f"{sid} 缺可复用前版草稿，请加入 --segments")
+        else:
+            if (sid in state["nodes"] and (not clean_video_draft(nodes.get(ident))
+                    or existing.get(sid, {}).get("status") == "complete")):
+                raise ValueError(f"{sid} 本版绑定节点已生成、缺失或素材不兼容，请另开修订保留原回执")
+            configure.append(group)
+    if len(set(state["nodes"].values())) != len(state["nodes"]):
+        raise ValueError("多个段绑定了同一原生草稿")
+    return configure, durations, actions, prior_slots
 
 
 def _mp4_dimensions(path: str | Path) -> tuple[int, int]:
@@ -337,7 +494,7 @@ def resolve_creative_creation(project, plan, segment_id, *, host_browser, node_i
             ui = RedframeVideoDraftUI(workspace.page, current["target_project_id"], current["target_url"],
                                       workspace=workspace)
             _reload(ui)
-            live = _nodes(workspace.read_canvas())
+            live = {nid: n for nid, n in _nodes(workspace.read_canvas()).items() if n.get("type") != "canvasGroup"}
         if before - live.keys():
             raise ValueError(f"{segment_id} 创建前节点已变化，保留未知并核对原画布")
         new_drafts = {ident for ident in live.keys() - before if live[ident]["type"] == "remote-videoGenerationNode"}
@@ -456,10 +613,10 @@ def _freeze_creative_row(intent, graph, node_id, identities, slots):
     }
 
 
-def _observed_creative_row(intent, expected, graph, slots, image_outputs, state, group, models):
+def _observed_creative_row(intent, expected, graph, slots, image_outputs, state, group, models, *, read_source=False):
     node_id = expected["node_id"]
     nodes = _nodes(graph)
-    data, identities, _, _ = _collect(group, node_id, graph, state["assets"], slots)
+    data, identities, _, _ = _collect(group, node_id, graph, state["assets"], slots, read_source=read_source)
     slots_by_handle = {slot["media_id"]: slot for slot in slots}
     ordered, face_certifications = [], {}
     for slot, (ref, (source_id, media_id)) in enumerate(zip(intent["references"], identities, strict=True), 1):
@@ -478,7 +635,7 @@ def _observed_creative_row(intent, expected, graph, slots, image_outputs, state,
         ordered.append({"node_id": source_id, "media_id": media_id,
                         "sha256": output["sha256"], "path": output["path"]})
     prompt, parameters, mentions = _native_content(
-        node_id, data, ordered, [ref["kind"] for ref in intent["references"]], models, linked=True)
+        node_id, data, ordered, [ref["kind"] for ref in intent["references"]], models, linked=True, read_source=read_source)
     return {
         "source_segment_id": group["id"], "node_id": node_id, "label": data.get("label"),
         "prompt": prompt, "parameters": parameters, "ordered_media": ordered, "native_mentions": mentions,
@@ -526,33 +683,7 @@ def _video_card_sizes(videos: dict[str, dict[str, Any]], video_id_map: dict[str,
 
 
 def _fallback_node_size(node: dict[str, Any]) -> tuple[float, float]:
-    ntype = node.get("type")
-    data = node.get("data") or {}
-    label = str(data.get("label") or "").lower()
-    if ntype == "remote-videoGenerationNode":
-        ratio_s = str(data.get("ratio") or "9:16")
-        if ratio_s in {"9:16", "2:3", "3:4"}:
-            return (220.0, 480.0)
-        return (220.0, 340.0)
-    if ntype == "remote-videoNode":
-        return (198.0, 520.0)
-    if ntype == "remote-imageGenerationNode":
-        ratio_s = str(data.get("ratio") or "")
-        if ratio_s == "4:3" or "outfit" in label:
-            return (338.0, 410.0)
-        if ratio_s == "16:9":
-            return (445.0, 410.0)
-        if ratio_s == "1:1":
-            return (258.0, 410.0)
-        if ratio_s == "9:16" or label.startswith("sup-"):
-            return (220.0, 450.0)
-        return (220.0, 410.0)
-    height = _IMAGE_CARD_HEIGHT if ntype == "remote-imageNode" else 360.0
-    if "outfit" in label:
-        return (338.0, height)
-    if "head" in label:
-        return (198.0, height)
-    return (240.0, height)
+    return fallback_card_size(node)
 
 
 def _layout_module_rows(
@@ -595,15 +726,21 @@ def _asset_bucket(key: str, mat: dict[str, Any]) -> str:
         return "storyboard"
     role = str(mat.get("role") or "")
     roles = set(mat.get("roles") or []) | ({role} if role else set())
+    path_s = str(mat.get("path") or mat.get("abs_path") or "")
+    key_up = key.upper()
     if (
-        key.startswith(("AST-CH-", "F1-", "F2-", "M1-"))
+        key_up.startswith(("AST-CH-", "F1-", "F2-", "M1-"))
+        or "@BRD-CHR" in key_up
+        or "1×4" in path_s or "1x4" in path_s.lower() or "人物单图" in path_s
         or bool(roles & {"character", "identity"})
-        or ("FILM-LOOK" in key)
+        or ("FILM-LOOK" in key_up)
     ):
         return "character"
     if (
-        key.startswith(("AST-ENV-", "AST-LOC-"))
-        or "SCENE" in key
+        key_up.startswith(("AST-ENV-", "AST-LOC-"))
+        or "@ENV" in key_up or "@LOC" in key_up
+        or "SCENE" in key_up
+        or any(tok in path_s for tok in ("长廊", "办公室", "客厅", "前厅", "卧室", "餐厅"))
         or bool(roles & {"environment", "scene", "layout", "scene_background"})
     ):
         return "scene"
@@ -627,13 +764,7 @@ def _card_display_name(key: str, mat: dict[str, Any], media_kind: str = "image")
 
 
 def _draft_columns(count: int) -> int:
-    if count <= 2:
-        return max(1, count)
-    if count <= 6:
-        return 3
-    if count <= 12:
-        return 4
-    return 5
+    return draft_row_columns(count)
 
 
 def _group_asset_rows(images: dict[str, dict[str, Any]], asset_id_map: dict[str, str]) -> list[list[str]]:
@@ -663,154 +794,27 @@ def _layout_five_zones(
     prop_image_ids: list[str],
     action_video_ids: list[str],
     storyboard_ids: list[str],
-    draft_ids: list[str],
+    draft_ids: list[str] | None,
+    retired_ids: list[str] | tuple[str, ...] = (),
     size_hints: dict[str, tuple[float, float]] | None = None,
     start_x: float = 120.0,
     top_y: float = 400.0,
-) -> tuple[dict[str, tuple[float, float]], list[str]]:
-    """Arrange canvas left-to-right: Character -> Environment -> Product/Action -> Storyboard -> Video Drafts."""
-    nodes = _nodes(graph)
-    edges = graph.get("edges") or []
-    hints = size_hints or {}
-    c_ids = list(dict.fromkeys(char_ids))
-    s_ids = list(dict.fromkeys(scene_ids))
-    p_ids = list(dict.fromkeys(prop_image_ids))
-    v_ids = list(dict.fromkeys(action_video_ids))
-    sb_ids = list(dict.fromkeys(storyboard_ids))
-    d_ids = list(dict.fromkeys(draft_ids))
-    explicit = set(c_ids) | set(s_ids) | set(p_ids) | set(v_ids) | set(sb_ids) | set(d_ids)
-
-    head_gen_ids = sorted(
-        (nid for nid, n in nodes.items()
-         if nid not in explicit and n.get("type") == "remote-imageGenerationNode"
-         and "HEAD" in str(_label(n) or "").upper()),
-        key=lambda nid: str(_label(nodes[nid]) or nid),
+) -> tuple[GroupLayoutPlan, list[str]]:
+    """Arrange canvas into the 7-group modular template (+ optional history group)."""
+    return plan_template_canvas_layout(
+        graph,
+        char_ids=char_ids,
+        scene_ids=scene_ids,
+        prop_image_ids=prop_image_ids,
+        action_video_ids=action_video_ids,
+        storyboard_ids=storyboard_ids,
+        draft_ids=draft_ids,
+        retired_ids=retired_ids,
+        size_hints=size_hints,
+        protect_generated=True,
+        start_x=start_x,
+        top_y=top_y,
     )
-    outfit_gen_ids = sorted(
-        (nid for nid, n in nodes.items()
-         if nid not in explicit and n.get("type") == "remote-imageGenerationNode"
-         and "OUTFIT" in str(_label(n) or "").upper()),
-        key=lambda nid: str(_label(nodes[nid]) or nid),
-    )
-    gen_set = set(head_gen_ids) | set(outfit_gen_ids)
-    out_targets: dict[str, set[str]] = {}
-    for e in edges:
-        src, tgt = e.get("source"), e.get("target")
-        if src and tgt:
-            out_targets.setdefault(src, set()).add(tgt)
-
-    tpl_ids = sorted(
-        (nid for nid, n in nodes.items()
-         if nid not in explicit and n.get("type") == "remote-imageNode"
-         and bool(out_targets.get(nid)) and out_targets[nid] <= gen_set),
-        key=lambda nid: (0 if "head" in str(_label(nodes[nid]) or "").lower() else 1, str(_label(nodes[nid]) or nid)),
-    )
-    sb_set = set(sb_ids)
-    extra_prop_ids = sorted(
-        (nid for nid, n in nodes.items()
-         if nid not in explicit and nid not in set(tpl_ids)
-         and n.get("type") == "remote-imageNode"
-         and bool(out_targets.get(nid, set()) & sb_set)),
-        key=lambda nid: str(_label(nodes[nid]) or nid),
-    )
-    all_managed = explicit | gen_set | set(tpl_ids) | set(extra_prop_ids)
-    history_ids = sorted(
-        (nid for nid in nodes if nid not in all_managed),
-        key=lambda nid: str(_label(nodes[nid]) or nid),
-    )
-
-    eff_y = top_y
-    positions: dict[str, tuple[float, float]] = {}
-
-    def place_grid(ids: list[str], cols: int, gx: float, gy: float, x0: float, y0: float) -> tuple[float, float]:
-        if not ids:
-            return x0, y0
-        max_r = x0
-        cur_y = y0
-        for r_idx in range(0, len(ids), cols):
-            row = ids[r_idx:r_idx + cols]
-            cx = x0
-            row_h = 0.0
-            for nid in row:
-                fb_w, fb_h = _fallback_node_size(nodes.get(nid) or {})
-                hw, hh = hints.get(nid, (0.0, 0.0))
-                w = max(fb_w, float(hw))
-                h = max(fb_h, float(hh))
-                positions[nid] = (round(cx, 1), round(cur_y, 1))
-                max_r = max(max_r, cx + w)
-                cx += w + gx
-                row_h = max(row_h, h)
-            cur_y += row_h + gy
-        return max_r, cur_y - gy
-
-    INTRA_X, INTRA_Y = 36.0, 48.0
-    SUB_X, ZONE_X = 64.0, 140.0
-    band_left = -1200.0 if (tpl_ids or gen_set) else start_x
-    cur_x = band_left
-    main_bottom = eff_y
-
-    # Zone 1: Character generation chain (Template -> Headshot -> Outfit) + 1x4 Character Boards (2 per row)
-    z1_touched = False
-    for chain_col, after_gap in ((tpl_ids, INTRA_X), (head_gen_ids, INTRA_X), (outfit_gen_ids, 48.0)):
-        if chain_col:
-            r_edge, b_edge = place_grid(chain_col, 1, INTRA_X, INTRA_Y, cur_x, eff_y)
-            cur_x = r_edge + after_gap
-            main_bottom = max(main_bottom, b_edge)
-            z1_touched = True
-    if c_ids:
-        r_edge, b_edge = place_grid(c_ids, 2, INTRA_X, INTRA_Y, cur_x, eff_y)
-        cur_x = r_edge
-        main_bottom = max(main_bottom, b_edge)
-        z1_touched = True
-    elif z1_touched:
-        cur_x -= 48.0
-    if z1_touched:
-        cur_x += ZONE_X
-
-    # Zone 2: Environment assets (2 per row)
-    if s_ids:
-        r_edge, b_edge = place_grid(s_ids, 2, INTRA_X, INTRA_Y, cur_x, eff_y)
-        cur_x = r_edge + ZONE_X
-        main_bottom = max(main_bottom, b_edge)
-
-    # Zone 3: Product stills / props + Action/Application reference videos
-    all_props = p_ids + extra_prop_ids
-    z3_right = cur_x
-    if all_props:
-        p_cols = 2 if len(all_props) <= 6 else 3
-        r_stills, b_edge = place_grid(all_props, p_cols, INTRA_X, INTRA_Y, cur_x, eff_y)
-        z3_right = r_stills
-        main_bottom = max(main_bottom, b_edge)
-        vid_x = r_stills + SUB_X
-    else:
-        vid_x = cur_x
-    if v_ids:
-        v_cols = 2 if len(v_ids) <= 4 else 3
-        r_vids, b_edge = place_grid(v_ids, v_cols, INTRA_X, INTRA_Y, vid_x, eff_y)
-        z3_right = max(z3_right, r_vids)
-        main_bottom = max(main_bottom, b_edge)
-    if all_props or v_ids:
-        cur_x = z3_right + ZONE_X
-
-    # Zone 4: Storyboard supplements (2 per row)
-    if sb_ids:
-        r_edge, b_edge = place_grid(sb_ids, 2, INTRA_X, INTRA_Y, cur_x, eff_y)
-        cur_x = r_edge + ZONE_X
-        main_bottom = max(main_bottom, b_edge)
-
-    # Zone 5: Video generation draft nodes (flexible columns by segment count)
-    if d_ids:
-        _, b_edge = place_grid(d_ids, _draft_columns(len(d_ids)), 60.0, 78.0, cur_x, eff_y)
-        main_bottom = max(main_bottom, b_edge)
-
-    managed_assets = [nid for nid in positions if nid not in set(d_ids)]
-
-    # History / Superseded candidates: neatly parked below the main 5-zone band
-    if history_ids:
-        hist_y = round(main_bottom + 240.0, 1)
-        place_grid(history_ids, 4, 48.0, 56.0, band_left, hist_y)
-
-    return positions, managed_assets
 
 
 def _checkpoint_structured_readback(project, rb_dir, receipt, state, bindings, frozen, observed):
@@ -828,12 +832,19 @@ def _checkpoint_structured_readback(project, rb_dir, receipt, state, bindings, f
     write_json(project / DELIVERY_RECEIPT, receipt)
 
 
-def write_creative(project: Path, *, host_browser, capture_dir: Path | None = None) -> dict[str, Any]:
+def write_creative(project: Path, *, host_browser, capture_dir: Path | None = None, segments=None) -> dict[str, Any]:
     project = project.resolve()
     with draft_delivery_lock(project), ExitStack() as session:
         packet, canvas, entry = creative_packet(project)
         url, project_id = canvas["target_url"], canvas["target_project_id"]
         groups = packet["groups"]
+        selected = None
+        if segments is not None:
+            values = [segments] if isinstance(segments, str) else segments
+            selected = {part.strip() for value in values for part in value.split(",")}
+            unknown = selected - {g["id"] for g in groups}
+            if unknown or not selected:
+                raise ValueError(f"--segments 含空值或未知段号：{sorted(unknown)}")
         source = {
             "artifact_id": packet["artifact_id"],
             "revision": packet["revision"],
@@ -843,11 +854,14 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         receipt = load_draft_receipt(project)
         if not _creative_target_matches(receipt, canvas):
             raise ValueError("画布回执指向其他目标")
+        receipt_scoped = all(receipt.get(f) == canvas[f] for f in ("target_url", "target_project_id"))
         plan = creative_creation_plan(packet, canvas, entry)
         bindings = plan_bindings(project, plan)
         receipt.update(target_url=url, target_project_id=project_id, canvas_file=plan["canvas_file"])
         state_key = _creative_state_key(packet)
         state = receipt.setdefault(state_key, {**source, "nodes": {}, "assets": {}, "action_videos": {}})
+        if any(state.get(f, receipt[f]) != receipt[f] for f in ("target_url", "target_project_id", "canvas_file")):
+            raise ValueError("本版草稿回执指向其他画布")
         state.setdefault("action_videos", {})
 
         def save():
@@ -884,20 +898,28 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         page.get_by_role("button", name="适应视图", exact=True).wait_for(timeout=60000)
         ui = RedframeVideoDraftUI(page, project_id, url, workspace=workspace)
         ui.close_dialog()
-        observed_canvas_title = ui.ensure_canvas_title(canvas["canvas_title"])
 
-        prior_asset_ids = {
-            aid
-            for k, v in receipt.items()
-            if k != state_key and isinstance(v, dict) and isinstance(v.get("assets"), dict)
-            for aid in v["assets"].values()
-        }
-        init_nodes = _nodes(workspace.read_canvas())
+        history = [v for k, v in reversed(receipt.items())
+                   if receipt_scoped and k.startswith("creative_") and k != state_key and isinstance(v, dict)
+                   and all(v.get(f, receipt[f]) == receipt[f] for f in ("target_url", "target_project_id", "canvas_file"))]
+        def revision_number(prior):
+            match = re.fullmatch(r"R(\d+)", str(prior.get("revision", "")), re.I)
+            return int(match[1]) if match else -1
+
+        history.sort(key=revision_number, reverse=True)
+        state.update(target_url=url, target_project_id=project_id, canvas_file=plan["canvas_file"])
+        states = [state, *history]
+        prior_asset_ids = {aid for s in states for aid in s.get("assets", {}).values()}
+        read_images = _cached_outputs(_read_images_batched, _image_output_path)
+        read_videos = _cached_outputs(_read_videos_batched, _video_output_path)
+        initial_graph = workspace.read_canvas()
+        init_nodes = _nodes(initial_graph)
         cand_img_nodes = [
             n for n in init_nodes.values()
             if n.get("type") in {"remote-imageNode", "remote-imageGenerationNode"} and _image_output_path(n)
         ]
-        init_hashes = _read_images_batched(ui, cand_img_nodes) if cand_img_nodes else {}
+        init_hashes = _find_source_hashes(ui, cand_img_nodes, images, states, "assets", read_images, _image_output_path)
+        _restore_source_bindings(state, history, "assets", images, init_hashes)
         by_hash: dict[str, str] = {}
         for n in sorted(
             cand_img_nodes,
@@ -907,6 +929,14 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             if h and h not in by_hash:
                 by_hash[h] = n["id"]
 
+        available_images = {key: state["assets"].get(key) for key in images
+                            if init_hashes.get(state["assets"].get(key)) == images[key]["sha256"]}
+        for key, material in images.items():
+            if material["sha256"] in by_hash:
+                available_images.setdefault(key, by_hash[material["sha256"]])
+        configure, durations, actions, prior_slots = _plan_draft_updates(
+            workspace, groups, states, initial_graph, available_images, canvas, existing, selected)
+        observed_canvas_title = ui.ensure_canvas_title(canvas["canvas_title"])
         created_asset_labels: dict[str, str] = {}
         for key, mat in images.items():
             if key in state["assets"] and state["assets"][key] in init_nodes and init_hashes.get(state["assets"][key]) == mat["sha256"]:
@@ -939,7 +969,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             ident = _reuse_or_create(
                 ui, state, "assets", key, name,
                 lambda x, y, p=Path(mat["abs_path"]): ui.upload_source(p, x, y),
-                save, expected_hash=mat["sha256"], reload_after_rename=False,
+                save, expected_hash=mat["sha256"], digest_media=read_images, reload_after_rename=False,
             )
             if not was_known:
                 created_asset_labels[ident] = name
@@ -949,7 +979,8 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             n for n in init_nodes.values()
             if n.get("type") == "remote-videoNode" and _video_output_path(n)
         ]
-        init_vid_hashes = _read_videos_batched(ui, cand_vid_nodes) if cand_vid_nodes else {}
+        init_vid_hashes = _find_source_hashes(ui, cand_vid_nodes, action_videos, states, "action_videos", read_videos, _video_output_path)
+        _restore_source_bindings(state, history, "action_videos", action_videos, init_vid_hashes)
         vid_by_hash: dict[str, str] = {}
         for n in sorted(cand_vid_nodes, key=lambda x: x["id"]):
             h = init_vid_hashes.get(n["id"])
@@ -985,7 +1016,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             ident = _reuse_or_create(
                 ui, state, "action_videos", key, name,
                 lambda x, y, p=Path(mat["abs_path"]): ui.upload_video_source(p, x, y),
-                save, expected_hash=mat["sha256"], reload_after_rename=False, expected_media="video",
+                save, expected_hash=mat["sha256"], reload_after_rename=False, expected_media="video", digest_media=read_videos,
             )
             if not was_known:
                 created_asset_labels[ident] = name
@@ -1002,15 +1033,20 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
 
         graph = workspace.read_canvas()
         nodes = _nodes(graph)
+        image_checks = {}
+        video_checks = {}
         if images:
-            image_checks = _read_images_batched(ui, [nodes[state["assets"][k]] for k in images])
+            image_checks = read_images(ui, [nodes[state["assets"][k]] for k in images])
             if any(image_checks.get(state["assets"][k]) != m["sha256"] for k, m in images.items()):
                 raise ValueError("源素材卡的实际字节与视频提示词不符")
         if action_videos:
-            video_checks = _read_videos_batched(ui, [nodes[state["action_videos"][k]] for k in action_videos])
+            video_checks = read_videos(ui, [nodes[state["action_videos"][k]] for k in action_videos])
             if any(video_checks.get(state["action_videos"][k]) != m["sha256"] for k, m in action_videos.items()):
                 raise ValueError("动作视频卡的实际字节与视频提示词不符")
 
+        state["source_outputs"] = {
+            **{i: {"path": _image_output_path(nodes[i]), "sha256": sha} for i, sha in image_checks.items()},
+            **{i: {"path": _video_output_path(nodes[i]), "sha256": sha} for i, sha in video_checks.items()}}
         attempts = receipt.setdefault("face_certification_attempts", {})
         for key in sorted(required_faces):
             aid = state["assets"][key]
@@ -1025,24 +1061,24 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         prop_image_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "prop"]
         storyboard_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "storyboard"]
         action_video_ids = [state["action_videos"][k] for k in action_videos]
-        size_hints = _image_card_sizes(images, state["assets"]) | _video_card_sizes(action_videos, state["action_videos"])
-
-        pre_positions, _ = _layout_five_zones(
+        size_hints = probe_canvas_media_sizes(
+            workspace,
             graph,
-            char_ids=char_ids,
-            scene_ids=scene_ids,
-            prop_image_ids=prop_image_ids,
-            action_video_ids=action_video_ids,
-            storyboard_ids=storyboard_ids,
-            draft_ids=[state["nodes"][g["id"]] for g in groups if g["id"] in state["nodes"]],
-            size_hints=size_hints,
+            _image_card_sizes(images, state["assets"]) | _video_card_sizes(action_videos, state["action_videos"]),
         )
-        if pre_positions:
-            _position(ui, pre_positions)
-            _fit(ui)
+
+        old_ids = {ident for prior in history for ident in prior.get("nodes", {}).values()}
+        if configure and not prior_slots:
+            pre_positions, _ = _layout_five_zones(
+                graph, char_ids=char_ids, scene_ids=scene_ids, prop_image_ids=prop_image_ids,
+                action_video_ids=action_video_ids, storyboard_ids=storyboard_ids,
+                draft_ids=list(state["nodes"].values()), size_hints=size_hints)
+            if pre_positions:
+                _position(ui, pre_positions, True)
+                _fit(ui)
 
         created_node_labels: dict[str, str] = {}
-        for group in groups:
+        for group in configure:
             was_known = group["id"] in state["nodes"]
 
             def save_baseline(before_ids):
@@ -1053,8 +1089,9 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
                 ui, state, "nodes", group["id"], group["node_name"],
                 lambda x, y: ui._new_node(x, y, menu_name="视频", generation_kind="remote-videoGenerationNode",
                                           save_baseline=save_baseline),
-                save, reload_after_rename=False,
+                save, reload_after_rename=False, superseded_ids=old_ids,
             )
+            actions[group["id"]] = "resumed" if was_known else "created"
             if not was_known:
                 created_node_labels[ident] = group["node_name"]
             print("草稿节点", group["id"], ident, flush=True)
@@ -1063,25 +1100,24 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             staged_nodes = deepcopy(graph)
             for ident, name in created_node_labels.items():
                 _nodes(staged_nodes)[ident]["data"]["label"] = name
+            for ident in created_node_labels:
+                _video_data(_nodes(graph)[ident])
             if graph != staged_nodes:
                 workspace.write_canvas(graph, staged_nodes)
             _reload(ui)
 
-        graph_now = workspace.read_canvas()
         draft_id_list = [state["nodes"][g["id"]] for g in groups]
-        draft_positions, _ = _layout_five_zones(
-            graph_now,
-            char_ids=char_ids,
-            scene_ids=scene_ids,
-            prop_image_ids=prop_image_ids,
-            action_video_ids=action_video_ids,
-            storyboard_ids=storyboard_ids,
-            draft_ids=draft_id_list,
-            size_hints=size_hints,
-        )
-        _position(ui, draft_positions)
-        _wire_image_slots(ui, groups, state)
-        for group in groups:
+        if configure:
+            draft_positions, _ = _layout_five_zones(
+                workspace.read_canvas(), char_ids=char_ids, scene_ids=scene_ids, prop_image_ids=prop_image_ids,
+                action_video_ids=action_video_ids, storyboard_ids=storyboard_ids,
+                draft_ids=draft_id_list, size_hints=size_hints)
+            _position(ui, draft_positions, True)
+            _wire_image_slots(ui, configure, state)
+        for ident, seconds in durations.items():
+            _video_data(_nodes(workspace.read_canvas())[ident])
+            _set_duration(ui, ident, seconds)
+        for group in configure:
             _configure_creative(ui, group, state["nodes"][group["id"]], state["assets"], canvas)
             print("已配置草稿素材与时长", group["id"], flush=True)
 
@@ -1089,19 +1125,44 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         staged = deepcopy(graph)
         obs_nodes = _nodes(graph)
         next_nodes = _nodes(staged)
-        slots = _digest_slots_batched(workspace, [obs_nodes[i] for i in draft_id_list])
+        slots = {i: prior_slots[i] for i in draft_id_list if i in prior_slots
+                 and init_nodes[i]["data"].get("localReferences") == obs_nodes[i]["data"].get("localReferences")}
+        missing_slots = [obs_nodes[i] for i in draft_id_list if i not in slots]
+        if missing_slots:
+            slots.update(_digest_slots_batched(workspace, missing_slots))
         expected_rows = []
         for group, intent in zip(groups, plan["drafts"], strict=True):
             ident = state["nodes"][group["id"]]
-            _, identities, tokens, _ = _collect(group, ident, graph, state["assets"], slots[ident])
-            expected_rows.append(_freeze_creative_row(intent, graph, ident, identities, slots[ident]))
+            if actions[group["id"]] in {"unchanged_reused", "in_place_updated"}:
+                before = init_nodes[ident]["data"]
+                current = _video_data(obs_nodes[ident])
+                if (any(before.get(k) != current.get(k) for k in ("label", "prompt", "promptModel", "localReferences"))
+                        or current["duration"] != group["generate_duration_seconds"]
+                        or [e for e in graph["edges"] if e["target"] == ident] !=
+                           [e for e in initial_graph["edges"] if e["target"] == ident]):
+                    raise ValueError(f"{ident} 在复用期间发生变化，请重新核对草稿")
+            protected = actions[group["id"]] == "generated_reused"
+            if protected and obs_nodes[ident] != init_nodes[ident]:
+                raise ValueError(f"{ident} 已生成节点在复用期间变化")
+            _, identities, tokens, _ = _collect(group, ident, graph, state["assets"], slots[ident],
+                                                 read_source=protected)
+            inherited = actions[group["id"]] in {"generated_reused", "unchanged_reused"}
+            expected_intent = {**intent, "label": init_nodes[ident]["data"]["label"]} if inherited else intent
+            expected_rows.append(_freeze_creative_row(expected_intent, graph, ident, identities, slots[ident]))
+            if inherited:
+                continue
             prompt, rich = _serialize_creative(group, identities, tokens)
             next_nodes[ident]["data"].update(label=group["node_name"], prompt=prompt, promptModel=rich)
+        obsolete = {i for i in old_ids.difference(draft_id_list) if clean_video_draft(obs_nodes.get(i))}
+        if obsolete:
+            staged["nodes"] = [n for n in staged["nodes"] if n["id"] not in obsolete]
+            staged["edges"] = [e for e in staged["edges"] if e["source"] not in obsolete and e["target"] not in obsolete]
         frozen = {**plan, "drafts": expected_rows}
         frozen_sha = sha256_json(frozen)
         if graph != staged:
             workspace.write_canvas(graph, staged)
-        _reload(ui)
+        if graph != staged or durations or configure:
+            _reload(ui)
         observed_canvas_title = ui.ensure_canvas_title(canvas["canvas_title"])
 
         post_graph = workspace.read_canvas()
@@ -1115,7 +1176,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             draft_ids=draft_id_list,
             size_hints=size_hints,
         )
-        _position(ui, final_positions)
+        _position(ui, final_positions, True)
 
         graph = workspace.read_canvas()
         obs_nodes = _nodes(graph)
@@ -1126,13 +1187,13 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             image_outputs.update({output["node_id"]: output for output in workspace.digest_image_outputs(
                 [obs_nodes[ident] for ident in source_ids[i:i + 12]])})
         if action_videos:
-            checked_v = _read_videos_batched(ui, [obs_nodes[state["action_videos"][k]] for k in action_videos])
+            checked_v = _read_videos_batched(ui, [obs_nodes[i] for i in sorted(set(action_video_ids))])
             if any(checked_v.get(state["action_videos"][k]) != m["sha256"] for k, m in action_videos.items()):
                 raise ValueError("刷新后动作视频卡字节变化")
         models = {"reference": ("Seedance 2.5", {"providerId": _SEEDANCE_MODEL[0], "modelId": _SEEDANCE_MODEL[1], "mode": _SEEDANCE_REFERENCE_MODES})}
         rows = [
             _observed_creative_row(intent, expected, graph, slots[expected["node_id"]], image_outputs,
-                                   state, group, models)
+                                   state, group, models, read_source=actions[group["id"]] == "generated_reused")
             for group, intent, expected in zip(groups, plan["drafts"], expected_rows, strict=True)
         ]
         observed_doc = {
@@ -1160,9 +1221,9 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             | {v: k for k, v in state["nodes"].items()}
         )
         img_wait_ids = {
-            nid for nid in set(state["assets"].values())
-            if (obs_nodes.get(nid) or {}).get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
-            and _image_output_path(obs_nodes[nid])
+            nid for nid, n in obs_nodes.items()
+            if n.get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
+            and _image_output_path(n)
         }
         image_preloads.close()
         _reload(ui)
@@ -1182,6 +1243,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         receipt["canvas_title"] = observed_canvas_title
         state.update(
             phase="readback_complete",
+            segment_actions=actions,
             canvas_title=observed_canvas_title,
             rows=rows,
             managed_assets=managed_assets,
@@ -1194,6 +1256,10 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             "ok": True,
             "canvas_title": observed_canvas_title,
             "draft_count": len(rows),
+            "reused_unchanged_segments": sum(action in {"unchanged_reused", "generated_reused"} for action in actions.values()),
+            "updated_in_place_segments": list(actions.values()).count("in_place_updated"),
+            "created_segments": len(created_node_labels),
+            "pruned_obsolete_draft_nodes": len(obsolete),
             "readback_path": rb_dir.as_posix(),
             "receipt_path": DELIVERY_RECEIPT.as_posix(),
             "min_gap_px": layout_report["min_gap_px"],
@@ -1240,9 +1306,9 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         if missing:
             raise ValueError(f"登记的素材卡已缺失：{sorted(missing)}")
         images = {
-            nid for nid in set((state.get("assets") or {}).values())
-            if obs_nodes[nid].get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
-            and _image_output_path(obs_nodes[nid])
+            nid for nid, n in obs_nodes.items()
+            if n.get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
+            and _image_output_path(n)
         }
         label_map = (
             {nid: str(_label(obs_nodes[nid]) or nid) for nid in asset_ids}

@@ -25,3 +25,5 @@ description: 从已定稿项目派生换角色、服装、场景、道具或微�
 ```
 
 严禁修改源项目或源画布（通常为画布1）。生成图片、视频须另有覆盖本批内容的用户授权。
+
+备种、补图、局部改段、上画布与截图验收均属流程执行档；支持指定模型的宿主必须显式传 `Model="flash"`。局部改段优先用对应稿件 CLI 的 `patch-revision` 升版，再运行 `redframe_draft.py write-creative --segments <段号>`。多张图用 `python -m scripts.redframe_image_revision batch-create --project "<项目>" --requests 请求1.json 请求2.json --apply`，同一会话先提交全部目标再统一回收。每项目标指定 `output_path`，可用 `receipt` 指定独立回执。已有本地图用同一入口的 `upload-sources --project "<项目>" --requests 请求.json --apply`，每项以 `target`、`output_path` 指定本地原图，可声明 `requires_face_certification`。严禁手写临时 Playwright 脚本。

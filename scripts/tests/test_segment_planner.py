@@ -108,6 +108,46 @@ def test_dense_cuts_and_product_actions_warn_without_blocking():
     assert segment["suggested_duration_seconds"] == 5
 
 
+@pytest.mark.parametrize("hint", [None, "action_continues", "intercut", "nested_intercut"])
+def test_corridor_and_office_split_unless_explicitly_intercut(hint):
+    corridor, office = scene("S01", [10]), scene("S02", [15])
+    left, right = corridor["shots"][0], office["shots"][0]
+    left["source_asset_requirement_ids"] = ["AST-LOC-CORRIDOR"]
+    right["source_asset_requirement_ids"] = ["AST-LOC-OFFICE"]
+    if hint == "nested_intercut":
+        left["cut"]["cut_hints"] = ["intercut"]
+    elif hint:
+        left["cut_hints"] = [hint]
+    result = plan_segments({"scenes": [corridor, office]})
+    assert not result["diagnostics"]
+    assert [seg["suggested_duration_seconds"] for seg in result["segments"]] == (
+        [25] if hint in {"intercut", "nested_intercut"} else [10, 15])
+
+
+@pytest.mark.parametrize("durations,options", [([2, 10], [[12]]), ([5, 2, 5], [[5, 7], [7, 5]])])
+def test_short_space_transitions_still_have_a_legal_partition(durations, options):
+    scenes = [scene(f"S{i}", [seconds]) for i, seconds in enumerate(durations)]
+    result = plan_segments({"scenes": scenes})
+    assert not result["diagnostics"]
+    assert [seg["suggested_duration_seconds"] for seg in result["segments"]] in options
+    assert [sid for seg in result["segments"] for sid in seg["source_shots"]] == [
+        sc["shots"][0]["shot_id"] for sc in scenes]
+
+
+def test_action_chain_stays_together_within_limit():
+    sc = scene("S", [8, 10, 14])
+    left, right = sc["shots"][1:]
+    left.update(action="蹭膜", cut={"handoff": "动作匹配"})
+    right["action"] = "见手背留膜"
+    assert [seg["suggested_duration_seconds"] for seg in plan_segments({"scenes": [sc]})["segments"]] == [8, 24]
+
+
+@pytest.mark.parametrize("duration,warning", [(6, True), (6.25, False)])
+def test_density_warning_at_point_32_cuts_per_second(duration, warning):
+    segment, = plan_segments({"scenes": [scene("S", [2, 2, duration - 4])]})["segments"]
+    assert bool(segment["soft_warnings"]) is warning
+
+
 def test_scope_refresh_uses_temporal_evidence_and_action_handoff():
     sc = scene("S01", [8, 8])
     next_scene = scene("S02", [8])
@@ -177,6 +217,12 @@ def test_long_continuous_action_keeps_authored_evidence_and_adds_no_unsupported_
         assert cli.main(args) == 0
     last = json.loads(package.read_text())["generation_segments"][-1]
     assert "same_scene_split" not in last and "physical_continuity" not in last
+    segment["same_scene_split"] = {"from_segment_id": "SEG-01", "state_id": "CUP"}
+    input_path.write_text(json.dumps(segment))
+    with pytest.raises(SystemExit, match="state_reference"):
+        cli.main(args)
+    assert json.loads(package.read_text())["generation_segments"][-1] == last
+    del segment["same_scene_split"]
     continuity = {"previous_segment_id": "SEG-01", "boundary": {"state_id": "CUP", "description": "右手握杯"}}
     segment["continuity"] = continuity
     input_path.write_text(json.dumps(segment))
@@ -189,6 +235,8 @@ def test_long_continuous_action_keeps_authored_evidence_and_adds_no_unsupported_
 def test_cli_plan_outline_short_target_override_and_fractional_write(tmp_path, monkeypatch, capsys):
     scenes = [scene("S01", [5.3]), scene("S02", [5.4])]
     shots = [sc["shots"][0] for sc in scenes]
+    for row in shots:
+        row["source_asset_requirement_ids"] = ["AST-LOC-SAME-ROOM"]
     ids = [s["shot_id"] for s in shots]
     ctx = {"project": tmp_path, "storyboard": {"scenes": scenes}, "ready_assets": {}, "manifest": {"artifacts": []},
            "dir_entry": {"revision": "R02", "artifact_id": "DIR"}, "kickoff": {}, "product_pack": None,

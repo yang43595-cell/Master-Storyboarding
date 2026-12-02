@@ -579,8 +579,9 @@ def retest(project, frozen, baseline, trusted_graph, dimensions, *, resave=False
 def main():
     epilog = (
         "常用子命令（传在第一个参数，支持各自 --help）：\n"
-        "  write-creative     按已采用原创 v2.0 视频提示词写入红帧草稿、查重叠并拍三张验收图（支持 --preflight / --verify-only）\n"
-        "  write-recreation   按已采用编导稿与 1:1 复刻分组写入红帧草稿、查重叠并拍三张验收图（支持 --preflight / --verify-only）\n"
+        "  write-creative     按已采用原创 v2.0 视频提示词写入红帧草稿、套用七框分组模版并拍三张验收图（支持 --preflight / --verify-only）\n"
+        "  write-recreation   按已采用编导稿与 1:1 复刻分组写入红帧草稿、套用七框分组模版并拍三张验收图（支持 --preflight / --verify-only）\n"
+        "  arrange-canvas     将项目已登记的红帧画布按七框分组模版自动归位、校验零重叠并拍三张验收图（不改动正文与连线）\n"
         "  finalize-new       用实采刷新回读绑定首次直传计划并生成正式检查回执\n"
         "  resolve-creation   只读核对创建结果未知的视频草稿，更新原交付回执\n"
         "  rename-canvas      同步画布标题并刷新核对\n"
@@ -747,6 +748,7 @@ def write_creative_cli(argv):
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--verify-only', action='store_true', help='只读打开画布等待缩略图加载、核验零重叠并输出全景/素材/草稿三张验收图')
     parser.add_argument('--capture-dir', type=Path, help='可选：验收截图输出目录（默认写入草稿回读目录 screenshots/）')
+    parser.add_argument('--segments', action='append', help='仅配置指定段，逗号分隔，可重复；仍回读全片')
     args = parser.parse_args(argv)
     try:
         from scripts.core.redframe_creative import creative_creation_plan, creative_packet, verify_creative_canvas, write_creative
@@ -768,10 +770,13 @@ def write_creative_cli(argv):
 
             result = verify_creative_canvas(project, host_browser=task_browser, capture_dir=capture_dir)
         else:
+            from scripts.core.revision_control import ensure_clean_repo_for_external_rework
+            ensure_clean_repo_for_external_rework(project)
             sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
             from headless_edge import task_browser
 
-            result = write_creative(project, host_browser=task_browser, capture_dir=capture_dir)
+            result = write_creative(project, host_browser=task_browser, capture_dir=capture_dir,
+                                    **({"segments": args.segments} if args.segments else {}))
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError) as exc:
@@ -880,6 +885,185 @@ def rename_canvas_cli(argv, *, host_browser=None):
         return 2
 
 
+def arrange_canvas_cli(argv, *, host_browser=None):
+    from contextlib import ExitStack
+    from scripts.core.redframe_draft_ui import (
+        _label,
+        _nodes,
+        _position,
+        _reload,
+        plan_template_canvas_layout,
+        probe_canvas_media_sizes,
+        verify_and_capture_layout,
+    )
+
+    parser = argparse.ArgumentParser(description='按标准七框分组模版整理已登记红帧画布、核对内容无损并拍三张验收图')
+    parser.add_argument('--project', type=Path, required=True)
+    parser.add_argument('--capture-dir', type=Path, help='可选：验收截图输出目录（默认写入 06_视频/草稿回读/arrange-<canvas_file>/screenshots）')
+    args = parser.parse_args(argv)
+    try:
+        project = args.project.resolve(strict=True)
+        kickoff = load_project_request(project).get('kickoff')
+        if not kickoff or not isinstance(kickoff.get('canvas'), dict):
+            raise ValueError('缺少项目开工画布配置')
+        canvas = kickoff['canvas']
+        if canvas.get('platform') != 'redframe' or not canvas.get('target_url') or not canvas.get('target_project_id'):
+            raise ValueError('项目画布不是红帧或缺少 target_url / target_project_id')
+        url, project_id = canvas['target_url'], canvas['target_project_id']
+        canvas_file = resolve_canvas_file(canvas)
+
+        char_ids, scene_ids, prop_image_ids, action_video_ids, storyboard_ids = [], [], [], [], []
+        draft_ids = None
+        retired_ids = []
+        local_hints = {}
+        active_state_key = None
+
+        receipt = load_draft_receipt(project)
+        try:
+            from scripts.core.redframe_creative import (
+                _asset_bucket,
+                _creative_state_key,
+                _image_card_sizes,
+                _media_kind,
+                _video_card_sizes,
+                creative_packet,
+            )
+
+            packet, _, _ = creative_packet(project, require_title=False)
+            active_state_key = _creative_state_key(packet)
+            c_state = receipt.get(active_state_key)
+            if isinstance(c_state, dict):
+                materials = {m['reference'][1:]: m for g in packet['groups'] for m in g['materials']}
+                imgs = {k: m for k, m in materials.items() if _media_kind(m) == 'image'}
+                vids = {k: m for k, m in materials.items() if _media_kind(m) == 'video'}
+                amap = c_state.get('assets') or {}
+                vmap = c_state.get('action_videos') or {}
+                nmap = c_state.get('nodes') or {}
+                char_ids = [amap[k] for k, m in imgs.items() if k in amap and _asset_bucket(k, m) == 'character']
+                scene_ids = [amap[k] for k, m in imgs.items() if k in amap and _asset_bucket(k, m) == 'scene']
+                prop_image_ids = [amap[k] for k, m in imgs.items() if k in amap and _asset_bucket(k, m) == 'prop']
+                storyboard_ids = [amap[k] for k, m in imgs.items() if k in amap and _asset_bucket(k, m) == 'storyboard']
+                action_video_ids = [vmap[k] for k in vids if k in vmap]
+                if nmap:
+                    draft_ids = [nmap[g['id']] for g in packet['groups'] if g['id'] in nmap]
+                local_hints = _image_card_sizes(imgs, amap) | _video_card_sizes(vids, vmap)
+        except Exception:
+            active_state_key = None
+
+        if draft_ids is None and isinstance(receipt.get('recreation'), dict):
+            r_state = receipt['recreation']
+            amap = r_state.get('assets') or {}
+            nmap = r_state.get('nodes') or {}
+            retired_ids = list(r_state.get('retired_nodes') or ())
+            if nmap:
+                draft_ids = list(nmap.values())
+            for akey, aid in amap.items():
+                if akey.startswith(('AST-CH-', '人物')) or '1×4' in akey or '1x4' in akey.lower():
+                    char_ids.append(aid)
+                elif akey.startswith(('AST-ENV-', 'AST-LOC-', '场景')):
+                    scene_ids.append(aid)
+                else:
+                    prop_image_ids.append(aid)
+
+        def _non_layout_signature(g):
+            cards = sorted(
+                (n.get('id'), n.get('type'), json.dumps(n.get('data') or {}, ensure_ascii=False, sort_keys=True))
+                for n in (g.get('nodes') or [])
+                if isinstance(n, dict) and n.get('type') != 'canvasGroup'
+            )
+            edges_sig = sorted(
+                (e.get('id'), e.get('source'), e.get('sourceHandle'), e.get('target'), e.get('targetHandle'))
+                for e in (g.get('edges') or []) if isinstance(e, dict)
+            )
+            return cards, edges_sig
+
+        if host_browser is None:
+            sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
+            from headless_edge import task_browser as host_browser
+
+        shot_dir = (
+            args.capture_dir.resolve()
+            if args.capture_dir is not None
+            else (project / DELIVERY_RECEIPT.parent / '草稿回读' / f"arrange-{Path(canvas_file).stem}" / 'screenshots')
+        )
+
+        with draft_delivery_lock(project), ExitStack() as session:
+            image_preloads = ExitStack()
+            workspace = session.enter_context(open_workspace(
+                host_browser, url, project_id, image_preload_scope=image_preloads,
+                **canvas_file_kwargs(canvas_file),
+            ))
+            page = workspace.page
+            page.set_viewport_size({'width': 2480, 'height': 1660})
+            page.get_by_role('button', name='适应视图', exact=True).wait_for(timeout=60000)
+            ui = RedframeVideoDraftUI(page, project_id, url, workspace=workspace)
+            ui.close_dialog()
+
+            before_graph = workspace.read_canvas()
+            before_sig = _non_layout_signature(before_graph)
+            hints = probe_canvas_media_sizes(workspace, before_graph, local_hints)
+            plan, managed_assets = plan_template_canvas_layout(
+                before_graph,
+                char_ids=char_ids,
+                scene_ids=scene_ids,
+                prop_image_ids=prop_image_ids,
+                action_video_ids=action_video_ids,
+                storyboard_ids=storyboard_ids,
+                draft_ids=draft_ids,
+                retired_ids=retired_ids,
+                size_hints=hints,
+            )
+            _position(ui, plan)
+            image_preloads.close()
+            _reload(ui)
+
+            after_graph = workspace.read_canvas()
+            if _non_layout_signature(after_graph) != before_sig:
+                raise ValueError('排版期间卡片正文、媒体或连线意外变动')
+            obs_nodes = _nodes(after_graph)
+            img_wait_ids = {
+                nid for nid, n in obs_nodes.items()
+                if n.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'} and _image_output_path(n)
+            }
+            active_draft_set = {
+                nid for nid, gid in plan.parent_by_node.items() if gid == 'group-07-video-drafts'
+            }
+            asset_check_ids = set(managed_assets) or (set(plan.all_card_ids) - active_draft_set)
+            label_map = {
+                nid: str(_label(obs_nodes[nid]) or nid)
+                for nid in plan.all_card_ids if nid in obs_nodes
+            }
+            layout_report = verify_and_capture_layout(
+                page,
+                asset_ids=asset_check_ids,
+                image_ids=img_wait_ids,
+                draft_ids=active_draft_set,
+                label_map=label_map,
+                capture_dir=shot_dir,
+            )
+            if active_state_key and isinstance(receipt.get(active_state_key), dict):
+                receipt[active_state_key]['managed_assets'] = managed_assets
+                receipt[active_state_key]['screenshots'] = layout_report['screenshots']
+                write_json(project / DELIVERY_RECEIPT, receipt)
+
+        print(json.dumps({
+            'ok': True,
+            'mode': 'arrange_canvas',
+            'canvas_file': canvas_file,
+            'group_count': len(plan.groups),
+            'groups': [
+                {'id': g['id'], 'label': g['data']['label'], 'position': g['position'], 'dimensions': g['dimensions']}
+                for g in plan.groups
+            ],
+            'card_count': len(plan.all_card_ids),
+            **layout_report,
+        }, ensure_ascii=False))
+        return 0
+    except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError, ImageUIError) as exc:
+        print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+        return 2
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['finalize-new']:
         raise SystemExit(finalize_new_cli(sys.argv[2:]))
@@ -889,6 +1073,8 @@ if __name__ == '__main__':
         raise SystemExit(write_recreation_cli(sys.argv[2:]))
     if sys.argv[1:2] == ['write-creative']:
         raise SystemExit(write_creative_cli(sys.argv[2:]))
+    if sys.argv[1:2] == ['arrange-canvas']:
+        raise SystemExit(arrange_canvas_cli(sys.argv[2:]))
     if sys.argv[1:2] == ['rename-canvas']:
         raise SystemExit(rename_canvas_cli(sys.argv[2:]))
     raise SystemExit(main())
