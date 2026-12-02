@@ -17,10 +17,12 @@ from scripts.core.draft_delivery import _observed_rows, draft_delivery_lock, loa
 from scripts.core.io import read_json, sha256_json, write_json
 from scripts.core.manifest_store import current_artifacts, load_manifest, project_path
 from scripts.core.media_types import MEDIA_EXTENSIONS
-from scripts.core.native_references import redframe_source_prompt
+from scripts.core.native_references import redframe_reference_labels, redframe_source_prompt
 from scripts.core.project_kickoff import canvas_file_kwargs, canvas_target_identity, load_kickoff
 from scripts.core.prompt_body import submitted_prompt_body
-from scripts.core.redframe_draft_ui import RedframeVideoDraftUI, _draft_data, _editor_node, canvas_nodes, open_workspace
+from scripts.core.redframe_draft_ui import (
+    RedframeVideoDraftUI, _draft_data, _editor_node, _native_tokens, canvas_nodes, open_workspace,
+)
 from scripts.core.redframe_image_ui import _ident
 from scripts.core.revision_store import require_production
 from scripts.core.redframe_workspace import (
@@ -29,25 +31,68 @@ from scripts.core.redframe_workspace import (
 )
 
 
-_REF_TOKEN = r'\{\{\s*ref\s+\d+\s*\}\}'
-_TRAILING_REFS = re.compile(rf'(?:\s*{_REF_TOKEN})+\s*\Z')
-_REF_LABEL = re.compile(r'@\s*(?:图片|视频|音频)\s*\d+')
+_REF_TOKEN = re.compile(r'\{\{\s*ref\s+(\d+)\s*\}\}')
+_REF_LABEL = re.compile(r'@\s*(图片|视频|音频)\s*(\d+)')
 
 
 def _audit_prompt(value):
     text = value.replace('\ufeff', '') if isinstance(value, str) else ''
-    return ' '.join(_TRAILING_REFS.sub('', text).split())
+    return ' '.join(text.split())
 
 
-def _prompts_match(actual, expected):
+def _prompts_match(actual, expected, labels=(), native_slots=None):
     if not expected:
         return False
     if actual == expected:
         return True
-    # Canvas text stores inline mentions as native tokens. Compare their text
-    # positions here. Reference identity has its own formal delivery checks.
-    return (bool(re.search(_REF_TOKEN, actual))
-            and re.sub(_REF_TOKEN, '@REF', actual) == _REF_LABEL.sub('@REF', expected))
+    expected = _REF_LABEL.sub(r'@\1\2', expected)
+    explicit = {m[0] for m in _REF_LABEL.finditer(expected)}
+    # Older image-only receipts have numbered marks but no rich media table.
+    def label(mark):
+        index = int(mark[1])
+        if native_slots is not None:
+            return native_slots.get(index)
+        if 1 <= index <= len(labels):
+            return labels[index - 1]
+        if not labels and index > 0:
+            return f'@图片{index}'
+        return None
+
+    marks = list(_REF_TOKEN.finditer(actual))
+    omitted = set()
+    end = len(actual)
+    for mark in reversed(marks):
+        slot = label(mark)
+        if actual[mark.end():end].strip() or not slot or slot in explicit or slot in omitted:
+            break
+        omitted.add(slot)
+        end = mark.start()
+    body = actual[:end].rstrip()
+    return _REF_TOKEN.sub(lambda m: label(m) or m[0], body) == expected
+
+
+def _audit_media_labels(ordered):
+    kinds = []
+    for row in ordered:
+        suffix = Path(row.get('path', '')).suffix.lower()
+        kind = next((kind for kind, extensions in MEDIA_EXTENSIONS.items() if suffix in extensions), None)
+        kinds.append(kind or ('image' if row['media_id'] == 'image' else 'video'))
+    return redframe_reference_labels(kinds)
+
+
+def _audit_native_slots(data, ordered, labels):
+    if not ordered or not data.get('promptModel'):
+        return None
+    tokens = _native_tokens(data)
+    slots = {}
+    for row, label in zip(ordered, labels):
+        token = tokens.get((row['node_id'], row['media_id']))
+        if token and (match := _REF_TOKEN.fullmatch(token[0])):
+            index = int(match[1])
+            if index in slots:
+                return {}
+            slots[index] = label
+    return slots
 
 
 def _generation_summary(node):
@@ -86,7 +131,7 @@ def _audit_canvas(project, target, graph):
                if entry.get('logical_id') == 'video.prompt']
     if len(entries) > 1:
         raise ValueError('项目有多个当前 video.prompt 版本')
-    source, prompts = None, {}
+    source, prompts, labels = None, {}, {}
     if entries:
         entry, = entries
         path = project_path(project, entry['path_or_url'])
@@ -101,6 +146,7 @@ def _audit_canvas(project, target, graph):
             segment = row['segment_id']
             if segment in prompts:
                 raise ValueError(f'当前 video.prompt 重复生成段：{segment}')
+            labels[segment] = redframe_reference_labels(m.get("kind", "image") for m in row.get("materials", []))
             prompts[segment] = _audit_prompt(redframe_source_prompt(
                 submitted_prompt_body(row), row.get('materials', [])))
 
@@ -121,10 +167,10 @@ def _audit_canvas(project, target, graph):
         candidates = {row['binding']['segment_id'] for row in current or node_records}
         prompt = _audit_prompt(node['data'].get('prompt'))
         if not candidates and prompt:
-            candidates = {key for key, value in prompts.items() if _prompts_match(prompt, value)}
+            candidates = {key for key, value in prompts.items() if _prompts_match(prompt, value, labels[key])}
         segment = next(iter(candidates)) if len(candidates) == 1 else None
         expected = prompts.get(segment)
-        matches = _prompts_match(prompt, expected)
+        matches = _prompts_match(prompt, expected, labels.get(segment, ()))
         matches_receipt, verified_current = None, False
         for record in current or node_records:
             if record['binding']['segment_id'] != segment or record['phase'] != 'readback_complete':
@@ -150,8 +196,19 @@ def _audit_canvas(project, target, graph):
                     continue
                 prior = _audit_prompt(row.get('prompt'))
                 if prior:
-                    matches_receipt = bool(matches_receipt or _prompts_match(prompt, prior))
-                    verified_current |= (record['binding']['source'] == source and _prompts_match(prior, expected))
+                    ordered = row.get('ordered_media') or []
+                    slot_labels = _audit_media_labels(ordered) if ordered else labels.get(segment, ())
+                    native_slots = _audit_native_slots(node['data'], ordered, slot_labels)
+                    if ordered:
+                        matches = _prompts_match(prompt, expected, slot_labels, native_slots)
+                    matches_receipt = bool(matches_receipt or _prompts_match(
+                        prompt, prior, slot_labels, native_slots))
+                    # Formal readback expands native tokens to per-media labels, including appended slots.
+                    indices = {label: i for i, label in enumerate(slot_labels, 1)}
+                    prior_native = _REF_LABEL.sub(
+                        lambda m: '{{ref %d}}' % indices[m[0]] if m[0] in indices else m[0], prior)
+                    verified_current |= (record['binding']['source'] == source
+                                         and _prompts_match(prior_native, expected, slot_labels))
         nodes.append({'node_id': node_id, 'label': node['data'].get('label'), 'segment_id': segment,
                       **_generation_summary(node), 'matches_current_artifact': matches,
                       'matches_delivery_receipt': matches_receipt,

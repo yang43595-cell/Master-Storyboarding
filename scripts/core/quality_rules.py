@@ -1073,11 +1073,15 @@ _FACE_ONLY_EXEMPT_RE = re.compile(
 )
 _WARDROBE_REWRITE_RE = re.compile(r'衬衫|西装|外套|开衫|毛衣|睡衣|围裙|长裙|亚麻裙|西装裤|套装|穿搭')
 _NEGATED_APRON_RE = re.compile(r'(?:不穿|不系|不戴|不含|不带|未系|未穿|无|没有)[^，。；;\n]{0,6}围裙')
+_SPLIT_SCREEN_TERM = r'左右分屏|上下分屏|双画面分屏|同屏双画面|分屏对切|split[-\s]?screen'
 _SPLIT_SCREEN_RHETORIC_RE = re.compile(
-    r'将画面一分为二|把画面一分为二|画面一分为二|画面左右分割|画面上下分割|左右分屏|双画面分屏'
+    r'将画面一分为二|把画面一分为二|画面一分为二|画面左右分割|画面上下分割|' + _SPLIT_SCREEN_TERM,
+    re.IGNORECASE,
 )
-_DIRECTOR_EXPLICIT_SPLIT_SCREEN_RE = re.compile(
-    r'双画面分屏|同屏双画面|分屏对切|split[-\s]?screen',
+_DIRECTOR_EXPLICIT_SPLIT_SCREEN_RE = re.compile(_SPLIT_SCREEN_TERM, re.IGNORECASE)
+_NEGATED_SPLIT_SCREEN_RE = re.compile(
+    r'(?:禁止|不要|严禁|避免|不采用|非(?=\s*(?:' + _SPLIT_SCREEN_TERM + r'|分屏)))'
+    r'(?:(?!但|改用|改为)[^，,。；;！!？?\n])*',
     re.IGNORECASE,
 )
 _DENSE_TEXT_SCREEN_RE = re.compile(
@@ -1218,7 +1222,7 @@ def _director_allows_split_screen(director_shots: Sequence[Mapping[str, Any]] | 
                 chunks.append(rv['prompt_clause'])
             elif isinstance(rv, str):
                 chunks.append(rv)
-    return bool(_DIRECTOR_EXPLICIT_SPLIT_SCREEN_RE.search('\n'.join(chunks)))
+    return bool(_DIRECTOR_EXPLICIT_SPLIT_SCREEN_RE.search(_NEGATED_SPLIT_SCREEN_RE.sub('', '\n'.join(chunks))))
 
 
 def _has_screen_reference_material(materials: list[dict] | None, material_section: str) -> bool:

@@ -102,13 +102,19 @@ def test_wrong_task_hint_never_pins_it_to_unknown_click_receipt():
     assert record == {'phase': 'submission_unknown'}
 
 
-def test_audit_canvas_compares_registered_variant_and_reads_outputs(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(('adopted', 'actual', 'matches'), [
+    ('近景：看向 @图片1 手背。 确认留膜。', ' 近景：看向 {{ref 1}} 手背。\n 确认留膜。 {{ref 2}} {{ref 3}} ', True),
+    ('依次参照 @图片1 和 @图片2', '依次参照 {{ref 1}} 和 {{ref 2}} {{ref 3}}', True),
+    ('依次参照 @图片1 和 @图片2', '依次参照 {{ref 2}} 和 {{ref 1}} {{ref 3}}', False),
+])
+def test_audit_canvas_compares_registered_variant_and_reads_outputs(tmp_path, monkeypatch, capsys,
+                                                                   adopted, actual, matches):
     target = {'target_url': f'{REDFRAME_ORIGIN}/#/workspace?canvasId=variant',
               'target_project_id': 'project', 'canvas_file': '画布2.json'}
     monkeypatch.setattr(cli, 'load_kickoff', lambda _: {'canvas': {**target, 'platform': 'redframe'}})
     current_path = tmp_path / '06_视频/VID-R07.json'
     write_json(current_path, {'generation_segments': [
-        {'segment_id': 'SEG-01', 'prompt': '近景：看向 @图片1 手背。 确认留膜。'},
+        {'segment_id': 'SEG-01', 'prompt': adopted, 'materials': [{'kind': 'image'}] * 3 if adopted.startswith('依次') else []},
         {'segment_id': 'SEG-02', 'prompt': '中景：推门入室。'},
     ]})
     source = {'artifact_id': 'VID-R07', 'revision': 'R07', 'sha256': digest(current_path)}
@@ -120,7 +126,7 @@ def test_audit_canvas_compares_registered_variant_and_reads_outputs(tmp_path, mo
     ]})
     readbacks = {
         'R07': [
-            ('current', 'SEG-01', '近景：看向 @图片1 手背。 确认留膜。'),
+            ('current', 'SEG-01', adopted + (' @图片3' if adopted.startswith('依次') else '')),
             ('overwritten', 'SEG-02', '中景：推门入室。'),
         ],
         'R06': [('historical', 'SEG-02', '旧版：留在走廊。')],
@@ -151,7 +157,7 @@ def test_audit_canvas_compares_registered_variant_and_reads_outputs(tmp_path, mo
                 'data': {'label': node_id, 'prompt': prompt, **data}}
 
     graph = {'nodes': [
-        video('current', ' 近景：看向 {{ref 1}} 手背。\n 确认留膜。 {{ref 2}} {{ref 3}} '),
+        video('current', actual),
         video('overwritten', '旧版：留在走廊。', videoTask={'id': 'running', 'startedAt': 400},
               draft={'sourceTaskId': 'done', 'createdAt': 300, 'path': 'assets/overwritten/out.mp4'},
               outputs={'video': {'value': {'url': 'assets/overwritten/out.mp4'}}}),
@@ -175,7 +181,7 @@ def test_audit_canvas_compares_registered_variant_and_reads_outputs(tmp_path, mo
     assert list(rows) == ['current', 'overwritten', 'historical', 'untracked']
     assert rows['current']['label'] == 'current'
     assert [(row['matches_current_artifact'], row['matches_delivery_receipt'], row['stale_overwrite_detected'])
-            for row in rows.values()] == [(True, True, False), (False, False, True),
+            for row in rows.values()] == [(matches, matches, not matches), (False, False, True),
                                          (False, True, False), (False, None, False)]
     assert [(row['has_video_output'], row['taskId'], row['output_path']) for row in rows.values()] == [
         (False, None, None), (True, 'running', 'assets/overwritten/out.mp4'),

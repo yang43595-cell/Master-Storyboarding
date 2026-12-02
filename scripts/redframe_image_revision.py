@@ -904,7 +904,26 @@ def _poll_batch(ui, jobs, timeout=180):
             time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
-def _run_batch(ui, project, jobs, upload):
+def _batch_recoveries(jobs, entries):
+    result = {}
+    for entry in entries:
+        selector, sep, node = entry.partition('=')
+        request, colon, target = selector.rpartition(':')
+        matches = []
+        for job in jobs:
+            spec = job.plan['spec']
+            aliases = (job.plan['target'], job.plan['target'].partition('@')[0],
+                       spec.get('target_id'), spec.get('asset_id'))
+            if target in aliases and (not colon or request == (spec.get('request_id') or job.request.stem)):
+                matches.append(job.plan['target'])
+        if (not sep or not node or not target or len(matches) != 1
+                or matches[0] in result or node in result.values()):
+            raise ValueError(f'--recover-node 须唯一对应一个目标与节点：{entry}')
+        result[matches[0]] = node
+    return result
+
+
+def _run_batch(ui, project, jobs, upload, recoveries):
     title = ui.ensure_canvas_title(jobs[0].plan['canvas_title'])
     for job in jobs:
         job.receipt.update(canvas_title=title, canvas_file=job.plan['canvas_file'],
@@ -916,7 +935,8 @@ def _run_batch(ui, project, jobs, upload):
         for job in jobs:
             if not job.error and not job.receipt.get('image_submission'):
                 try:
-                    _submit_create(ui, project, job.plan, job.receipt, job.save, job.sources, job.roles)
+                    _submit_create(ui, project, job.plan, job.receipt, job.save, job.sources, job.roles,
+                                   recoveries.get(job.plan['target']))
                 except Exception as exc:
                     job.fail(exc)
         _poll_batch(ui, jobs)
@@ -959,10 +979,13 @@ def batch_cli(argv, *, upload, host_browser=None):
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--requests', type=Path, nargs='+', required=True)
     parser.add_argument('--apply', action='store_true')
+    if not upload:
+        parser.add_argument('--recover-node', action='append', default=[], metavar='[REQUEST_ID:]TARGET=NODE_ID')
     args = parser.parse_args(argv)
     project = args.project.resolve(strict=True)
     requests = [project_path(project, path) for path in args.requests]
     jobs = _batch_jobs(project, requests, upload)
+    recoveries = _batch_recoveries(jobs, getattr(args, "recover_node", []))
     if len({(j.plan['project_id'], j.plan['canvas_url'], j.plan['canvas_file']) for j in jobs}) != 1:
         raise ValueError('本批请求须属于同一画布')
     if not args.apply:
@@ -985,7 +1008,15 @@ def batch_cli(argv, *, upload, host_browser=None):
             for record in (job.receipt, job.receipt.get('image_submission') or {}):
                 if any(record.get(k, job.plan[k]) != job.plan[k] for k in ('canvas_id', 'project_id', 'canvas_file')):
                     raise ValueError('原回执已绑定其他项目或画布')
-            _bind_receipt(project, job.ownership, path, job.receipt)
+        for job in jobs:
+            recovery = recoveries.get(job.plan['target'])
+            if recovery and (job.receipt.get('node_id') != recovery and
+                             ('previous_node_ids' not in job.receipt or job.receipt.get('node_id'))):
+                raise ValueError('认领目标缺待恢复回执或已绑定其他节点')
+            if recovery and any(other is not job and other.receipt.get('node_id') == recovery for other in jobs):
+                raise ValueError('认领节点已绑定同批其他目标')
+        for job in jobs:
+            _bind_receipt(project, job.ownership, job.path, job.receipt)
         active = [job for job in jobs if upload or not _create_complete(project, job.plan, job.receipt)]
         if active:
             if host_browser is None:
@@ -994,7 +1025,7 @@ def batch_cli(argv, *, upload, host_browser=None):
             plan = active[0].plan
             with image_browser_session(host_browser, project_id=plan['project_id'], canvas_url=plan['canvas_url'],
                                        canvas_file=plan['canvas_file']) as ui:
-                _run_batch(ui, project, active, upload)
+                _run_batch(ui, project, active, upload, recoveries)
     return dict(ok=all(not j.error for j in jobs), mode='apply', items=[
         dict(target=j.plan['target'], receipt=str(j.path), **({'error': j.error} if j.error else
              dict(file=j.receipt['file'], next_step='review_local_file'))) for j in jobs])

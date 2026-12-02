@@ -64,6 +64,8 @@ from .redframe_draft_ui import (
     plan_template_canvas_layout,
     probe_canvas_media_sizes,
     verify_and_capture_layout,
+    layout_image_ids,
+    world_position,
 )
 
 def _checked_path(project, relative, sha256):
@@ -1023,7 +1025,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             right = max(float(n['position']['x']) + float(n.get('dimensions', {}).get('width') or 420)
                         for ident, n in placement_graph.items() if ident not in moving and not n.get('parentNode'))
             draft_positions = {state['nodes'][g['id']]: (right + 220 + i * 550,
-                               placement_graph[previous['nodes'][g['id']]]['position']['y'])
+                               world_position(placement_graph, previous['nodes'][g['id']])[1])
                                for i, g in enumerate(groups)}
         else:
             draft_positions = _recreation_template_plan(placement_raw)
@@ -1102,16 +1104,16 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             {v: k for k, v in state['assets'].items()}
             | {v: k for k, v in state['nodes'].items()}
         )
-        img_wait_ids = {
-            nid for nid, n in observed.items()
-            if n.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'} and _image_output_path(n)
-        }
+        delivery_drafts = {state['nodes'][group['id']] for group in groups}
+        required, optional = layout_image_ids(graph, delivery_drafts, {state['assets'][key] for key in images})
         image_preloads.close()
         _reload(ui)
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=set(state['assets'].values()),
-            image_ids=img_wait_ids,
+            required_image_ids=required,
+            optional_image_ids=optional,
+            canvas_nodes_by_id=observed,
             draft_ids=set(state['nodes'].values()),
             label_map=label_map,
             capture_dir=shot_dir,
@@ -1154,8 +1156,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             'incomplete': state.get('incomplete', {}),
             'missing_groups': [g['id'] for g in all_groups if g['id'] not in state['nodes']],
             'receipt_path': str(project / DELIVERY_RECEIPT),
-            'min_gap_px': layout_report['min_gap_px'],
-            'screenshots': layout_report['screenshots'],
+            **layout_report,
         }
 
 
@@ -1192,15 +1193,15 @@ def verify_recreation_canvas(project, group_path=None, *, host_browser, capture_
         before_sig = _graph_signature(before_graph)
         obs_nodes = _nodes(before_graph)
         asset_ids = set((state.get('assets') or {}).values())
-        img_wait_ids = {
-            nid for nid, n in obs_nodes.items()
-            if n.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'} and _image_output_path(n)
-        }
+        draft_ids = set(state["nodes"].values())
+        required, optional = layout_image_ids(before_graph, draft_ids)
         layout_report = verify_and_capture_layout(
             workspace.page,
             asset_ids=asset_ids,
-            image_ids=img_wait_ids,
-            draft_ids=set((state.get('nodes') or {}).values()),
+            required_image_ids=required,
+            optional_image_ids=optional,
+            canvas_nodes_by_id=obs_nodes,
+            draft_ids=draft_ids,
             label_map=label_map,
             capture_dir=shot_dir,
         )

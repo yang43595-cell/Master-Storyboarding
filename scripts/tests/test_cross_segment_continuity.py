@@ -504,6 +504,31 @@ def test_selected_video_registers_and_adopts_ready_ranges_with_exact_voice(tmp_p
     wave.write_bytes(original_voice)
     assert artifacts.adopt_initial_package(tmp_path, "VID-R01", "synthetic selected scope approval")["artifact"]["status"] == "current"
 
+    args = argparse.Namespace(revision="R02", reason="局部返修")
+    baseline = {"path_or_url": package.name}
+    last = pkg["generation_segments"][-1]
+    replacement = {**last, "source_shots": [{"shot_id": selected[-1]}]}
+    patch = {"segments": [replacement], "remove_segment_ids": [first["segment_id"]]}
+    write_json(tmp_path / "patch.json", patch)
+    assert cli.main(["patch-revision", *project, "--revision", "R02", "--out", "video-next.json",
+                     "--patch-json", str(tmp_path / "patch.json"), "--reason", args.reason]) == 0
+    updated = read_json(tmp_path / "video-next.json")
+    assert updated["generation_segments"][0]["source_shots"] == [selected[-1]]
+    scope = updated["scope"]
+    assert scope["type"] == "selected_ranges" and scope["unwritten_shot_ids"] == []
+    assert scope["independent_ranges"] == [{"segment_ids": [last["segment_id"]], "shot_ids": [selected[-1]],
+                                            "edit_range_seconds": [12, 17]}]
+    with pytest.raises(ValueError, match="缺当前导演镜号"):
+        cli._patch_video(tmp_path, pkg, {"segments": [{**replacement, "source_shots": [{"shot_id": "unknown"}]}]},
+                         args, baseline)
+    outside = {"segments": [{"segment_id": "extra", "source_shot_ids": [shots[1]], "prompt": "他转头。",
+                             "duration_seconds": 5}]}
+    with pytest.raises(ValueError, match="超出原已采用选区"):
+        cli._patch_video(tmp_path, pkg, outside, args, baseline)
+    args.selected_shots = ",".join(shots[:3])
+    expanded, _, _ = cli._patch_video(tmp_path, pkg, outside, args, baseline)
+    assert expanded["scope"]["independent_ranges"][0]["shot_ids"] == shots[:3]
+
 
 @pytest.mark.parametrize("roles,entities,expected", [
     (["scene_background"], ["AST-LOC-01"], False),

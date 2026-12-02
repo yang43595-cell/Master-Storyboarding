@@ -289,6 +289,11 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
                                           'prompt': native, 'promptModel': rich}),
                     node('other', 'B', **{**data, 'prompt': '', 'promptModel': []}),
                     node('card', '1:1参考｜场景', 'remote-imageNode', hash=rf.digest(src))])
+    ws.graph['nodes'][0].update(parentNode='inner', position={'x': 10, 'y': 12})
+    ws.graph['nodes'].extend([
+        dict(id='inner', type='canvasGroup', data={}, parentNode='outer', position={'x': 20, 'y': 42}),
+        dict(id='outer', type='canvasGroup', data={}, position={'x': 100, 'y': 300}),
+    ])
     ws.graph['edges'] = [dict(id='existing', source='card', sourceHandle='image', target='old', targetHandle='in')]
     ws.page.locator.return_value.count.return_value = 1
     monkeypatch.setattr(rf, 'recreation_groups', lambda *_, **__: (packet, canvas))
@@ -349,12 +354,13 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
     monkeypatch.setattr(rf, '_configure', draft_ui._configure)
     assert rebuild()['written_draft_count'] == 1
     receipt = read_json(tmp_path / rf.DELIVERY_RECEIPT)
-    assert created == ['new0'] and ws.graph['nodes'][:3] == original
+    assert created == ['new0'] and ws.graph['nodes'][:len(original)] == original
     fresh = rf.canvas_nodes(ws.graph)['new0']['data']
     assert fresh['prompt'] == native and fresh['promptModel'] == rich and not fresh['outputs']
     assert [(e['source'], e['target']) for e in ws.graph['edges']] == [('card', 'old'), ('card', 'new0')]
     assert receipt['recreation']['nodes'] == {'A': 'new0', 'B': 'other'}
     assert receipt['recreation']['retired_nodes'] == ['old'] and 'recreation_pending' not in receipt
+    assert positions[-1]['new0'][1] == 354
     assert positions[-1]['new0'][0] > original[0]['position']['x']
     assert rf.write_recreation(tmp_path, path, host_browser=None)['written_draft_count'] == 1
     assert created == ['new0']

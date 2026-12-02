@@ -198,7 +198,13 @@ def _release_preview(project, directory):
         raise ValueError(f"返修暂存目录异常：{directory}")
     record = directory / "outputs.json"
     if not record.exists():
-        directory.rmdir()  # Only reclaim an empty, interrupted preparation.
+        leftovers = list(directory.iterdir())
+        if any(not item.name.startswith(".tmp-") or item.is_symlink() or not item.is_file()
+               for item in leftovers):
+            raise ValueError(f"返修暂存目录存在未登记文件：{directory}")
+        for item in leftovers:
+            item.unlink()
+        directory.rmdir()
         return
     metadata = read_json(record)
     if record.is_symlink() or not isinstance(metadata, dict) or metadata.get("kind") != "patch-revision-preview":

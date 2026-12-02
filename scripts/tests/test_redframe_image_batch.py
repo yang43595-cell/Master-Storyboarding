@@ -4,6 +4,7 @@ import json
 import subprocess
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -191,3 +192,33 @@ def test_scan_reserves_finished_size_for_an_empty_generation_card():
     page = SimpleNamespace(viewport_size=dict(width=1000, height=800), evaluate=evaluate)
     x, y = cli._scan_empty_point(SimpleNamespace(page=page))
     assert x >= 80 + 540/2 or y >= 80 + 480/2
+
+
+def test_batch_claims_only_verified_interrupted_targets(tmp_path, canvas):
+    ui, events, _, _ = canvas
+    rows = [dict(target=t, target_id=key, asset_id=asset, output_path=f'{t}.png')
+            for t, key, asset in [('left', 'T1', 'A1'), ('right', 'T2', 'A2')]]
+    write_json(tmp_path / 'job.json', dict(request_id='REQ', targets=rows, prompt='图'))
+    args = ['batch-create', '--project', str(tmp_path), '--requests', 'job.json', '--apply']
+    nodes = ui.workspace.read_canvas()['nodes']
+
+    def interrupt(receipt, save, *_):
+        receipt['previous_node_ids'] = [node['id'] for node in nodes]
+        save(receipt)
+        nodes.append(dict(id=receipt['target'], type='remote-imageGenerationNode', data={}))
+        raise RuntimeError('crash before node_id checkpoint')
+
+    ui.resume_image_node.side_effect = interrupt
+    assert not cli.main(args, host_browser=True)['ok']
+    ui.find_new_nodes.side_effect = lambda before, generation: [n for n in nodes if n['id'] not in before]
+    ui.resume_image_node.side_effect = lambda receipt, *_: receipt['node_id']
+    nodes[0]['data']['prompt'] = '其他用户'
+    invalid = cli.main(args + ['--recover-node', 'T1=left', '--recover-node', 'REQ:A2=missing'], host_browser=True)
+    assert not invalid['ok'] and all('error' in item for item in invalid['items'])
+    assert not ui.submit_once.called
+    nodes[0]['data'].clear()
+    with pytest.raises(ValueError, match='唯一'):
+        cli.main(args + ['--recover-node', 'REQ:T1=left', '--recover-node', 'A2=left'], host_browser=True)
+    result = cli.main(args + ['--recover-node', 'T1=left', '--recover-node', 'REQ:A2=right'], host_browser=True)
+    assert result['ok'] and [read_json(Path(item['receipt']))['node_id'] for item in result['items']] == ['left', 'right']
+    assert [e for e in events if e.startswith('submit:')] == ['submit:left', 'submit:right']

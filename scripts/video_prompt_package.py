@@ -993,7 +993,7 @@ def _init(project, out_path, args):
 
 
 def _build_segment(ctx, seg_in, *, copy_actions=True):
-    source_shots = [str(s) for s in seg_in.get("source_shots") or []]
+    source_shots = source_shot_ids(seg_in)
     if not source_shots:
         raise SystemExit("source_shots 不能为空")
     for sid in source_shots:
@@ -1477,6 +1477,7 @@ def _patch_video(project, base, patch, args, baseline):
     ctx = _context(project)
     ctx["resolved_patch_assets"] = {}
     director = ctx["dir_entry"]
+    adopted = _load_json(project / baseline["path_or_url"])
     old = base["generation_segments"]
     by_id = {s["segment_id"]: s for s in old}
     removed = patch.get("remove_segment_ids", [])
@@ -1550,8 +1551,17 @@ def _patch_video(project, base, patch, args, baseline):
     pkg["generation_segments"] = sorted(by_id.values(), key=lambda s: rank[source_shot_ids(s)[0]])
     if roots or "input_roots" in pkg:
         pkg["input_roots"] = sorted(roots)
-    if pkg.get("schema_version") == "2.0" or "scope" in pkg:
-        _refresh_scope_and_continuity(ctx, pkg)
+    adopted_scope = adopted.get("scope") or {}
+    if pkg.get("schema_version") == "2.0" or "scope" in pkg or adopted_scope.get("type") == "selected_ranges":
+        selection = getattr(args, "selected_shots", None)
+        if selection is not None:
+            selection = [shot.strip() for shot in selection.split(",")]
+        elif adopted_scope.get("type") == "selected_ranges":
+            original_shots = {shot for span in adopted_scope["independent_ranges"] for shot in span["shot_ids"]}
+            selection = [shot for segment in pkg["generation_segments"] for shot in source_shot_ids(segment)]
+            if set(selection) - original_shots:
+                raise ValueError("新增镜头超出原已采用选区，请显式指定 --selected-shots")
+        _refresh_scope_and_continuity(ctx, pkg, selected_shots=selection)
     _sync_reconciliation(project, ctx["manifest"], pkg, args.reason)
     deps, snapshots = video_prompt_dependencies(project, pkg, pkg["generation_segments"],
                                                ctx["storyboard"], ctx["manifest"], load_project_state(project))
@@ -1560,7 +1570,6 @@ def _patch_video(project, base, patch, args, baseline):
     else:
         pkg.pop("source_voice_references", None)
     # Credit inheritance only for exact segment content from the adopted baseline.
-    adopted = _load_json(project / baseline["path_or_url"])
     verified = {s["segment_id"]: s for s in adopted["generation_segments"]}
     details = {s["segment_id"]: ("changed" if s["segment_id"] in changed or s != verified.get(s["segment_id"])
                                  else "inherited") for s in pkg["generation_segments"]}
@@ -1591,6 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
     p_patch = sub.add_parser("patch-revision", help="克隆已采用视频稿，局部替换或删除生成段")
     p_patch.add_argument("--project", required=True)
     p_patch.add_argument("--out", required=True)
+    p_patch.add_argument("--selected-shots", help="新选区的全部镜号，以逗号分隔")
     add_patch_arguments(p_patch)
     p_patch.set_defaults(func=cmd_patch_revision)
 

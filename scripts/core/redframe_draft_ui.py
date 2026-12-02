@@ -15,7 +15,7 @@ from .prompt_body import reference_aliases as _aliases
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .redframe_image_ui import ImageUIError, RedframeImageUI, _ident
-from .redframe_workspace import NativeTag, RedframeWorkspace, _canvas_id, block_media_preloads, suspend_dom_image_preloads, video_generation_records
+from .redframe_workspace import NativeTag, RedframeWorkspace, _canvas_id, _image_output_path, block_media_preloads, suspend_dom_image_preloads, video_generation_records
 
 _SEEDANCE_MODEL = ['volcengineArkVideo', 'doubao-seedance-2-5-260628']
 _SEEDANCE_REFERENCE_MODE = ['imageReference:30', 'videoReference:10', 'audioReference:10']
@@ -265,6 +265,41 @@ class RedframeVideoDraftUI(RedframeImageUI):
 def clean_video_draft(node):
     data = node.get('data') if node and node.get('type') == 'remote-videoGenerationNode' else None
     return isinstance(data, dict) and not video_generation_records(data) and data.get('outputs') in ({}, None)
+
+
+def removable_drafts(graph, candidates):
+    nodes = _nodes(graph)
+    unused = {nid for nid in candidates if clean_video_draft(nodes.get(nid))}
+    # A retained consumer also protects its inputs, including chains of retired drafts.
+    while True:
+        consumed = {e['source'] for e in graph.get('edges', []) if e['target'] not in unused}
+        if not consumed.intersection(unused):
+            return unused
+        unused.difference_update(consumed)
+
+
+def _ancestor_ids(nodes, nid):
+    seen = {nid}
+    while parent := nodes[nid].get("parentNode"):
+        if parent in seen or parent not in nodes:
+            raise ValueError(f"画布父框缺失或循环：{nid} -> {parent}")
+        yield parent
+        seen.add(parent)
+        nid = parent
+
+
+def world_position(nodes, nid):
+    chain = [nodes[key].get("position", {}) for key in (nid, *_ancestor_ids(nodes, nid))]
+    return tuple(sum(pos.get(axis, 0) for pos in chain) for axis in ("x", "y"))
+
+
+def _parent_first(rows):
+    nodes = canvas_nodes({"nodes": rows})
+    ordered = {}
+    for nid in nodes:
+        for key in reversed([nid, *_ancestor_ids(nodes, nid)]):
+            ordered[key] = nodes[key]
+    return list(ordered.values())
 
 
 def _video_data(node):
@@ -640,11 +675,11 @@ def _check_layout(page, ids):
         raise ValueError('刷新后草稿节点有缺失或重叠')
 
 
-def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 90000) -> None:
+def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 90000, *, optional=False):
     ids = sorted(set(asset_ids or ()))
     if not ids:
-        return
-    effective_timeout = max(timeout_ms, min(180000, len(ids) * 6000))
+        return []
+    effective_timeout = timeout_ms if optional else max(timeout_ms, min(180000, len(ids) * 6000))
     probe = """(ids) => {
         const nodes = new Map([...document.querySelectorAll('.vue-flow__node')].map(el => [el.dataset.id, el]));
         const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
@@ -664,8 +699,12 @@ def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 90000) -> None:
         if type(exc).__name__ != "TimeoutError":
             raise
         pending = page.evaluate(probe, ids)
+        if optional:
+            return [row["id"] for row in pending]
         raise TimeoutError(f"图片加载超时（{effective_timeout}ms），未就绪节点：{pending}") from exc
-    page.wait_for_timeout(400)
+    if not optional:
+        page.wait_for_timeout(400)
+    return []
 
 
 def _dom_node_state(page, target_ids):
@@ -715,13 +754,15 @@ def _find_empty_pane_point(page, pane, dx: float = 0.0, dy: float = 0.0):
     return min(pts, key=lambda pt: abs(pt[0] - want_x) + abs(pt[1] - want_y))
 
 
-def _collect_overlaps(dom_nodes, check_ids: set[str], label_map: dict[str, str]):
+def _collect_overlaps(dom_nodes, check_ids: set[str], label_map: dict[str, str], *, ancestors=None):
     targets = [n for n in dom_nodes if n["id"] in check_ids]
     if len(targets) != len(check_ids):
         raise ValueError(f"画布可见节点缺失：期望 {len(check_ids)} 个，实际 {len(targets)} 个")
     overlaps = []
     min_gap = float("inf")
     for a, b in combinations(targets, 2):
+        if ancestors and (a["id"] in ancestors[b["id"]] or b["id"] in ancestors[a["id"]]):
+            continue
         ra, rb = a["rect"], b["rect"]
         ix = min(ra["right"], rb["right"]) - max(ra["left"], rb["left"])
         iy = min(ra["bottom"], rb["bottom"]) - max(ra["top"], rb["top"])
@@ -778,18 +819,33 @@ def _frame_target_nodes(page, target_ids: set[str], pad_x: int = 50, pad_top: in
     return _dom_node_state(page, target_ids)
 
 
+def layout_image_ids(graph, draft_ids, required=()):
+    core_images = set(required)
+    core_images.update(edge['source'] for edge in graph.get('edges', [])
+                       if edge.get('sourceHandle') == 'image' and edge.get('target') in draft_ids)
+    other_images = {node['id'] for node in graph['nodes'] if node['id'] not in core_images
+                    and node.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'}
+                    and _image_output_path(node)}
+    return core_images, other_images
+
+
 def verify_and_capture_layout(
     page,
     *,
     asset_ids,
     draft_ids,
     image_ids=None,
+    required_image_ids=None,
+    optional_image_ids=(),
+    canvas_nodes_by_id=None,
     label_map: dict[str, str] | None = None,
     capture_dir: Path | None = None,
 ) -> dict:
     a_set = set(asset_ids or ())
     d_set = set(draft_ids or ())
     images = a_set if image_ids is None else set(image_ids)
+    if required_image_ids is not None:
+        images = set(required_image_ids)
     own_ids = a_set | d_set
     labels = dict(label_map or {})
     if hasattr(page, "set_viewport_size"):
@@ -821,18 +877,31 @@ def verify_and_capture_layout(
         wait_for_images_loaded(page, batch)
     fit_btn.click()
     page.wait_for_timeout(600)
+    optional = set(optional_image_ids or ()) - images
+    degraded = wait_for_images_loaded(page, optional, 5000, optional=True) if optional else []
     st_fit = _dom_node_state(page, own_ids)
     card_dom_nodes = [n for n in st_fit["nodes"] if not n.get("isGroup")]
     group_dom_nodes = [n for n in st_fit["nodes"] if n.get("isGroup")]
+    ancestors = {}
+    if canvas_nodes_by_id is not None:
+        visible = {row["id"]: row for row in st_fit["nodes"]}
+        for nid, row in visible.items():
+            ancestors[nid] = set(_ancestor_ids(canvas_nodes_by_id, nid))
+            parent = canvas_nodes_by_id[nid].get("parentNode")
+            if parent and canvas_nodes_by_id[parent].get("type") == "canvasGroup":
+                if parent not in visible:
+                    raise ValueError(f"可见子卡 {nid} 的父框 {parent} 未显示")
+                rect, frame = row["rect"], visible[parent]["rect"]
+                if (rect["left"] < frame["left"] - 6 or rect["top"] < frame["top"] - 6
+                        or rect["right"] > frame["right"] + 6 or rect["bottom"] > frame["bottom"] + 6):
+                    raise ValueError(f"子卡 {nid} 越出父框 {parent} 边界")
     ov_own, gap_fit = _collect_overlaps(card_dom_nodes, own_ids, labels)
     all_dom_ids = {n["id"] for n in card_dom_nodes}
     ov_all, _ = _collect_overlaps(card_dom_nodes, all_dom_ids, labels)
     own_labels = {labels.get(i, i) for i in own_ids}
     ov_vs_other = [item for item in ov_all if (item[0] in own_labels or item[1] in own_labels) and item not in ov_own]
-    ov_groups, _ = (
-        _collect_overlaps(group_dom_nodes, {n["id"] for n in group_dom_nodes}, {n["id"]: n.get("label") or n["id"] for n in group_dom_nodes})
-        if len(group_dom_nodes) >= 2 else ([], 0.0)
-    )
+    group_labels = {n["id"]: n.get("label") or n["id"] for n in group_dom_nodes}
+    ov_groups, _ = _collect_overlaps(group_dom_nodes, set(group_labels), group_labels, ancestors=ancestors)
     if ov_own or ov_vs_other or ov_groups:
         raise ValueError(f"缩略图加载完成后检测到画布节点或分组框重叠：{ov_own + ov_vs_other + ov_groups}")
 
@@ -858,6 +927,8 @@ def verify_and_capture_layout(
         "ok": True,
         "checked_node_count": len(own_ids),
         "min_gap_px": gap_fit,
+        "degraded_optional_image_ids": degraded,
+        "layout_warnings": [f"参考图未就绪：{nid}" for nid in degraded],
         "screenshots": shots,
     }
 
@@ -914,7 +985,7 @@ def apply_group_layout_to_graph(graph: dict, positions) -> dict:
                 node.pop("parentNode", None)
                 node.pop("extent", None)
                 node["position"] = {"x": wx, "y": wy}
-        changed["nodes"] = [deepcopy(g) for g in positions.groups] + card_nodes
+        changed["nodes"] = _parent_first([deepcopy(g) for g in positions.groups] + card_nodes)
         return changed
 
     nodes = _nodes(changed)
@@ -923,6 +994,7 @@ def apply_group_layout_to_graph(graph: dict, positions) -> dict:
             nodes[ident].pop("parentNode", None)
             nodes[ident].pop("extent", None)
             nodes[ident]["position"] = {"x": x, "y": y}
+    changed["nodes"] = _parent_first(changed["nodes"])
     return changed
 
 
@@ -1190,12 +1262,13 @@ def plan_template_canvas_layout(
     }
     pinned = [n for n in card_nodes.values() if protect_generated
               and n.get("type") == "remote-videoGenerationNode" and not clean_video_draft(n)]
-    anchored_ids = {n.get("parentNode") for n in pinned}
+    nodes = _nodes(graph)
+    anchored_ids = {key for n in pinned for key in _ancestor_ids(nodes, n["id"])}
     anchors = [g for g in graph["nodes"] if g.get("type") == "canvasGroup" and g["id"] in anchored_ids]
     if pinned:
         for node in pinned:
             del card_nodes[node["id"]]
-        obstacles = anchors + [n for n in pinned if not n.get("parentNode")]
+        obstacles = [n for n in anchors + pinned if not n.get("parentNode")]
         start_x = max([start_x] + [n.get("position", {}).get("x", 0)
                       + (n.get("dimensions") or {}).get("width", 320) + 88 for n in obstacles])
     edges = graph.get("edges") or []

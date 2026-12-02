@@ -54,6 +54,8 @@ from .redframe_draft_ui import (
     plan_template_canvas_layout,
     probe_canvas_media_sizes,
     verify_and_capture_layout,
+    layout_image_ids,
+    removable_drafts,
 )
 from .redframe_workspace import _image_output_path, _video_output_path, validated_canvas_file
 
@@ -1153,7 +1155,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
                 continue
             prompt, rich = _serialize_creative(group, identities, tokens)
             next_nodes[ident]["data"].update(label=group["node_name"], prompt=prompt, promptModel=rich)
-        obsolete = {i for i in old_ids.difference(draft_id_list) if clean_video_draft(obs_nodes.get(i))}
+        obsolete = removable_drafts(staged, old_ids.difference(draft_id_list))
         if obsolete:
             staged["nodes"] = [n for n in staged["nodes"] if n["id"] not in obsolete]
             staged["edges"] = [e for e in staged["edges"] if e["source"] not in obsolete and e["target"] not in obsolete]
@@ -1220,17 +1222,15 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             | {v: k for k, v in state["action_videos"].items()}
             | {v: k for k, v in state["nodes"].items()}
         )
-        img_wait_ids = {
-            nid for nid, n in obs_nodes.items()
-            if n.get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
-            and _image_output_path(n)
-        }
+        required, optional = layout_image_ids(graph, set(state["nodes"].values()), source_ids)
         image_preloads.close()
         _reload(ui)
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=managed_asset_set,
-            image_ids=img_wait_ids,
+            required_image_ids=required,
+            optional_image_ids=optional,
+            canvas_nodes_by_id=obs_nodes,
             draft_ids=set(state["nodes"].values()),
             label_map=label_map,
             capture_dir=shot_dir,
@@ -1262,8 +1262,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             "pruned_obsolete_draft_nodes": len(obsolete),
             "readback_path": rb_dir.as_posix(),
             "receipt_path": DELIVERY_RECEIPT.as_posix(),
-            "min_gap_px": layout_report["min_gap_px"],
-            "screenshots": layout_report["screenshots"],
+            **layout_report,
         }
 
 
@@ -1305,11 +1304,8 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         missing = asset_ids - obs_nodes.keys()
         if missing:
             raise ValueError(f"登记的素材卡已缺失：{sorted(missing)}")
-        images = {
-            nid for nid, n in obs_nodes.items()
-            if n.get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
-            and _image_output_path(n)
-        }
+        draft_ids = set(state["nodes"].values())
+        required, optional = layout_image_ids(before_graph, draft_ids)
         label_map = (
             {nid: str(_label(obs_nodes[nid]) or nid) for nid in asset_ids}
             | {v: k for k, v in (state.get("assets") or {}).items()}
@@ -1320,8 +1316,10 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=asset_ids,
-            image_ids=images,
-            draft_ids=set((state.get("nodes") or {}).values()),
+            required_image_ids=required,
+            optional_image_ids=optional,
+            canvas_nodes_by_id=obs_nodes,
+            draft_ids=draft_ids,
             label_map=label_map,
             capture_dir=shot_dir,
         )

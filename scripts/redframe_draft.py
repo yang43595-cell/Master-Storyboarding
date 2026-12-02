@@ -894,6 +894,7 @@ def arrange_canvas_cli(argv, *, host_browser=None):
         _reload,
         plan_template_canvas_layout,
         probe_canvas_media_sizes,
+        layout_image_ids,
         verify_and_capture_layout,
     )
 
@@ -1021,10 +1022,6 @@ def arrange_canvas_cli(argv, *, host_browser=None):
             if _non_layout_signature(after_graph) != before_sig:
                 raise ValueError('排版期间卡片正文、媒体或连线意外变动')
             obs_nodes = _nodes(after_graph)
-            img_wait_ids = {
-                nid for nid, n in obs_nodes.items()
-                if n.get('type') in {'remote-imageNode', 'remote-imageGenerationNode'} and _image_output_path(n)
-            }
             active_draft_set = {
                 nid for nid, gid in plan.parent_by_node.items() if gid == 'group-07-video-drafts'
             }
@@ -1033,10 +1030,13 @@ def arrange_canvas_cli(argv, *, host_browser=None):
                 nid: str(_label(obs_nodes[nid]) or nid)
                 for nid in plan.all_card_ids if nid in obs_nodes
             }
+            required, optional = layout_image_ids(after_graph, active_draft_set)
             layout_report = verify_and_capture_layout(
                 page,
                 asset_ids=asset_check_ids,
-                image_ids=img_wait_ids,
+                required_image_ids=required,
+                optional_image_ids=optional,
+                canvas_nodes_by_id=obs_nodes,
                 draft_ids=active_draft_set,
                 label_map=label_map,
                 capture_dir=shot_dir,
