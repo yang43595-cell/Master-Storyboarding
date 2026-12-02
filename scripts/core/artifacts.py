@@ -50,6 +50,7 @@ from .manifest_store import (
     load_manifest,
     project_path,
     verify_image_confirmation as _store_verify_image_confirmation,
+    voice_reference_manifest_path,
 )
 from .project_state import load_project_state
 from .revision_store import save_manifest as _store_save_manifest
@@ -159,10 +160,63 @@ def _video_revision_visual_rows(root, payload, segments, prior, director, known_
     return [new for old, new in zip(previous, segments) if canonical_json_bytes(old) != canonical_json_bytes(new)]
 
 
+def video_prompt_dependencies(root, payload, segments, storyboard, manifest, state, *, file_digest=None):
+    """Determine the upstream exports and approved voice snapshots this manuscript consumes."""
+    from .quality_evidence import director_shot_audio, source_shot_ids
+
+    file_digest = digest if file_digest is None else file_digest
+    logical_ids = ["storyboard.package"]
+    if any(row.get("logical_id") == "visual.asset.manifest" and row.get("status") == "current"
+           for row in manifest["artifacts"]):
+        from .visual_handoff import read_adopted_package
+        read_adopted_package(root, manifest, state, "visual.asset.manifest")
+        logical_ids.append("visual.asset.manifest")
+    voice_path = payload.get("voice_reference_manifest_path")
+    global_voice = payload.get("audio_policy") == "voice_reference" or bool(voice_path)
+    if voice_path and project_path(root, voice_path) != voice_reference_manifest_path(root).resolve():
+        raise ValueError("声音清单必须指向本项目的准确快照")
+    if not global_voice and not any(row.get("speaking_characters") for row in segments):
+        return logical_ids, []
+    shot_audio = director_shot_audio([storyboard])
+    used = set()
+    for row in segments:
+        declared = row.get("speaking_characters")
+        if not global_voice and not declared:
+            continue
+        parts = [part for shot in source_shot_ids(row) for part in shot_audio.get(shot, [])
+                 if part.get("presentation") != "ON_SCREEN_TEXT"]
+        speakers = {part.get("speaker_id") for part in parts}
+        if any(not isinstance(speaker, str) or not speaker.strip() or speaker.upper() == "UNKNOWN"
+               for speaker in speakers):
+            raise ValueError(f"{row['segment_id']} 的声音参考缺准确说话者")
+        speakers = {speaker.removeprefix("CHR-") for speaker in speakers}
+        if declared is not None and (
+                not isinstance(declared, list) or any(not isinstance(item, dict)
+                    or not isinstance(item.get("character_id"), str) for item in declared)
+                or {item["character_id"].removeprefix("CHR-") for item in declared} != speakers):
+            raise ValueError(f"{row['segment_id']} 声音角色与来源对白说话者不一致")
+        used.update(speakers)
+    snapshots = []
+    for speaker in sorted(used):
+        allowed = {f"voice.character.{speaker}", f"voice.character.CHR-{speaker}"}
+        hits = [row for row in manifest["artifacts"]
+                if row.get("logical_id") in allowed and row.get("status") == "current"]
+        if (len(hits) != 1 or hits[0].get("type") != "voice_reference"
+                or not _rules_artifact_is_adopted(hits[0], state, root, file_digest=file_digest)):
+            raise ValueError(f"角色 {speaker} 缺唯一已确认的当前声音快照")
+        anchor = hits[0]
+        snapshots.append({"logical_id": anchor["logical_id"], "artifact_id": anchor["artifact_id"],
+                          "revision": anchor["revision"], "path": anchor["path_or_url"],
+                          "sha256": file_digest(project_path(root, anchor["path_or_url"]))})
+        logical_ids.append(anchor["logical_id"])
+    return logical_ids, snapshots
+
+
 def validate_candidate_submission(project_root: Path, entry: dict[str, Any],
                                  manifest: dict[str, Any] | None = None, *, reading_existing: bool = False,
                                  approval_receipt: dict[str, Any] | None = None,
-                                 state=None, checked=None, file_digest=None) -> str | None:
+                                 state=None, checked=None, file_digest=None,
+                                 check_registered_dependencies=True) -> str | None:
     """Recheck platform-neutral source contracts at a formal adoption boundary.
 
     Candidate drafting/registration stays permissive. The supported adoption
@@ -267,13 +321,27 @@ def validate_candidate_submission(project_root: Path, entry: dict[str, Any],
             from .delivery_files import declared_input_roots, discover_dependencies
             from .visual_handoff import require_handoff_visual_inputs
             scope = payload.get("scope")
+            selected = isinstance(scope, dict) and scope.get("type") == "selected_ranges"
             if (payload.get("production_blocked") is True
-                    or isinstance(scope, dict) and scope.get("unwritten_shot_ids")):
+                    or isinstance(scope, dict) and (scope.get("unwritten_shot_ids")
+                        or scope.get("type") == "partial_in_progress"
+                        or selected and not scope.get("independent_ranges"))):
                 raise ValueError("视频稿本轮范围仍有阻塞或未写镜号")
+            required_deps, voice_snapshots = video_prompt_dependencies(
+                root, payload, segments, storyboard, manifest, state, file_digest=file_digest)
+            registered_deps = set(entry.get("depends_on") or [])
+            if check_registered_dependencies and (voice_snapshots != payload.get("source_voice_references", [])
+                    or {ref["logical_id"] for ref in voice_snapshots}
+                    != {lid for lid in registered_deps if lid.startswith("voice.character.")}):
+                raise ValueError("视频稿须登记准确的声音参考依赖及当前快照字节")
+            if (check_registered_dependencies and "visual.asset.manifest" in required_deps
+                    and "visual.asset.manifest" not in registered_deps):
+                raise ValueError("视频稿须登记当前已采用的 visual.asset.manifest 依赖")
             director = next(item for item in manifest["artifacts"]
                             if item.get("logical_id") == "storyboard.package" and item.get("status") == "current")
             visual_rows = segments
-            if (prior and entry.get("status") == "candidate" and entry.get("artifact_id") != prior[0]["artifact_id"]
+            if (not selected and prior and entry.get("status") == "candidate"
+                    and entry.get("artifact_id") != prior[0]["artifact_id"]
                     and entry.get("depends_on") == prior[0].get("depends_on")):
                 visual_rows = _video_revision_visual_rows(root, payload, segments, prior[0],
                                                           director, known_shots, state)
@@ -303,19 +371,24 @@ def validate_candidate_submission(project_root: Path, entry: dict[str, Any],
         if prior:
             revision_store._validate_segment_reconciliation(root, prior[0], payload, read_json_fn=read_json)
         from .boundary_rules import validate_generation_boundaries
+        state_supplements = [item for item in manifest["artifacts"]
+                             if item.get("type") == "visual-supplement-image" and item.get("status") == "current"]
         validate_generation_boundaries(
             payload, storyboard, root, require_physical=not reading_existing,
             source_artifact={'artifact_id': entry['artifact_id'], 'revision': entry['revision'],
                              'sha256': candidate_sha256}, state=state,
-            prompt_content_segment_ids=content_segment_ids)
+            prompt_content_segment_ids=content_segment_ids, enforce_hard_cuts=not reading_existing,
+            state_supplements=state_supplements)
         if not reading_existing:
             shot_audio = director_shot_audio([storyboard])
             if shot_audio or any("source_audio" in row for row in segments):
                 replay_source_audio(segments, shot_audio)
-                from .prompt_body import dialogue_body_issues, submitted_prompt_body
+                from .prompt_body import dialogue_body_issues, narrative_speaker_names, submitted_prompt_body
+                speaker_names = narrative_speaker_names(narrative)
                 for row in segments:
                     if content_segment_ids is None or row["segment_id"] in content_segment_ids:
-                        issues = dialogue_body_issues(submitted_prompt_body(row), row["source_audio"], source_shot_ids(row))
+                        issues = dialogue_body_issues(submitted_prompt_body(row), row["source_audio"], source_shot_ids(row),
+                                                     speaker_names=speaker_names)
                         if issues:
                             raise ValueError("；".join(issues))
     if digest(path) != candidate_sha256:

@@ -73,8 +73,14 @@ def dialogue_comparison_text(text):
                    if not unicodedata.category(c).startswith('P') or significant(i, c))
 
 
-_SPEECH_CUE = r"(?:旁白|画外音|口播|台词|对白|自言自语|(?:说|问|答|喊|念|读)(?:道|出)?)"
+_SPEECH_CUE = (r"(?:旁白|画外音|口播|台词|对白|自言自语|开口|内心独白(?:音)?|心里想|暗自想|"
+               r"(?:说|问|答|喊|念|读|回应|反问|追问|低声道|轻声道)(?:道|出)?)")
 _VISUAL_TEXT = re.compile(r"包装|屏幕|字幕|字卡|标签|招牌|瓶身|盒身|印着|印有|写着|显示|字样|文字|标题|标识")
+_SPEECH_SUFFIX = re.compile(_SPEECH_CUE + r"(?:[（(][^()（）\n]+[）)])?\s*[：:]?\s*$")
+_READ_ALOUD = re.compile(r"(?:旁白|画外音|口播|(?:说|问|答|喊|念|读)(?:道|出)?)[：:\s]*$")
+_INNER_VOICE = re.compile(r"内心独白|画外内心|心里想|暗自想")
+_NON_SPEECH = re.compile(r"不(?:开口|说话|出声|做口型)|没有(?:开口|出声)|无口型|闭唇|音效|环境声|拟音")
+_NUMBERED_ROLE = r"[男女][一二三四五六七八九十]+"
 _SPOKEN_TURN = re.compile(
     r"(?P<quote>" + QUOTED_TEXT_RE.pattern + r"|'[^'\n]+')|"
     + _SPEECH_CUE + r"(?:[（(][^()（）\n]+[）)])?[ \t]*[：:]?[ \t]*(?P<plain>[^\s“‘「『《\"'。！？!?；;\n][^“‘「『《\"'。！？!?；;\n]*)"
@@ -85,34 +91,21 @@ def _spoken_words(text):
     return dialogue_comparison_text(unicodedata.normalize("NFKC", text).casefold())
 
 
-def dialogue_body_issues(body, audio, shot_ids):
+def narrative_speaker_names(narrative):
+    """Use the actual cast's display names for script-to-prompt attribution."""
+    return {row["entity_id"]: row["name"] for row in narrative.get("asset_requirements", [])
+            if row.get("category") == "CHARACTER" and row.get("entity_id") and row.get("name")}
+
+
+def _speaker_identity(value):
+    return value.removeprefix("CHR-") if isinstance(value, str) else ""
+
+
+def dialogue_body_issues(body, audio, shot_ids, *, speaker_names=None):
     """Check spoken fragments in edit order, including grouped and flat source_audio."""
     if not isinstance(audio, list):
         return ["source_audio 须为对白片段数组"]
-    spoken = []
-    for turn in _SPOKEN_TURN.finditer(body):
-        prefix = re.split(r"[。！？!?；;，,\n]", body[:turn.start()])[-1]
-        if _VISUAL_TEXT.search(prefix):
-            # Reading a label aloud is speech. A displayed dialogue or caption is not.
-            cue = prefix if turn["quote"] else turn[0][:turn.start("plain") - turn.start()]
-            if not re.search(r"(?:旁白|画外音|口播|(?:说|问|答|喊|念|读)(?:道|出)?)[：:\s]*$", cue):
-                continue
-        if turn["quote"]:
-            if turn["quote"].startswith("《") or re.match(r"(?:的)?(?:字样|标签|商标|标识)", body[turn.end():]):
-                continue
-            spoken.append(turn["quote"][1:-1])
-        else:
-            # A comma can introduce the next visual direction after an unquoted line.
-            spoken.append(re.split(r"[,，](?=[^,，]{0,8}(?:包装|屏幕|瓶身|标签|字幕))", turn["plain"])[0])
-    tokens = [_spoken_words(turn) for turn in spoken]
-    words = "".join(tokens)
-    boundaries = {0}
-    end = 0
-    for token in tokens:
-        end += len(token)
-        boundaries.add(end)
-    cursor = 0
-    issues = []
+    expected = []
     for item in audio:
         if not isinstance(item, dict) or item.get("shot_id", item.get("source_shot_id")) not in shot_ids:
             return ["source_audio 须绑定本段镜号"]
@@ -122,18 +115,80 @@ def dialogue_body_issues(body, audio, shot_ids):
         for part in parts:
             if not isinstance(part, dict) or not isinstance(part.get("text"), str):
                 return ["source_audio 缺少对白 text"]
-            if part.get("presentation") == "ON_SCREEN_TEXT":
+            if part.get("presentation") != "ON_SCREEN_TEXT" and _spoken_words(part["text"]):
+                expected.append(part)
+
+    aliases = {key: {key, key.removeprefix("CHR-"), name}
+               for key, name in (speaker_names or {}).items() if key and name}
+    for part in expected:
+        if key := part.get("speaker_id"):
+            values = aliases.setdefault(key, {key, _speaker_identity(key)})
+            values.update(part[k] for k in ("speaker_name", "character_name") if part.get(k))
+    names = {}
+    for key, values in aliases.items():
+        for name in values:
+            names.setdefault(name, set()).add(_speaker_identity(key))
+    name_patterns = [
+        (r"(?<![\w-])" + re.escape(name) + r"(?![A-Za-z0-9_-])" if name.isascii() else re.escape(name))
+        for name in sorted(names, key=len, reverse=True) if name
+    ]
+    names_re = re.compile("|".join([*name_patterns, _NUMBERED_ROLE]))
+
+    spoken = []
+    for turn in _SPOKEN_TURN.finditer(body):
+        prefix = re.split(r"[。！？!?；;，,\n]", body[:turn.start()])[-1]
+        cue = prefix if turn["quote"] else turn[0][:turn.start("plain") - turn.start()]
+        speaker_prefix = prefix if turn["quote"] else prefix + cue
+        label = re.split(r"[：:]", speaker_prefix.rstrip().rstrip("：:"))[-1].strip()
+        explicit = bool(_SPEECH_SUFFIX.search(cue) or (speaker_prefix.rstrip().endswith(("：", ":"))
+                        and (label in names or re.fullmatch(_NUMBERED_ROLE, label))))
+        inner_voice = bool(_INNER_VOICE.search(cue))
+        if (_VISUAL_TEXT.search(prefix) and not _READ_ALOUD.search(cue)) or (_NON_SPEECH.search(prefix) and not inner_voice):
+            continue
+        if turn["quote"]:
+            if (turn["quote"].startswith("《") or re.match(r"(?:的)?(?:字样|标签|商标|标识)", body[turn.end():])
+                    or not explicit and re.match(r"(?:的|般的)(?:表情|眼神|神情|模样)", body[turn.end():])):
                 continue
-            line = _spoken_words(part["text"])
-            if not line:
-                continue
-            at = words.find(line, cursor)
-            while at >= 0 and (at not in boundaries or at + len(line) not in boundaries):
-                at = words.find(line, at + 1)
-            if at < 0:
-                issues.append(f"正文缺少按顺序发声的对白：{part['text']}")
-            else:
-                cursor = at + len(line)
+            text = turn["quote"][1:-1]
+        else:
+            # A comma can introduce the next visual direction after an unquoted line.
+            text = re.split(r"[,，](?=[^,，]{0,8}(?:包装|屏幕|瓶身|标签|字幕))", turn["plain"])[0]
+        words = _spoken_words(text)
+        if not words:
+            continue
+        speakers = {ident for m in names_re.finditer(speaker_prefix) for ident in names.get(m[0], {m[0]})}
+        spoken.append((words, text, speakers if len(speakers) == 1 else set(), explicit, bool(turn["quote"]), inner_voice))
+
+    words = "".join(row[0] for row in spoken)
+    boundaries = {0: 0}
+    end = 0
+    for index, row in enumerate(spoken, 1):
+        end += len(row[0])
+        boundaries[end] = index
+    cursor, consumed = 0, set()
+    issues = []
+    expected_words = {_spoken_words(part["text"]) for part in expected}
+    for part in expected:
+        line = _spoken_words(part["text"])
+        at = words.find(line, cursor)
+        while at >= 0 and (at not in boundaries or at + len(line) not in boundaries):
+            at = words.find(line, at + 1)
+        if at < 0:
+            issues.append(f"正文缺少按顺序发声的对白：{part['text']}")
+            continue
+        cursor = at + len(line)
+        indices = range(boundaries[at], boundaries[cursor])
+        consumed.update(indices)
+        speaker = _speaker_identity(part.get("speaker_id"))
+        if speaker and any(spoken[i][2] and speaker not in spoken[i][2] for i in indices):
+            issues.append(f"正文对白说话人不符，应由 {part['speaker_id']} 发声：{part['text']}")
+    for i, (token, text, _speakers, explicit, quoted, inner_voice) in enumerate(spoken):
+        if i in consumed or not explicit:
+            continue
+        if token in expected_words:
+            issues.append(f"正文重复朗读对白：{text}")
+        elif quoted and not inner_voice:
+            issues.append(f"正文包含来源对白之外的发声台词：{text}")
     return issues
 
 

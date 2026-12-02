@@ -47,9 +47,16 @@ def submit(root, result):
             "appearance",
         ):
             updated[key] = result[key]
-        if updated.get("requires_new_motion"):
+        if "technique_refs" in result or "technique_refs" in updated:
+            updated["technique_refs"] = result.get("technique_refs", [])
+        if updated["mode"] == "text":
+            updated["depth_omission_reason"] = result.get("depth_omission_reason", result["decision"])
+            if not isinstance(updated["depth_omission_reason"], str) or not updated["depth_omission_reason"].strip():
+                raise ValueError("文字回传须写明本段不用深度的原因")
+        if updated.get("requires_new_motion") and updated["mode"] != "text":
             old_motion = job["input"]["references"].get(job["input"]["segment"].get("motion"))
-            if old_motion and plan["references"][updated["motion"]]["sha256"] == old_motion["sha256"]:
+            new_motion = plan["references"].get(updated["motion"])
+            if not new_motion or (old_motion and new_motion["sha256"] == old_motion["sha256"]):
                 raise ValueError("本段工序变更要求新的动作参考")
         updated["director_return"] = di.return_binding(updated, plan["references"], job_hash)
         retry = updated == row
@@ -58,11 +65,9 @@ def submit(root, result):
         if not retry:
             handoff.require_production_handoff(root, "director", segment_ids=[sid])
         candidate["segments"][index] = updated
-        if not any(
-            s["action"] == "video" and s["status"] == "ready" and sid in s["segment_ids"]
-            for s in segment_steps(root, story, entry, plan=candidate)
-        ):
-            raise ValueError("回传的参考或时间窗未通过视频入口")
+        step = next(s for s in segment_steps(root, story, entry, plan=candidate) if sid in s["segment_ids"])
+        if (step["action"], step["status"]) != ("video", "ready"):
+            raise ValueError("回传的参考或时间窗未通过视频入口：" + step["reason"])
         if not retry:
             write_json(root / di.PLAN, candidate)
 

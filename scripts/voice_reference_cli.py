@@ -12,16 +12,19 @@ import wave
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Iterator
 
 if __package__:
-    from .core.io import project_lock as shared_project_lock, sha256_file as file_sha256
+    from .core.io import file_lock, project_lock as shared_project_lock, sha256_file as file_sha256
     from .core.artifacts import dependency_closure, _confirmed_package_source, project_path, stamp_user_approval
+    from .core.manifest_store import voice_reference_manifest_path as project_manifest_path
     from .core.project_state import (normalize_project_state, reconcile_current_artifacts,
                                      render_project_state_markdown)
 else:
-    from core.io import project_lock as shared_project_lock, sha256_file as file_sha256
+    from core.io import file_lock, project_lock as shared_project_lock, sha256_file as file_sha256
     from core.artifacts import dependency_closure, _confirmed_package_source, project_path, stamp_user_approval
+    from core.manifest_store import voice_reference_manifest_path as project_manifest_path
     from core.project_state import (normalize_project_state, reconcile_current_artifacts,
                                    render_project_state_markdown)
 
@@ -190,17 +193,45 @@ def validate_library(path: Path) -> list[dict[str, Any]]:
 
 def command_init(args: argparse.Namespace) -> dict[str, Any]:
     path = Path(args.library).resolve()
-    if path.exists():
-        raise VoiceReferenceError(f"声音库已存在：{path}")
-    write_json(path, empty_library())
+    with library_lock(path):
+        if path.exists():
+            raise VoiceReferenceError(f"声音库已存在：{path}")
+        write_json(path, empty_library())
     return {"library": str(path)}
+
+
+@contextmanager
+def library_lock(path: Path) -> Iterator[None]:
+    try:
+        with file_lock(path.with_suffix(path.suffix + ".lock")):
+            yield
+    except TimeoutError as exc:
+        raise VoiceReferenceError(f"无法获取声音库锁：{path}") from exc
+
+
+def copy_verified_audio(source: Path, target: Path, expected_sha256: str) -> None:
+    with NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        shutil.copy2(source, temporary)
+        if file_sha256(temporary) != expected_sha256:
+            raise VoiceReferenceError(f"复制后的声音 SHA-256 与源音频不一致：{target}")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def command_add(args: argparse.Namespace) -> dict[str, Any]:
     path = Path(args.library).resolve()
+    with library_lock(path):
+        return _add_to_library(path, args)
+
+
+def _add_to_library(path: Path, args: argparse.Namespace) -> dict[str, Any]:
     library = load_library(path)
     voice_id = validate_id(args.voice_id, "voice_id")
     source = Path(args.audio).resolve()
+    source_digest = file_sha256(source) if source.is_file() else ""
     duration = audio_duration(source)
     source_kind = str(getattr(args, "source_kind", "") or "").strip()
     source_ref = str(getattr(args, "source_ref", "") or "").strip()
@@ -227,15 +258,20 @@ def command_add(args: argparse.Namespace) -> dict[str, Any]:
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and source.resolve() != target.resolve() and not args.replace:
         raise VoiceReferenceError(f"声音库目标文件已存在；拒绝静默覆盖：{target}")
-    if source.resolve() != target.resolve():
-        shutil.copy2(source, target)
+    if target.exists() and file_sha256(target) != source_digest:
+        target = target.with_name(f"{target.stem}__{source_digest[:12]}{target.suffix}")
+        if target.exists() and file_sha256(target) != source_digest:
+            raise VoiceReferenceError(f"声音库目标文件已存在且内容不同：{target}")
+    created = not target.exists()
+    if created:
+        copy_verified_audio(source, target, source_digest)
     entry = {
         "voice_id": voice_id,
         "name": args.name,
         "audio_path": str(target.relative_to(path.parent)),
         "character_types": list(dict.fromkeys(args.character_type or [])),
         "duration_seconds": duration,
-        "sha256": file_sha256(target),
+        "sha256": source_digest,
         "source": {
             "kind": source_kind,
             "source_ref": source_ref,
@@ -248,7 +284,12 @@ def command_add(args: argparse.Namespace) -> dict[str, Any]:
     else:
         library["voices"].append(entry)
     library["updated_at"] = now()
-    write_json(path, library)
+    try:
+        write_json(path, library)
+    except OSError:
+        if created:
+            target.unlink(missing_ok=True)
+        raise
     return entry
 
 
@@ -261,12 +302,6 @@ def command_list(args: argparse.Namespace) -> dict[str, Any]:
 def command_validate(args: argparse.Namespace) -> dict[str, Any]:
     path = Path(args.library).resolve()
     return {"library": str(path), "voices": validate_library(path)}
-
-
-def project_manifest_path(project: Path) -> Path:
-    legacy = project / "05_声音与配音"
-    directory = legacy if legacy.is_dir() and not (project / "07_声音与配音").is_dir() else project / "07_声音与配音"
-    return directory / "voice_reference_manifest.json"
 
 
 def voice_scope_errors(assignment: dict[str, Any], segment: dict[str, Any] | None = None,
@@ -288,6 +323,8 @@ def voice_scope_errors(assignment: dict[str, Any], segment: dict[str, Any] | Non
     permitted = assignment.get("dialogue_ids", [])
     if not isinstance(permitted, list) or (dialogue_scope == "specific_dialogue_ids" and not permitted):
         return ["声音指定对白范围必须至少提供一个 --dialogue-id"]
+    if any(not isinstance(ident, str) or not re.fullmatch(r"DLG-[A-Z0-9-]+", ident) for ident in permitted):
+        return ["--dialogue-id 须符合 DLG-* 格式"]
     if segment is None:
         return []
     context = {"project", f"segment:{segment.get('id', '')}"}
@@ -417,6 +454,11 @@ def _snapshot_core(args: argparse.Namespace, *, mode: str) -> dict[str, Any]:
     if not str(args.approval_ref or "").strip():
         raise VoiceReferenceError("项目锁定声音母版前必须提供 --approval-ref")
     library_path = Path(args.library).resolve()
+    with library_lock(library_path):
+        return _bind_snapshot(library_path, args, mode)
+
+
+def _bind_snapshot(library_path: Path, args: argparse.Namespace, mode: str) -> dict[str, Any]:
     library = load_library(library_path)
     project = Path(args.project).resolve()
     if not project.is_dir():
@@ -448,6 +490,8 @@ def _snapshot_core(args: argparse.Namespace, *, mode: str) -> dict[str, Any]:
         raise VoiceReferenceError("；".join(scope_issues))
 
     with project_lock(project):
+        if scope["dialogue_ids"]:
+            _require_character_dialogues(project, character_id, scope["dialogue_ids"])
         manifest = load_project_manifest(project)
         existing = next(
             (item for item in manifest["assignments"] if item.get("character_id") == character_id), None
@@ -520,8 +564,7 @@ def _snapshot_core(args: argparse.Namespace, *, mode: str) -> dict[str, Any]:
                 target = old_path
         if target.exists() and file_sha256(target) != source_digest:
             raise VoiceReferenceError(f"项目声音快照目标已存在且内容不同；拒绝静默覆盖：{target}")
-        if not target.exists():
-            shutil.copy2(source, target)
+        created = not target.exists()
 
         entry = {
             "character_id": character_id,
@@ -533,7 +576,7 @@ def _snapshot_core(args: argparse.Namespace, *, mode: str) -> dict[str, Any]:
             **scope,
             "snapshot_path": str(target.relative_to(project)),
             "duration_seconds": float(voice["duration_seconds"]),
-            "sha256": file_sha256(target),
+            "sha256": source_digest,
             "snapshot_created_at": now(),
             "status": "current",
             "confirmed_by_user": True,
@@ -580,7 +623,14 @@ def _snapshot_core(args: argparse.Namespace, *, mode: str) -> dict[str, Any]:
             pairs = [(path, synchronized if path == state_path else value) for path, value in pairs]
             pairs.append((state_path.with_suffix(".md"),
                           render_project_state_markdown(normalize_project_state(synchronized))))
-        commit_json_atomic(pairs)
+        if created:
+            copy_verified_audio(source, target, source_digest)
+        try:
+            commit_json_atomic(pairs)
+        except VoiceReferenceError:
+            if created:
+                target.unlink(missing_ok=True)
+            raise
 
         # 全部提交后才移动旧快照到历史，失败不回滚（新绑定已生效，旧文件成孤立备份）。
         if replacing and old_snapshot_raw is not None:
@@ -728,6 +778,41 @@ def _prepare_voice_anchor(
     return manifest, invalidated
 
 
+def _narrative_speaker_aliases(narrative: dict[str, Any]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for asset in narrative.get("asset_requirements", []):
+        if asset.get("category") != "CHARACTER":
+            continue
+        entity = asset.get("entity_id")
+        if not isinstance(entity, str) or not entity.strip():
+            raise ValueError("叙事角色缺准确 entity_id")
+        for alias in {entity, entity.removeprefix("CHR-")}:
+            if alias in aliases and aliases[alias] != entity:
+                raise ValueError("叙事角色 ID 别名不唯一，不能猜声音归属")
+            aliases[alias] = entity
+    return aliases
+
+
+def _require_character_dialogues(project: Path, character_id: str, ids: list[str]) -> None:
+    manifest = load_artifact_manifest(project)
+    current = [row for row in manifest["artifacts"]
+               if row.get("logical_id") == "narrative.package" and row.get("status") == "current"]
+    if len(current) != 1:
+        raise VoiceReferenceError("--dialogue-id 须核对唯一已采用编导稿")
+    state_path = project / "00_项目管理" / "project_state.json"
+    state = read_json(state_path) if state_path.is_file() else {}
+    try:
+        narrative = _confirmed_package_source(project, manifest, state, current[0], "narrative.package")
+        aliases = _narrative_speaker_aliases(narrative)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise VoiceReferenceError(f"无法核对 --dialogue-id 的已采用编导稿：{exc}") from exc
+    character = aliases.get(character_id, character_id)
+    for ident in ids:
+        rows = [d for d in narrative.get("dialogues", []) if d.get("dialogue_id") == ident]
+        if len(rows) != 1 or aliases.get(rows[0].get("speaker_id"), rows[0].get("speaker_id")) != character:
+            raise VoiceReferenceError(f"{ident} 不属于已采用编导稿中角色 {character_id} 的对白")
+
+
 def _modern_character_segments(project: Path, manifest: dict[str, Any], character_id: str) -> list[str]:
     """Read only the registered prompt and its exact confirmed JSON sources."""
     if __package__:
@@ -776,17 +861,7 @@ def _modern_character_segments(project: Path, manifest: dict[str, Any], characte
                                                    board.get("source_narrative"), "narrative.package")
             # The narrative contract permits both CHR-X and X as speaker IDs.
             # Resolve only aliases declared by its actual CHARACTER entities.
-            aliases: dict[str, str] = {}
-            for asset in narrative.get("asset_requirements", []):
-                if asset.get("category") != "CHARACTER":
-                    continue
-                entity = asset.get("entity_id")
-                if not isinstance(entity, str) or not entity.strip():
-                    raise ValueError("叙事角色缺准确 entity_id")
-                for alias in {entity, entity.removeprefix("CHR-")}:
-                    if alias in aliases and aliases[alias] != entity:
-                        raise ValueError("叙事角色 ID 别名不唯一，不能猜声音归属")
-                    aliases[alias] = entity
+            aliases = _narrative_speaker_aliases(narrative)
             target_character = aliases.get(character_id, character_id)
             dialogues = narrative.get("dialogues")
             if not isinstance(dialogues, list) or any(not isinstance(row, dict) for row in dialogues):

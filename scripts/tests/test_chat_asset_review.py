@@ -32,6 +32,7 @@ def test_incremental_confirmation_checks_bytes_and_does_not_reactivate_earlier_b
             candidate_id=output,
             visual_status="failed",
             issue="边角裁切",
+            limitations=["仅继承纸张颜色"],
             requirement_sha256=sha256_json(
                 review.effective_requirements(project, upstream)["AST-PROP-PAPER"]
             ),
@@ -65,6 +66,8 @@ def test_incremental_confirmation_checks_bytes_and_does_not_reactivate_earlier_b
 
     old_image, replacement = [review.asset_refs._confirmed_output(project, asset["asset_id"], output)
                               for output in asset["confirmed_outputs"]]
+    assert old_image["accepted_deviation"] == "边角裁切"
+    assert old_image["limitations"] == ["仅继承纸张颜色"]
     removed = review.discard(project, {
         "target": "AST-PROP-PAPER@PAPER-A", "path": old_image["path"], "sha256": old_image["sha256"],
         "replacement": "AST-PROP-PAPER@PAPER-B", "quote": "删除 A，用 B 替换",
@@ -81,6 +84,47 @@ def test_incremental_confirmation_checks_bytes_and_does_not_reactivate_earlier_b
     outputs = read_json(Path(third["manifest"]))["assets"][0]["confirmed_outputs"]
     assert [output["output_id"] for output in outputs] == ["PAPER-B", "PAPER-C"]
     assert review.asset_refs._confirmed_output(project, asset["asset_id"], outputs[0]) == replacement
+
+
+def test_discard_revokes_legacy_confirmed_asset_using_original_output_id(tmp_path):
+    project = tmp_path.resolve()
+    upstream, targets = round_project(project, ["A"])
+    ast = targets[0].partition("@")[0]
+    image_batch(project, upstream, targets, "earlier")
+    shown = review.show(project, "earlier", upstream)
+    adopted = decision(project, shown["shown"], upstream, "legacy approval")
+    path = Path(adopted["manifest"])
+    package = read_json(path)
+    asset, = package["assets"]
+    asset.pop("confirmed_outputs")
+    write_json(path, package)
+    manifest = artifacts.load_manifest(project)
+    manifest["artifacts"][-1]["checksum"] = artifacts.digest(path)
+    write_json(project / artifacts.MANIFEST_PATH, manifest)
+    selected, = review.asset_refs.confirmed_images(project)[ast]["outputs"]
+    assert selected["output_id"] == "legacy-main" and selected["source_output_id"] == "A"
+    message = dict(target=targets[0], path=selected["path"], sha256=selected["sha256"], quote="删除确认图 A",
+                   at="2026-12-02T10:11:00+08:00", review_ref="chat:A")
+    result = review.discard(project, message, upstream, manifest["artifacts"])
+    assert result["confirmation_revoked"] and result["target"] == ast + "@legacy-main"
+    assert not Path(selected["path"]).exists() and ast not in review.asset_refs.confirmed_images(project)
+    assert review.discard(project, message, upstream, manifest["artifacts"]) == result
+    assert "asset_review_targets" not in read_json(project / review.stage.REQUEST_PATH)
+
+
+def test_stage_and_show_retains_candidate_limitations(tmp_path):
+    project = tmp_path.resolve()
+    upstream, targets = round_project(project, ["A"])
+    source = project / "source.png"
+    Image.new("RGB", (5, 5)).save(source)
+    requirements = review.effective_requirements(project, upstream)
+    staged, = review.stage_asset_candidates(project, upstream, requirements, [
+        {"target": targets[0], "src": source.name, "limitations": ["只用颜色"],
+         "accepted_deviation": "边角裁切"}
+    ])
+    ready, pending = review.direct_items(project, staged, upstream, requirements)
+    assert not pending and ready[0]["limitations"] == ["只用颜色"]
+    assert ready[0]["accepted_deviation"] == "边角裁切"
 
 
 def round_project(root, outputs=("A", "B")):

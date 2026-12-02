@@ -1,6 +1,7 @@
 from scripts.core.artifacts import digest
 from scripts.core.io import write_json
 from scripts.core.recreation_segments import PLAN, segment_steps
+from scripts.core.recreation_assets import segment_asset_problems
 
 
 def test_only_affected_segment_waits_for_the_visible_appearance(tmp_path):
@@ -67,3 +68,28 @@ def test_declaring_a_pinned_product_image_cannot_substitute_unrelated_pixels(tmp
     assert matches_product_rendition(tmp_path, ref, product)
     Image.new('RGBA', (4, 5), 'red').save(derivative)
     assert not matches_product_rendition(tmp_path, ref, product)
+
+
+def test_film_state_does_not_replace_same_characters_final_board(tmp_path):
+    character = 'AST-A'
+    narrative = {'asset_requirements': [dict(asset_id=character, category='CHARACTER', entity_type='人类',
+        source_paragraph_ids=['P'], character_output_kind='人物1x4',
+        wardrobe_states=[dict(name='外套', evidence='剧情明确', output_id='board')])]}
+    outputs = [dict(output_id=ident, path=str(tmp_path / f'{ident}.png'), sha256=ident, output_kind=kind)
+               for ident, kind in [('board', '人物1x4'), ('head', '大头照'), ('film', '人物单图')]]
+    plan = {'references': {'板': dict(path='board.png', sha256='board', asset_id=character, output_id='board'),
+                           '膜态': dict(path='film.png', sha256='film', asset_id=character, output_id='film',
+                                      headshot_output_id='head', headshot_sha256='head')},
+            'segments': [dict(id='S', mode='product', face_application=True, face_state_ref='膜态',
+                              appearance=['板', '膜态'], paragraph_ids=['P'], visible_asset_ids=[character])]}
+
+    def issues():
+        return segment_asset_problems(tmp_path, narrative, plan, None, [],
+                                      lambda: {character: dict(status='confirmed', outputs=outputs)})
+
+    assert issues() == {}
+    plan['segments'][0]['appearance'] = ['膜态']
+    assert issues()['S'] == ['缺本段人物或场景确认输出：AST-A']
+    plan['segments'][0]['appearance'] = ['板', '膜态']
+    plan['references']['膜态']['headshot_sha256'] = 'unapproved'
+    assert '来源与字节一致' in issues()['S'][0]

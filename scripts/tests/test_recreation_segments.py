@@ -2,7 +2,7 @@ import pytest
 
 from scripts.core.artifacts import digest
 from scripts.core.io import write_json
-from scripts.core.recreation_segments import PLAN, PROMPTS, segment_steps
+from scripts.core.recreation_segments import PLAN, PROMPTS, require_reference_use, segment_steps
 
 
 def test_route_only_rewrites_the_affected_segment_and_checks_prompt_sources(tmp_path):
@@ -138,3 +138,32 @@ def test_display_segment_requires_packaging_and_excludes_motion(tmp_path):
     assert "不能带视频" in result()["reason"]
     row.update(motion=None, appearance=[])
     assert "包装外观" in result()["reason"]
+
+
+def test_product_technique_enforces_locked_usage_and_source_scope(tmp_path):
+    plan = {'first_frame': 0, 'end_frame': 180, 'product_visible_frames': [[0, 60]],
+            'references': {'use': dict(role='product', path='use.mp4', sha256='use'),
+                           'tip': dict(role='technique', path='tip.mp4', sha256='tip', origin='source',
+                                       source_frames=[25, 45])},
+            'product_pack': {'operations': ['use', 'tip']}}
+    row = dict(id='S', frames=[100, 140], mode='product', motion='use', reference_frames=[0, 40],
+               appearance=[], technique_refs=['tip'])
+    installed = {'references': [dict(role='technique', sha256='tip')]}
+    kickoff = {'product': {'mode': 'replace', 'product_usage': 'real_use'},
+               'creation': {'reference_scope': {'generation': [
+                   dict(reference='tip', role='technique', source_frames=[20, 50], segment_ids=['S'])]}}}
+    require_reference_use(tmp_path, row, plan, kickoff, installed)
+
+    for change in [dict(role='depth'), dict(source_frames=[25, 40]), dict(segment_ids=['other'])]:
+        scope = kickoff['creation']['reference_scope']['generation'][0]
+        invalid = {**kickoff, 'creation': {'reference_scope': {'generation': [{**scope, **change}]}}}
+        with pytest.raises(ValueError, match='reference_scope'):
+            require_reference_use(tmp_path, row, plan, invalid, installed)
+    with pytest.raises(ValueError, match='同款实操'):
+        require_reference_use(tmp_path, row, plan, kickoff, {'references': []})
+    with pytest.raises(ValueError, match='不能带视频'):
+        require_reference_use(tmp_path, {**row, 'mode': 'text', 'motion': None, 'reference_frames': []},
+                              plan, kickoff, installed)
+    plan['references']['tip']['role'] = 'depth'
+    with pytest.raises(ValueError, match='同款实操'):
+        require_reference_use(tmp_path, row, plan, kickoff, installed)

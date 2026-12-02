@@ -4,6 +4,8 @@
 
 先沿共用编导入口还原原片剧情、对白、说话人和动作，交整稿采用。采用后沿现有 [kickoff](../../../docs/rules/project-layout.md#开工确认单) 登记 `creation.workflow: "depth-guided-recreation"`，在 `creation.reference_scope` 记原片窗和两类参考用途：用于核镜头的原片范围，以及获准用于制作资产或生成节点的素材范围。在同一份开工决定记录只换人物、只换场景或都换，写明角色、场景、服装、动作道具及声音文字的保留或变化。续做保留其他有效决定，顶层 `source_files` 按既有合同登记原始文件。
 
+获准直接用于生成的原片派生素材，在 `creation.reference_scope.generation` 逐项登记 `reference`（分段计划的参考键）、`role`（准确用途）、`source_frames`（原片半开帧窗）和可选的 `segment_ids`。只供核镜头的原片记录另放在同一 `reference_scope`。分段引用原片派生素材时登记对应 `source_frames`，直接引用原件时沿项目的 `source_files` 核对。旧版未设 `reference_scope` 的深度裁片沿用其已登记帧窗。
+
 连看原片并按实际切点定位。按编导段登记源窗和动作落点，已有段内切点随深度片沿用。相同机位一镜内的推拉摇移保留在同镜。提取外观参考时取能看清所需特征的帧，实看静帧和连续片段以区分固定结构、瞬时遮挡和原片剪辑。
 
 ## 人物和场景参考
@@ -50,7 +52,11 @@
 
 新写或改写红帧草稿前，在既有分段记录里用原片时基确定各连续产品段的起止，并在计划顶层的 `product_visible_frames` 登记整段深度排除窗。每窗为半开区间 `[起帧, 止帧]`，包含同一产品段内的短暂无产品画面。分属不同产品段时分别登记，之间独立的无产品剧情可用深度。红帧预检按转换输入的 `source_start_frame` 与 `frame_count` 拦截覆盖排除窗的深度参考。即使本批没有深度输入，也保留排除窗。
 
+排除窗只限制深度参考。无产品改戏在原产品窗可回传 `text`，并说明停用深度的缘由。目标商品在原片产品窗外的使用与展示走本轮开工决定。正式分组或写入时核上传文件的实际帧数与帧率。需要裁片时先运行 `prepare_depth_clips.py --segment-id <段号>`，再将裁片路径、摘要、起帧与帧数登记到该段。
+
 有产品的分段计划登记 `product_pack.product_id`，对应开工时用户确认的商品，`packaging` 和 `operations` 列出 `references` 内同款包装和实操的键。目录内商品按开工锁定的参考包核对字节及用途；目录外同款实物包在 `product_pack.source` 登记项目内来源文件 `path` 和 `sha256`。产品段缺任一实际依赖时在交接中列出缺口，使齐备的剧情段继续。
+
+`technique_refs` 只用于已确认真实使用的商品段，引用同款实操视频并列入 `operations`。需要显示上脸膜态时，将独立确认输出列入 `appearance`，用 `face_state_ref` 指明该卡，并登记 `headshot_output_id` 和 `headshot_sha256` 核对确认的大头照。同角色需要最终人物板时，两张素材同时引用。
 
 ### 按段读取写词输入
 
@@ -65,11 +71,11 @@ python scripts/stage_context_cli.py recreation-prompt-input --project "<业务�
 ## 局部导演回传
 
 普通 handoff 在导演交接卡标出每个段的任务文件，内含 job_sha256、段内对白、有效资产、当前参考和相邻段。协调方或本段导演在项目内准备回传 JSON。填 segment_id、派单中的 job_sha256、decision（具体改法）、entry_state、exit_state、reference_use（参考覆盖什么及为何适配新动作），以及 mode、motion、reference_frames、appearance。引用键必须来自当前计划；新实操片先登记其准确路径、哈希与时窗。产品或手法更换时实看新参考；文字说明不能使旧刷敷视频变成喷雾示范。
-运行 `python scripts/return_director_segment.py --project <项目> --result <回传JSON>`。成功后按普通 handoff 接续，仅本段需更新提示词；不手改模式放行。来源或相邻接缝变化时重发该段任务。
+运行 `python scripts/return_director_segment.py --project <项目> --result <回传JSON>`。成功后按普通 handoff 接续，更新回传段及接缝变化影响的相邻提示词。来源或相邻接缝变化时重发该段任务。
 
 ## 接入既有制作入口
 
-实际提交前分别核生成时长、参考视频长度和素材数量。每段写词只用这一段的参考；平台需要更短的参考时，按已登记的帧窗先裁转换输入，再到红帧转换。碗、刷子和余料只沿用下一段可见的状态。首轮交稿后局部返修可凭稿段 segment_sha256 复用其他段。其计算为项目 sha256_json 对 [编导文件哈希, fps, 本段对象, 主参考及各外观参考对象的有序列表] 的摘要。稿包与全计划同版时使用 plan_sha256。
+实际提交前分别核生成时长、参考视频长度和素材数量。每段写词只用这一段的参考，按已登记的帧窗裁转换输入，再到红帧转换。碗、刷子和余料只沿用下一段可见的状态。局部返修可凭 `segment_sha256` 复用依据一致的段，摘要包含编导文件哈希、帧率、本段、相邻进出状态与边界、已选参考。编导换版时运行 `sync-plan`，只更新源剧情、对白、参考和接缝仍一致的旧提示词指纹。其余段列入 `pending_segments`，可按 `pending_previous_prompts` 对照旧稿，核对后再交稿。
 
 有专用深度控制的交付以当前平台实际支持和取证为准。只有普通视频输入时，按[视频方法](../../voiceover-to-video-script/modules/video-method.md#提示词内容合规审查)作为动作和空间参考，核素材身份、原生引用及参数是否保存。对白和字幕等依项目声画安排交原环节处理。
 

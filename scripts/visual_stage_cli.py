@@ -11,14 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 if __package__:
     from .core.agent_acceptance import acceptance_binding
-    from .core.artifacts import load_manifest, register_workspace_artifact
+    from .core.artifacts import artifact_is_adopted, load_manifest, project_path, register_workspace_artifact
     from .core.asset_refs import resolve_confirmed_images, resolve_final_images
     from .core.io import project_lock, project_locked, write_json
     from .core.production_handoff import _asset_readiness, load_kickoff
     from .core.product_reference_pack import resolve_product_pack
-    from .core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model, resolve_canvas_file
+    from .core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model, requires_dialogue_source, resolve_canvas_file
+    from .core.project_state import load_project_state
     from .core.redframe_image_ui import project_receipt_sources
     from .core.redframe_workspace import _canvas_id
     from .core.segment_planner import asset_kind, evaluate_same_scene_seam, narrative_asset_categories, plan_segments, same_space_seam
@@ -28,12 +31,13 @@ if __package__:
     from .core.stage_guidance import build_stage_guidance
 else:
     from core.agent_acceptance import acceptance_binding
-    from core.artifacts import load_manifest, register_workspace_artifact
+    from core.artifacts import artifact_is_adopted, load_manifest, project_path, register_workspace_artifact
     from core.asset_refs import resolve_confirmed_images, resolve_final_images
     from core.io import project_lock, project_locked, write_json
     from core.production_handoff import _asset_readiness, load_kickoff
     from core.product_reference_pack import resolve_product_pack
-    from core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model, resolve_canvas_file
+    from core.project_kickoff import check_supplement_generation_readiness, normalize_redframe_image_model, requires_dialogue_source, resolve_canvas_file
+    from core.project_state import load_project_state
     from core.redframe_image_ui import project_receipt_sources
     from core.redframe_workspace import _canvas_id
     from core.segment_planner import asset_kind, evaluate_same_scene_seam, narrative_asset_categories, plan_segments, same_space_seam
@@ -51,20 +55,54 @@ def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _project_path(project: Path, name: str | Path) -> Path:
+    path = project_path(project, name)
+    if path == project or not path.is_relative_to(project):
+        raise SystemExit(f"文件须位于项目内：{name}")
+    return path
+
+
+def _director_binding(ctx):
+    entry = ctx["dir_entry"]
+    return {
+        "artifact_id": entry["artifact_id"], "logical_id": "storyboard.package",
+        "revision": entry["revision"], "path": entry["path_or_url"],
+        "status": "confirmed" if entry.get("user_approved") is True else "agent_accepted",
+    }
+
+
+def _check_request_binding(project, ctx, request, shots):
+    validate_visual_supplement_request(request, project_root=project)
+    director = _director_binding(ctx)
+    actual = request["source_storyboard"]
+    director_path = _project_path(project, director["path"])
+    known = {shot["shot_id"] for scene in ctx["storyboard"].get("scenes", []) for shot in scene["shots"]}
+    expected_sha = ctx["dir_sha256"]
+    if (any(actual[key] != director[key] for key in director if key != "path")
+            or _project_path(project, actual["path"]) != director_path
+            or _sha256(director_path) != expected_sha
+            or request["project_id"] != (ctx["storyboard"].get("project_id") or project.name)
+            or request.get("visual_review", {}).get("storyboard_sha256", expected_sha) != expected_sha):
+        raise SystemExit("视觉补充请求须绑定当前导演包的项目、ID、修订、路径和字节")
+    if (not set(request["source_shot_ids"]) <= known or not shots
+            or not set(shots) <= set(request["source_shot_ids"])):
+        raise SystemExit("视觉补充请求或登记用途的镜号与当前导演包不符")
 
 
 def _ctx(project: Path) -> dict[str, Any]:
     manifest = load_manifest(project)
-    dir_entry = next((e for e in manifest.get("artifacts", []) if e.get("logical_id") == "storyboard.package" and e.get("status") == "current"), None)
-    nar_entry = next((e for e in manifest.get("artifacts", []) if e.get("logical_id") == "narrative.package" and e.get("status") == "current"), None)
-    if not dir_entry or not nar_entry:
-        raise SystemExit("缺少当前正式采用的编导稿或导演包")
-    dir_path = project / dir_entry["path_or_url"]
+    directors = [entry for entry in manifest["artifacts"] if entry.get("logical_id") == "storyboard.package"
+                 and entry.get("status") == "current"]
+    narratives = [entry for entry in manifest["artifacts"] if entry.get("logical_id") == "narrative.package"
+                  and entry.get("status") == "current"]
+    if len(directors) != 1 or len(narratives) != 1:
+        raise SystemExit("缺少唯一当前正式采用的编导稿或导演包")
+    dir_entry, nar_entry = directors[0], narratives[0]
+    dir_path = _project_path(project, dir_entry["path_or_url"])
+    if not artifact_is_adopted(dir_entry, load_project_state(project), project):
+        raise SystemExit("当前导演包缺少真实采用依据")
     storyboard = _load_json(dir_path)
-    narrative = _load_json(project / nar_entry["path_or_url"])
+    narrative = _load_json(_project_path(project, nar_entry["path_or_url"]))
     asset_index, ready_assets, waiting_assets = _asset_readiness(project, narrative)
     resolved_map: dict[str, dict[str, Any]] = {}
     all_bindings = []
@@ -295,7 +333,8 @@ def cmd_outline(args: argparse.Namespace) -> int:
 def _save_one_check(project: Path, ctx: dict[str, Any], inp: dict[str, Any], out_override: str | None = None) -> dict[str, Any]:
     req_id = str(inp["request_id"])
     decision = str(inp.get("decision") or "reuse_existing")
-    status = str(inp.get("status") or ("ready" if decision == "request_supplement" else "not_needed"))
+    default_status = {"request_supplement": "ready", "return_upstream": "blocked"}
+    status = str(inp.get("status") or default_status.get(decision, "not_needed"))
     raw_refs = inp.get("existing_references")
     if raw_refs is None and inp.get("assets"):
         raw_refs = [{"asset_id": a, "coverage": "覆盖本镜人物/场景/道具固定外观基准"} for a in inp["assets"]]
@@ -316,28 +355,26 @@ def _save_one_check(project: Path, ctx: dict[str, Any], inp: dict[str, Any], out
                 "path": rel_p,
                 "coverage": str(r.get("coverage") or "覆盖本镜人物/场景/道具固定外观基准"),
             })
-    dir_entry = ctx["dir_entry"]
-    dir_status = "confirmed" if dir_entry.get("user_approved") else "agent_accepted"
-    obs = str(inp.get("observation") or "").strip()
-    if not obs and decision == "reuse_existing" and refs:
-        obs = "沿用已登记参考：" + "；".join(f"{r['ref_id']}（{r['coverage']}）" for r in refs)
+    obs = inp.get("observation")
+    obs = obs.strip() if isinstance(obs, str) else ""
+    upstream = inp.get("return_upstream") or {"required": False, "target": "none", "reason": ""}
+    if decision == "return_upstream":
+        reason = upstream.get("reason") if isinstance(upstream, dict) else None
+        if not isinstance(reason, str) or not reason.strip():
+            raise SystemExit("退回上游须填写非空 return_upstream.reason")
+        upstream = {**upstream, "required": True, "reason": reason.strip()}
+        obs = obs or reason.strip()
+    if decision == "request_supplement" and not obs:
+        evidence = (inp.get("gap") or {}).get("observed_evidence")
+        obs = evidence.strip() if isinstance(evidence, str) else ""
     if not obs:
-        if decision == "request_supplement" and (inp.get("gap") or {}).get("observed_evidence"):
-            obs = inp["gap"]["observed_evidence"]
-        else:
-            obs = "按当前镜号和参考登记补图请求，未提供本轮实看记录"
+        raise SystemExit("须提供本轮实看的非空 observation")
     doc: dict[str, Any] = {
         "schema_version": "1.0",
         "project_id": str(ctx["storyboard"].get("project_id") or project.name),
         "request_id": req_id,
         "status": status,
-        "source_storyboard": {
-            "artifact_id": str(dir_entry["artifact_id"]),
-            "logical_id": "storyboard.package",
-            "revision": str(dir_entry["revision"]),
-            "path": str(dir_entry["path_or_url"]),
-            "status": dir_status,
-        },
+        "source_storyboard": _director_binding(ctx),
         "source_shot_ids": list(inp["source_shot_ids"]),
         "visual_review": {"storyboard_sha256": ctx["dir_sha256"], "observation": obs},
         "target_state": str(inp.get("target_state") or "沿用已确认基础资产与既有状态参考，无需新增独立补图"),
@@ -347,9 +384,9 @@ def _save_one_check(project: Path, ctx: dict[str, Any], inp: dict[str, Any], out
         "existing_references": refs,
         "decision": decision,
         "max_images": int(inp.get("max_images", 1 if decision == "request_supplement" else 0)),
-        "return_upstream": inp.get("return_upstream") or {"required": False, "target": "none", "reason": ""},
+        "return_upstream": upstream,
     }
-    for extra in ("gap", "creator_mask_face_effect", "source_paths"):
+    for extra in ("gap", "creator_mask_face_effect", "source_paths", "relationship_reference"):
         if extra in inp:
             doc[extra] = inp[extra]
     if decision == "request_supplement":
@@ -360,26 +397,28 @@ def _save_one_check(project: Path, ctx: dict[str, Any], inp: dict[str, Any], out
             "why_existing_is_insufficient": str(raw_gap.get("why_existing_is_insufficient") or "现有确认资产未包含该关键中间外观状态，直接进视频易导致状态失真或身份漂移"),
             "downstream_consequence": str(raw_gap.get("downstream_consequence") or "缺少该静态状态锚点将导致多镜连续状态与边界不一致"),
         }
-    validate_visual_supplement_request(doc, project_root=project)
+    _check_request_binding(project, ctx, doc, doc["source_shot_ids"])
     out_rel = out_override or inp.get("output") or f"05_分镜/{req_id}_视觉补充请求.json"
-    _save_json(project / out_rel, doc)
+    write_json(_project_path(project, out_rel), doc)
     return {"saved": out_rel, "request_id": req_id, "decision": decision, "status": status}
 
 
 def cmd_save_check(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ctx = _ctx(project)
     inp = _load_json(Path(args.input).resolve())
-    print(json.dumps(_save_one_check(project, ctx, inp, args.output), ensure_ascii=False))
+    with project_lock(project):
+        result = _save_one_check(project, _ctx(project), inp, args.output)
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
 def cmd_batch_save_checks(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    ctx = _ctx(project)
     raw = _load_json(Path(args.input).resolve())
     items = raw if isinstance(raw, list) else list(raw.get("items") or [])
-    results = [_save_one_check(project, ctx, item) for item in items]
+    with project_lock(project):
+        ctx = _ctx(project)
+        results = [_save_one_check(project, ctx, item) for item in items]
     print(json.dumps({"count": len(results), "saved": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -415,17 +454,23 @@ def cmd_capture_redframe_capability(args: argparse.Namespace) -> int:
         "canvas_url": url,
         "model": hit,
     }
-    _save_json(project / args.output, out_doc)
+    write_json(project / args.output, out_doc)
     print(json.dumps({"saved": args.output, "modelId": hit.get("modelId"), "sha256": _sha256(project / args.output)}, ensure_ascii=False))
     return 0
 
 
 def cmd_init_dialogue_evidence(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    nar_path = project / args.narrative
+    nar_path = _project_path(project, args.narrative)
     nar = _load_json(nar_path)
     rev = str(nar.get("revision") or "R01")
     kickoff = load_kickoff(project) or {}
+    if any(field in nar for field in ("dialogue_evidence_path", "dialogue_evidence_sha256", "dialogue_evidence")):
+        print(json.dumps({"already_bound": True, "dialogue_evidence": nar.get("dialogue_evidence_path"),
+                          "sha256": nar.get("dialogue_evidence_sha256")}, ensure_ascii=False))
+        return 0
+    if nar.get("dialogues") and requires_dialogue_source(kickoff):
+        raise SystemExit("本项目对白须保留原始来源；请登记真实对白证据及 dialogue_evidence_path / dialogue_evidence_sha256")
     ref_text = str(args.reference or kickoff.get("decision_ref") or "project_request.json#kickoff.decision_ref")
     dlgs = []
     for d in nar.get("dialogues") or []:
@@ -446,8 +491,10 @@ def cmd_init_dialogue_evidence(args: argparse.Namespace) -> int:
             },
         })
     out_rel = args.output or f"02_编导/最终对白/{rev}_对白审核记录.json"
-    out_path = project / out_rel
-    _save_json(out_path, {
+    out_path = _project_path(project, out_rel)
+    if out_path == nar_path or out_path.exists():
+        raise SystemExit("对白证据须另存为未占用的项目内 JSON")
+    write_json(out_path, {
         "schema_version": "1.0",
         "project_id": str(nar.get("project_id") or project.name),
         "revision": rev,
@@ -458,9 +505,55 @@ def cmd_init_dialogue_evidence(args: argparse.Namespace) -> int:
     nar["dialogue_evidence_path"] = out_rel
     nar["dialogue_evidence_sha256"] = sha
     nar.pop("dialogue_evidence", None)
-    _save_json(nar_path, nar)
+    write_json(nar_path, nar)
     print(json.dumps({"dialogue_evidence": out_rel, "sha256": sha, "count": len(dlgs)}, ensure_ascii=False))
     return 0
+
+
+def _deviation_confirmation(inp, artifact, use):
+    """Bind the actual human decision to the exact failed observations and their permitted use."""
+    decision = inp.get("accepted_deviation")
+    if decision is None:
+        return None
+    if not isinstance(decision, dict):
+        raise SystemExit("accepted_deviation 须为用户决定对象")
+    for key in ("quote", "decision_ref", "at"):
+        if not isinstance(decision.get(key), str) or not decision[key].strip():
+            raise SystemExit(f"接受偏差须提供真实用户原话、消息引用和时间，缺少 {key}")
+    try:
+        if datetime.fromisoformat(decision["at"]).utcoffset() is None:
+            raise ValueError("missing UTC offset")
+    except ValueError as exc:
+        raise SystemExit("接受偏差的用户决定时间须含时区") from exc
+    if (decision.get("artifact_id", artifact["artifact_id"]) != artifact["artifact_id"]
+            or decision.get("image_sha256") != artifact["checksum"] or decision.get("use") != use):
+        raise SystemExit("接受偏差须绑定本图准确字节、镜号、职责、实体及状态")
+    return {
+        "kind": "visual-supplement-confirmation", "scope": "artifact",
+        "artifact_id": artifact["artifact_id"], "revision": artifact["revision"],
+        "sha256": artifact["checksum"], "at": decision["at"], "quote": decision["quote"],
+        "approval_ref": decision["decision_ref"],
+        "usage": {"source_shot_ids": use["source_shot_ids"], "accepted_deviations": [decision]},
+    }
+
+
+def _adopt_manual_supplement(project, manifest, entry, state, confirmation):
+    if __package__:
+        from .core.acceptance_rules import validate_current_dependencies
+        from .core.manifest_store import MANIFEST_PATH
+        from .core.revision_store import _commit_json_transaction_unlocked
+    else:
+        from core.acceptance_rules import validate_current_dependencies
+        from core.manifest_store import MANIFEST_PATH
+        from core.revision_store import _commit_json_transaction_unlocked
+    validate_current_dependencies(entry, manifest, state, project)
+    entry.update(status="current", user_approved=True, confirmation_ref=confirmation["approval_ref"])
+    state["current_artifacts"].append(entry["artifact_id"])
+    state["user_confirmations"].append(confirmation)
+    _commit_json_transaction_unlocked(project, {
+        project / MANIFEST_PATH: manifest,
+        project / "00_项目管理/project_state.json": state,
+    }, reason="adopt exact user-confirmed visual supplement")
 
 
 @project_locked
@@ -475,6 +568,10 @@ def _register_one_supplement(
         from core import revision_control as rc
         from core.agent_acceptance import accept_artifact
     manifest = load_manifest(project)
+    current_directors = [entry for entry in manifest["artifacts"] if entry.get("logical_id") == "storyboard.package"
+                         and entry.get("status") == "current"]
+    if current_directors != [ctx["dir_entry"]]:
+        raise SystemExit("当前导演包已变化，请重新核对 VS 请求")
     rev = str(inp.get("revision") or ctx["dir_entry"]["revision"])
     rebind_from = inp.get("rebind_from")
     prev_entry = None
@@ -492,16 +589,26 @@ def _register_one_supplement(
     if not isinstance(art_id, str) or not art_id.strip():
         raise SystemExit("缺少 artifact_id（或 rebind_from）")
     img_rel = str(inp.get("image_path") or inp.get("path") or (prev_entry or {}).get("path_or_url") or "")
-    img_abs = project / img_rel
+    img_abs = _project_path(project, img_rel)
     if not img_rel or not img_abs.is_file():
         raise SystemExit(f"补图文件不存在：{img_rel}")
+    img_rel = img_abs.relative_to(project).as_posix()
+    if img_abs.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise SystemExit("补图须为项目内图片文件")
     img_sha = _sha256(img_abs)
     req_rel = str(inp.get("request_path") or inp.get("request") or "")
     if not req_rel:
         raise SystemExit(f"缺少 request_path：{art_id}")
-    req_abs = project / req_rel
+    req_abs = _project_path(project, req_rel)
     if not req_abs.is_file():
         raise SystemExit(f"补图请求文件不存在：{req_rel}")
+    req_rel = req_abs.relative_to(project).as_posix()
+    req_bytes = req_abs.read_bytes()
+    request = json.loads(req_bytes)
+    if (not isinstance(request, dict) or not isinstance(request.get("request_id"), str)
+            or not request["request_id"].startswith("VS-")
+            or "target" in request or "image_targets" in request):
+        raise SystemExit("request_path 须指向 VS 视觉补充请求，红帧生图请求只可作为另附来源")
     observation = inp.get("observation", "")
     checks_obj = inp.get("checks", {})
     if not isinstance(observation, str) or not isinstance(checks_obj, dict):
@@ -511,11 +618,45 @@ def _register_one_supplement(
                 or check.get("result") not in {"pass", "not_applicable", "unknown", "fail"}
                 or any(not isinstance(check.get(k), str) or not check[k].strip() for k in ("observation", "locator"))):
             raise SystemExit(f"checks 缺少真实观察、位置或结论：{key}")
-    shot_ids = list(inp.get("source_shot_ids") or prev_qe.get("source_shot_ids") or [])
-    entity_ids = list(inp.get("entity_ids") or prev_use.get("entity_ids") or ["AST-001"])
-    roles = list(inp.get("roles") or prev_use.get("roles") or ["state_reference"])
-    state_id = inp.get("state_id") if "state_id" in inp else prev_use.get("state_id")
+    shot_ids = inp.get("source_shot_ids", prev_qe.get("source_shot_ids", []))
+    if (not isinstance(shot_ids, list) or not all(isinstance(shot, str) for shot in shot_ids)
+            or len(set(shot_ids)) != len(shot_ids)):
+        raise SystemExit("source_shot_ids 须为准确且唯一的镜号列表")
+    _check_request_binding(project, ctx, request, shot_ids)
+    if request["decision"] != "request_supplement" or request["status"] not in {"ready", "confirmed"}:
+        raise SystemExit("仅可登记已就绪、确有补图缺口的 VS 请求")
+    explicit_decision = inp.get("accepted_deviation")
+    if isinstance(explicit_decision, dict):
+        decision_use = explicit_decision.get("use")
+        if not isinstance(decision_use, dict):
+            raise SystemExit("接受偏差须登记准确 use 对象")
+        entity_ids = inp.get("entity_ids", decision_use.get("entity_ids"))
+        roles = inp.get("roles", decision_use.get("roles"))
+        state_id = inp.get("state_id", decision_use.get("state_id"))
+    else:
+        entity_ids = inp.get("entity_ids", prev_use.get("entity_ids", ["AST-001"]))
+        roles = inp.get("roles", prev_use.get("roles", ["state_reference"]))
+        state_id = inp.get("state_id", prev_use.get("state_id"))
+    if any(not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values)
+           or len(set(values)) != len(values) for values in (entity_ids, roles)):
+        raise SystemExit("entity_ids 和 roles 须列明准确且唯一的用途")
+    if not roles:
+        raise SystemExit("roles 至少须列一个准确用途")
     use = {"source_shot_ids": sorted(shot_ids), "roles": sorted(roles), "entity_ids": sorted(entity_ids), "state_id": state_id}
+    logical_id = str(inp.get("logical_id") or (prev_entry or {}).get("logical_id")
+                     or f"visual.supplement.{art_id.lower().replace('-', '_')}")
+    pstate = load_project_state(project)
+    existing = next((e for e in manifest["artifacts"] if e.get("artifact_id") == art_id), None)
+    req_sha = hashlib.sha256(req_bytes).hexdigest()
+    if existing and existing.get("status") == "current":
+        previous_evidence = existing.get("quality_evidence") or {}
+        if (existing.get("logical_id") == logical_id and existing.get("type") == "visual-supplement-image"
+                and existing.get("revision") == rev and existing.get("checksum") == img_sha
+                and _project_path(project, existing["path_or_url"]) == img_abs
+                and art_id in pstate["current_artifacts"] and artifact_is_adopted(existing, pstate, project)
+                and use in previous_evidence.get("uses", [])
+                and {"path": req_rel, "sha256": req_sha} in previous_evidence.get("source_files", [])):
+            return {"registered": art_id, "logical_id": logical_id, "accepted": True, "already_current": True}
     reuse = False
     if (rebind_from and not checks_obj and prev_entry.get("checksum") == img_sha
             and prev_qe.get("image_sha256") == img_sha):
@@ -531,11 +672,11 @@ def _register_one_supplement(
         raise SystemExit("新图或未绑定有效同字节核验记录，须提供实看 observation")
     complete = set(checks_obj) == set(IMAGE_ASPECTS) and all(
         c["result"] in {"pass", "not_applicable"} for c in checks_obj.values())
+    manual = inp.get("accepted_deviation") is not None
+    if manual and (auto_accept or inp.get("auto_accept")):
+        raise SystemExit("用户接受具体偏差走人工确认，不能同时使用 --auto-accept")
     if (auto_accept or inp.get("auto_accept")) and not complete:
         raise SystemExit("自动采用需要七项明确的 checks 观察与结论")
-    logical_id = str(inp.get("logical_id") or (prev_entry or {}).get("logical_id")
-                     or f"visual.supplement.{art_id.lower().replace('-', '_')}")
-    existing = next((e for e in manifest["artifacts"] if e.get("artifact_id") == art_id), None)
     if existing and (existing.get("logical_id") != logical_id or existing.get("type") != "visual-supplement-image"
                      or existing.get("status") != "candidate" or existing.get("user_approved")
                      or existing.get("agent_acceptance") or existing.get("revision_managed")):
@@ -558,11 +699,6 @@ def _register_one_supplement(
         chg_id = active["change_id"]
     elif same_target:
         raise SystemExit(f"请先处理当前活动变更单 {active['change_id']}（{active['status']}）")
-    if __package__:
-        from .core.project_state import load_project_state
-    else:
-        from core.project_state import load_project_state
-    pstate = load_project_state(project) or {}
     active_wf_ids = [
         str(g["id"]) for g in (pstate.get("workflow_authorizations") or [])
         if isinstance(g, dict) and g.get("status") == "active" and "storyboard-director" in (g.get("skills") or []) and g.get("id")
@@ -580,35 +716,65 @@ def _register_one_supplement(
     )
     if (chg_id or has_adopted_prev) and existing:
         raise SystemExit(f"变更单的候选 artifact_id 已存在：{art_id}")
-    if has_adopted_prev and not chg_id:
-        chg_id = f"CHG-{art_id}"
-        rc.open_change(
-            project, change_id=chg_id, tier="T1", logical_ids=[logical_id],
-            reason=str(inp.get("reason") or f"重绑或更新分镜补图 {art_id} 至 {ctx['dir_entry']['artifact_id']}"),
-            authorization_id=auth_id,
-        )
     src_files = [
-        {"path": req_rel, "sha256": _sha256(req_abs)},
+        {"path": req_rel, "sha256": req_sha},
         {"path": str(ctx["dir_entry"]["path_or_url"]), "sha256": ctx["dir_sha256"]},
     ]
     for extra_src in inp.get("extra_source_paths") or []:
-        ep = project / extra_src
+        ep = _project_path(project, extra_src)
         if ep.is_file():
             src_files.append({"path": str(extra_src), "sha256": _sha256(ep)})
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     qe = {
-        "status": "pass" if complete else "unknown", "observation": observation,
+        "status": "pass" if complete else "fail" if any(c["result"] == "fail" for c in checks_obj.values()) else "unknown",
+        "observation": observation,
         "observer": prev_qe["observer"] if reuse else str(inp.get("observer") or "storyboard-director"),
         "checked_at": prev_qe["checked_at"] if reuse else now_iso,
         "image_sha256": img_sha, "source_files": src_files, "source_shot_ids": shot_ids,
         "uses": [use],
         "view": prev_qe["view"] if reuse else {"resolution": "original", "locator": img_rel}, "checks": checks_obj,
     }
+    candidate = {
+        "artifact_id": art_id, "logical_id": logical_id, "type": "visual-supplement-image", "path_or_url": img_rel,
+        "revision": rev, "depends_on": ["storyboard.package", "visual.asset.manifest"],
+        "checksum": img_sha, "user_approved": False, "quality_evidence": qe,
+    }
+    confirmation = _deviation_confirmation(inp, candidate, use)
+    if confirmation:
+        if complete or active and active.get("workflow_authorization"):
+            raise SystemExit("接受具体偏差须有真实失败观察，且只能用于人工采用的独立分镜图")
+        try:
+            with Image.open(img_abs) as image:
+                image.verify()
+        except (OSError, ValueError) as exc:
+            raise SystemExit("接受偏差须绑定可读取的真实成图") from exc
+        preview_state = {**pstate, "user_confirmations": [*pstate.get("user_confirmations", []), confirmation]}
+        result = validate_image_evidence(project, img_abs, qe, shot_ids, reference=use,
+                                         artifact=candidate, state=preview_state)
+        if not result["accepted_deviations"]:
+            raise SystemExit("用户决定未接受当前逐项观察中的具体问题")
+    sc_rel = str(inp.get("self_check_output") or f"00_项目管理/分镜补图{art_id}自查.json")
+    sc_abs = _project_path(project, sc_rel)
+    reserved = {project_path(project, entry["path_or_url"]) for entry in manifest["artifacts"]
+                if entry.get("path_or_url") and "://" not in entry["path_or_url"]}
+    reserved.update(project / "00_项目管理" / name for name in ("artifact_manifest.json", "project_state.json",
+                                                              "project_request.json", "change_control.json"))
+    if sc_abs.suffix.lower() != ".json" or sc_abs in reserved or sc_abs in {img_abs, req_abs}:
+        raise SystemExit("自查须使用独立的项目内 JSON")
+    if has_adopted_prev and not chg_id:
+        chg_id = f"CHG-{art_id}"
+        rc.open_change(
+            project, change_id=chg_id, tier="T1", logical_ids=[logical_id],
+            reason=str(inp.get("reason") or f"重绑或更新分镜补图 {art_id} 至 {ctx['dir_entry']['artifact_id']}"),
+            authorization_id=None if confirmation else auth_id,
+        )
+        if confirmation:
+            rc.confirm_impact(project, change_id=chg_id, approval_ref=confirmation["approval_ref"])
     if chg_id:
         rc.record_candidate(
             project, change_id=chg_id, artifact_id=art_id, logical_id=logical_id,
             artifact_type="visual-supplement-image", candidate_path=img_rel, revision=rev,
-            depends_on=["storyboard.package", "visual.asset.manifest"], artifact_metadata={"quality_evidence": qe},
+            depends_on=candidate["depends_on"], artifact_metadata={"quality_evidence": qe}, expected_checksum=img_sha,
         )
     else:
         if existing:
@@ -618,16 +784,11 @@ def _register_one_supplement(
                 from core.artifacts import save_manifest
             manifest["artifacts"] = [e for e in manifest["artifacts"] if e.get("artifact_id") != art_id]
             save_manifest(project, manifest)
-        register_workspace_artifact(project, {
-            "artifact_id": art_id, "logical_id": logical_id, "type": "visual-supplement-image", "path_or_url": img_rel,
-            "revision": rev, "depends_on": ["storyboard.package", "visual.asset.manifest"],
-            "checksum": img_sha, "user_approved": False, "quality_evidence": qe,
-        })
+        register_workspace_artifact(project, candidate)
     manifest = load_manifest(project)
     entry = next(e for e in manifest["artifacts"] if e["artifact_id"] == art_id)
     prof_path = Path(__file__).resolve().parent.parent / "skills/storyboard-director/review-profile.json"
     prof = _load_json(prof_path)
-    sc_rel = str(inp.get("self_check_output") or f"00_项目管理/分镜补图{art_id}自查.json")
     sc_doc = {
         "schema_version": "1.0", "kind": "agent-self-check", "scope": "artifact", "verdict": "pass" if complete else "unknown",
         "authorization_id": auth_id, "agent_id": "storyboard-director", "checked_at": now_iso,
@@ -638,13 +799,24 @@ def _register_one_supplement(
             for c in prof.get("production_artifact_checks", [])
         ],
     }
-    _save_json(project / sc_rel, sc_doc)
+    write_json(sc_abs, sc_doc)
     chg_flag = f" --change-id '{chg_id}'" if chg_id else ""
     out_res: dict[str, Any] = {
         "registered": art_id, "change_id": chg_id, "logical_id": logical_id, "self_check": sc_rel,
         "accept_command": f".venv/bin/python scripts/stage_context_cli.py accept-artifact --project '{project}' --artifact-id '{art_id}'{chg_flag} --self-check-json '{sc_rel}'",
     }
-    if auto_accept or bool(inp.get("auto_accept")):
+    if confirmation:
+        if chg_id:
+            if rc.show_change(project)["active_change"]["status"] == "awaiting_review":
+                rc.record_review(project, change_id=chg_id, verdict="approved", report_ref=confirmation["approval_ref"])
+            rc.confirm_candidate(project, change_id=chg_id, approval_ref=confirmation["approval_ref"],
+                                 usage=confirmation["usage"])
+            rc.commit_change(project, change_id=chg_id)
+        else:
+            _adopt_manual_supplement(project, manifest, entry, pstate, confirmation)
+        out_res.update(accepted=True, user_accepted_deviations=result["accepted_deviations"], visual_quality_verified=False)
+        out_res.pop("accept_command")
+    elif auto_accept or bool(inp.get("auto_accept")):
         adopted = accept_artifact(argparse.Namespace(project=str(project), artifact_id=art_id, self_check_json=sc_rel, change_id=chg_id, preflight_json=None))
         out_res["accepted"] = adopted.get("ok", True)
     return out_res
@@ -654,6 +826,8 @@ def cmd_register_supplement(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ctx = _ctx(project)
     inp = _load_json(Path(args.input).resolve())
+    if args.accepted_deviation_json:
+        inp["accepted_deviation"] = _load_json(Path(args.accepted_deviation_json).resolve())
     res = _register_one_supplement(project, ctx, inp, auth_id_override=args.authorization_id, chg_id_override=args.change_id, auto_accept=args.auto_accept)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
@@ -664,6 +838,15 @@ def cmd_batch_register_supplements(args: argparse.Namespace) -> int:
     ctx = _ctx(project)
     raw = _load_json(Path(args.input).resolve())
     items = raw if isinstance(raw, list) else list(raw.get("items") or [])
+    if args.accepted_deviation_json:
+        decisions = _load_json(Path(args.accepted_deviation_json).resolve())
+        decisions = decisions if isinstance(decisions, list) else [decisions]
+        by_id = {decision["artifact_id"]: decision for decision in decisions}
+        if len(by_id) != len(decisions) or not by_id.keys() <= {item.get("artifact_id") for item in items}:
+            raise SystemExit("接受偏差批次须为每条决定指定唯一的本批 artifact_id")
+        for item in items:
+            if item.get("artifact_id") in by_id:
+                item["accepted_deviation"] = by_id[item["artifact_id"]]
     results = [
         _register_one_supplement(project, ctx, item, auth_id_override=args.authorization_id, auto_accept=args.auto_accept)
         for item in items
@@ -719,6 +902,7 @@ def main(argv: list[str] | None = None) -> int:
     p5.add_argument("--change-id", help="可选：绑定活动变更案编号（省略时自动检测或创建）")
     p5.add_argument("--authorization-id", help="可选：工作流授权 ID")
     p5.add_argument("--auto-accept", action="store_true", help="一键完成自查与 accept-artifact 正式采用")
+    p5.add_argument("--accepted-deviation-json", help="用户接受准确分镜图具体偏差及限定用途的决定文件")
     p5.set_defaults(func=cmd_register_supplement)
 
     p5b = sub.add_parser("batch-register-supplements", help="一键批量重绑/登记新旧补图并支持自动开变更单与正式采用")
@@ -726,6 +910,7 @@ def main(argv: list[str] | None = None) -> int:
     p5b.add_argument("--input", required=True, help="JSON 数组或 {'items': [...]}")
     p5b.add_argument("--authorization-id", help="可选：工作流授权 ID")
     p5b.add_argument("--auto-accept", action="store_true", help="一键完成全部条目的变更单、自查与 accept-artifact 正式采用")
+    p5b.add_argument("--accepted-deviation-json", help="本批各独立分镜图的用户决定，逐项指定 artifact_id")
     p5b.set_defaults(func=cmd_batch_register_supplements)
 
     args = ap.parse_args(argv)

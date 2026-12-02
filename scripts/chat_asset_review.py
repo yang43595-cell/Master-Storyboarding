@@ -138,6 +138,7 @@ def review_items(root, batch, requirements, kinds, original=None):
         original = read_json(inside(root, batch["receipt_path"]))
     items = []
     pending = []
+    product_sources = {}
     for row in batch["items"]:
         if row["status"] != "ready_for_review":
             pending.append(row)
@@ -159,6 +160,14 @@ def review_items(root, batch, requirements, kinds, original=None):
         if not req or req["image_decision"] not in ("需要制作", "复用现有素材"):
             pending.append({"target": row["target"], "issue": "当前有效需求已变化", "status": "pending"})
             continue
+        ast = req["asset_id"]
+        if req["category"] == "REAL_PRODUCT":
+            if ast not in product_sources:
+                product_sources[ast] = asset_refs.product_image_sources(root, req)
+            if not product_sources[ast]:
+                pending.append({"target": row["target"], "status": "pending",
+                                "issue": "真实产品缺该 AST 登记的锁定产品包或 01_原始资料实拍图"})
+                continue
         items.append(
             {
                 **row,
@@ -166,6 +175,8 @@ def review_items(root, batch, requirements, kinds, original=None):
                 "final_output_id": source.get("final_output_id"),
                 "candidate_revision": source.get("candidate_revision"),
                 "limitations": source.get("limitations"),
+                **({"accepted_deviation": source["accepted_deviation"]} if source.get("accepted_deviation") else {}),
+                **({"product_sources": product_sources[ast]} if ast in product_sources else {}),
                 "path": inside(root, row["path"]).relative_to(root).as_posix(),
                 "purpose": source["purpose"],
                 "view": source.get("view"),
@@ -208,12 +219,17 @@ def round_targets(root, targets_path=None):
 def approved_versions(images):
     return {f"{ast}@{o['output_id']}": {"sha256": o["sha256"], "purpose": o["purpose"],
             "candidate_id": o.get("source_candidate_id"), "candidate_revision": o.get("source_candidate_revision"),
-            "source_path": o.get("source_candidate"), "confirmation_ref": o["confirmation_ref"]}
+            "source_path": o.get("source_candidate"), "confirmation_ref": o["confirmation_ref"],
+            **{k: o[k] for k in ("limitations", "accepted_deviation") if k in o}}
             for ast, asset in images.items() for o in asset.get("outputs", []) if o.get("sha256")}
 
 
 def reviewed_purpose(item):
     return item["purpose"] + ("。已披露偏差：" + item["issue"] if item.get("issue") else "")
+
+
+def _reviewed_deviation(item):
+    return item.get("accepted_deviation") or item.get("issue", "")
 
 
 def rejected_targets(root, targets):
@@ -275,6 +291,8 @@ def show_round(root, contexts, narrative, targets_path=None, receipts=()):
                     and approved[t]["source_path"] == row["path"]
                     and isinstance(row.get("candidate_revision"), str) and row["candidate_revision"].strip()
                     and approved[t]["candidate_revision"] == row["candidate_revision"]
+                    and approved[t].get("limitations") == row.get("limitations")
+                    and approved[t].get("accepted_deviation", "") == _reviewed_deviation(row)
                     and approved[t]["candidate_id"] == row["candidate_id"]}
     for target, previous in approved.items():
         if target in ready and target not in same_version:
@@ -343,6 +361,10 @@ def collect_output(root, rel, staging, target, item, requirements, out, message,
         "复用现有素材",
     ):
         raise ValueError("当前资产需求不支持确认 " + target)
+    if req["category"] == "REAL_PRODUCT":
+        sources = asset_refs.product_image_sources(root, req)
+        if not sources or item.get("product_sources") not in (sources, None):
+            raise ValueError("真实产品来源缺失、换图或与本 AST 不符：" + target)
     if item.get("sources"):
         confirmed = asset_refs.confirmed_images(root, requests=[ast])
         current_sources = {(r["output_id"], r["sha256"], r["confirmation_ref"]) for r in confirmed.get(ast, {}).get("outputs", [])}
@@ -414,8 +436,9 @@ def collect_output(root, rel, staging, target, item, requirements, out, message,
             candidate_revision=item.get("candidate_revision"),
             purpose=item["purpose"],
             **({"sources": item["sources"]} if item.get("sources") else {}),
-            accepted_deviation=item.get("issue", ""),
+            accepted_deviation=_reviewed_deviation(item),
             limitations=item.get("limitations"),
+            **({"product_sources": sources} if req["category"] == "REAL_PRODUCT" else {}),
         ),
     )
 
@@ -439,13 +462,9 @@ def discard(root, message, narrative, entries):
     decisions, issues = asset_refs._output_decisions(root)
     if issues:
         raise ValueError(issues[0]["message"])
-    previous = decisions.get((ast, output), {})
     key = sha256_json(message)
-    retry = previous.get("decision_id") == key and previous.get("status") == "rejected"
     if path.exists() and artifacts.digest(path) != checksum:
         raise ValueError("待删除图片字节已变化，请核对实际文件")
-    if not path.is_file() and not retry:
-        raise ValueError("待删除图片已缺失或不是普通文件")
 
     active = current(entries, LOGICAL)
     manifest = artifacts.load_manifest(root)
@@ -454,10 +473,23 @@ def discard(root, message, narrative, entries):
         raise ValueError("当前资产清单失效，请先核对原确认")
     selected = (asset_refs.registered_output_snapshot(root, active, include_discarded=True) or {}) if active else {}
     package = read_json(inside(root, active["path_or_url"])) if active else {}
-    bound = [(asset["asset_id"], item["output_id"]) for asset in package.get("assets", [])
-             for item in asset.get("confirmed_outputs", []) if artifacts.project_path(root, item["path"]) == path]
+    bound = {(asset["asset_id"], item["output_id"]) for asset in package.get("assets", [])
+             for item, _ in asset_refs._asset_output_rows(root, asset)
+             if artifacts.project_path(root, item["path"]) == path}
     slot = (ast, output)
-    if set(bound) - {slot}:
+    legacy_slot = (ast, "legacy-main")
+    legacy_decision = decisions.get(legacy_slot, {})
+    if (legacy_slot in bound and slot not in bound
+            and ((selected.get(legacy_slot) or {}).get("source_output_id") == output
+                 or legacy_decision.get("decision_id") == key)):
+        slot = legacy_slot
+        output = slot[1]
+        target = "@".join(slot)
+    previous = decisions.get(slot, {})
+    retry = previous.get("decision_id") == key and previous.get("status") == "rejected"
+    if not path.is_file() and not retry:
+        raise ValueError("待删除图片已缺失或不是普通文件")
+    if bound - {slot}:
         raise ValueError("同一文件仍被其他已确认输出使用，请先核对共用范围")
     if not bound and not retry:
         # An unconfirmed candidate can share a slot with a valid older output.
@@ -512,8 +544,9 @@ def discard(root, message, narrative, entries):
     if request_path.is_file():
         request = read_json(request_path)
         targets = request.get("asset_review_targets", [])
-        if target in targets:
-            remaining = [item for item in targets if item != target]
+        removed = {target, message["target"]}
+        if removed.intersection(targets):
+            remaining = [item for item in targets if item not in removed]
             if remaining:
                 request["asset_review_targets"] = remaining
             else:
@@ -829,7 +862,8 @@ def confirm(root, keys, message, narrative, entries):
         if confirmed.keys() != rows.keys() or any(
             any(confirmed[t].get(k) != message[k] for k in ("at", "quote", "review_ref", "scope"))
             or confirmed[t]["image_sha256"] != item["sha256"]
-            or confirmed[t]["accepted_deviation"] != item.get("issue", "")
+            or confirmed[t].get("accepted_deviation", "") != _reviewed_deviation(item)
+            or confirmed[t].get("limitations") != item.get("limitations")
             or confirmed[t]["source_candidate"] != item["path"]
             or ("candidate_revision" in confirmed[t] and confirmed[t]["candidate_revision"] != item.get("candidate_revision"))
             or ("candidate_id" in confirmed[t] and confirmed[t]["candidate_id"] != item["candidate_id"])

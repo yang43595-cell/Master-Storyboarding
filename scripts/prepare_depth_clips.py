@@ -11,8 +11,10 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from .core.depth_reference_review import product_visible_frames, require_product_free_window
+    from .core.media_types import media_tool
 else:
     from core.depth_reference_review import product_visible_frames, require_product_free_window
+    from core.media_types import media_tool
 
 
 def checksum(path):
@@ -29,6 +31,7 @@ def export(project, plan, output, ffmpeg="ffmpeg", ffprobe="ffprobe", short_edge
     fps = Fraction(str(plan["fps"]))
     if not 0 < fps <= 240:
         raise ValueError("分段帧率无效")
+    ffprobe = media_tool(ffprobe)
     excluded = product_visible_frames(plan)
     segments = [row for row in plan["segments"] if row["mode"] == "depth"]
     if segment_ids is not None:

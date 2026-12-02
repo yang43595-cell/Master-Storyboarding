@@ -73,6 +73,26 @@ def test_relocated_repository_product_reference_uses_shared_path_resolution(tmp_
     assert validate_documents(project, directory)  # Mapping never substitutes absent bytes.
 
 
+def test_original_product_photo_must_be_declared_for_this_ast(tmp_path):
+    from PIL import Image
+
+    project, directory = project_document(tmp_path, "")
+    register_product(project, 'REAL_PRODUCT')
+    photos = project / '01_原始资料'
+    photos.mkdir(exist_ok=True)
+    for name in ('本产品.png', '其他产品.png'):
+        Image.new('RGB', (12, 12)).save(photos / name)
+    path = project / 'narrative.json'
+    story = json.loads(path.read_text())
+    story["asset_requirements"][0]["reference_paths"] = ["01_原始资料/本产品.png"]
+    path.write_text(json.dumps(story), encoding="utf-8")
+    document = directory / 'S01.md'
+    document.write_text('AST-BOWL 使用 `01_原始资料/本产品.png`。', encoding='utf-8')
+    assert validate_documents(project, directory) == []
+    document.write_text('AST-BOWL 使用 `01_原始资料/其他产品.png`。', encoding='utf-8')
+    assert any('该 AST' in issue for issue in validate_documents(project, directory))
+
+
 @pytest.mark.parametrize('asset_id', ['AST-BANQUET-HALL', 'AST-PRINCESS-2'])
 def test_asset_ids_in_exported_filenames_are_not_truncated(tmp_path, asset_id):
     project, directory = project_document(tmp_path, f'已选素材 [{asset_id}_master.png](./{asset_id}_master.png)')

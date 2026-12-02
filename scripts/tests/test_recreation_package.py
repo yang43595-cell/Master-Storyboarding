@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 from copy import deepcopy
 
 import pytest
@@ -6,11 +8,14 @@ import pytest
 from scripts import recreation_package as package
 from scripts import redframe_draft
 from scripts.core.artifacts import digest
+from scripts.core.depth_reference_review import DEPTH_REFERENCE_EXCLUSION
 from scripts.core.io import read_json, write_json
 from scripts.core.manifest_store import MANIFEST_PATH
+from scripts.core.media_types import media_tool
 from scripts.core.project_kickoff import REQUEST_PATH
 from scripts.core.recreation_segments import PLAN, PROMPTS, require_action_chain, require_recreation_body
-from scripts.core.redframe_recreation import recreation_groups
+from scripts.core.redframe_recreation import recreation_groups, write_recreation
+from scripts.core.revision_store import CONTROL_RELATIVE, CONTROL_SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -101,6 +106,115 @@ def test_partial_update_reuses_only_unchanged_segment_bases(project):
     assert run(project, 'put-prompt', '--input', project / 'one.json') == 0
     assert [r['id'] for r in read_json(project / PROMPTS)['segments']] == ['SEG-01', 'SEG-03']
     assert run(project, 'build-groups') == 2
+
+
+def test_previous_exit_invalidates_adjacent_written_segment(project):
+    pack(project)
+    plan = read_json(project / PLAN)
+    plan['segments'][0]['exit_state'] = '来客停在门外。'
+    write_json(project / PLAN, plan)
+    inputs = read_json(project / 'input.json')
+    write_json(project / 'one.json', inputs[0])
+    assert run(project, 'put-prompt', '--input', project / 'one.json') == 0
+    saved = read_json(project / PROMPTS)
+    assert [row['id'] for row in saved['segments']] == ['SEG-01', 'SEG-03']
+    assert saved['pending_segments'] == ['SEG-02']
+
+
+def test_sync_plan_keeps_only_unchanged_segments_across_adopted_narrative_versions(project, capsys):
+    narrative_path = project / 'narrative.json'
+    original = read_json(narrative_path)
+    original['story_paragraphs'][0]['text'] = '来客进门。\n来客（DLG-01）："来了。"\n主人（DLG-02）："坐吧。"'
+    original['story_paragraphs'].append(dict(paragraph_id='r', text='主人站定。'))
+    original['dialogues'][0].update(dialogue_id='DLG-01', speaker_id='guest')
+    original['dialogues'][1].update(dialogue_id='DLG-02', speaker_id='host')
+    write_json(narrative_path, original)
+    manifest = read_json(project / MANIFEST_PATH)
+    manifest['artifacts'][0]['checksum'] = digest(narrative_path)
+    write_json(project / MANIFEST_PATH, manifest)
+    plan = read_json(project / PLAN)
+    for index, seg in enumerate(plan['segments'][:2]):
+        seg['dialogue_ids'] = seg['causal_action_chain'][0]['dialogue_ids'] = [f'DLG-{index + 1:02d}']
+    plan['segments'][2]['paragraph_ids'] = ['r']
+    write_json(project / PLAN, plan)
+    path = pack(project)
+    original_group_hash = digest(path)
+    old_prompt = read_json(project / PROMPTS)['segments'][0]
+
+    revised = deepcopy(original)
+    revised['dialogues'][1].update(text='先等等。', speaker_id='guest')
+    revised['story_paragraphs'][0]['text'] = revised['story_paragraphs'][0]['text'].replace(
+        '主人（DLG-02）："坐吧。"', '来客（DLG-02）："先等等。"')
+    revised['story_paragraphs'][1]['text'] = '主人转身离开。'
+    write_json(project / 'narrative-R02.json', revised)
+    prior = manifest['artifacts'][0]
+    prior['status'] = 'superseded'
+    checksum = digest(project / 'narrative-R02.json')
+    manifest['artifacts'].append({**prior, 'status': 'current', 'artifact_id': 'n2', 'revision': 'R02',
+                                  'path_or_url': 'narrative-R02.json', 'checksum': checksum})
+    write_json(project / MANIFEST_PATH, manifest)
+    write_json(project / '00_项目管理/project_state.json', dict(current_artifacts=['n2'],
+               user_confirmations=[dict(scope='artifact', artifact_ids=['n2'])]))
+    capsys.readouterr()
+    assert run(project, 'sync-plan') == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['reused_prompt_segments'] == ['SEG-01']
+    assert result['pending_prompt_segments'] == ['SEG-02', 'SEG-03']
+    saved = read_json(project / PROMPTS)
+    assert saved['narrative_id'] == 'n2' and saved['narrative_sha256'] == checksum
+    preserved, = saved['segments']
+    assert preserved['prompt'] == old_prompt['prompt']
+    assert preserved['segment_sha256'] != old_prompt['segment_sha256']
+    assert saved['pending_segments'] == result['pending_prompt_segments']
+    assert saved['pending_previous_prompts']['SEG-02']['narrative_id'] == 'n1'
+    assert '坐吧。' in saved['pending_previous_prompts']['SEG-02']['prompt']
+    assert run(project, 'build-groups') == 2
+    assert digest(path) == original_group_hash
+
+
+def test_formal_assembly_and_writer_respect_active_change_scope(project, capsys):
+    path = pack(project)
+    old_hash = digest(path)
+    control = {'schema_version': CONTROL_SCHEMA_VERSION, 'history': [], 'active_change': {
+        'change_id': 'CH-01', 'status': 'awaiting_review', 'frozen_logical_ids': ['narrative.package']}}
+    write_json(project / CONTROL_RELATIVE, control)
+
+    assert run(project, 'build-groups') == 2
+    assert '冻结分支' in capsys.readouterr().err
+    assert digest(path) == old_hash
+    with pytest.raises(ValueError, match='冻结分支'):
+        write_recreation(project, path, host_browser=lambda: pytest.fail('应该在打开画布前拦截'))
+    control['active_change']['frozen_logical_ids'] = ['unrelated.package']
+    write_json(project / CONTROL_RELATIVE, control)
+    assert run(project, 'build-groups') == 0
+
+
+@pytest.mark.skipif(not all(shutil.which(media_tool(tool)) for tool in ('ffmpeg', 'ffprobe')), reason='需要 FFmpeg 工具链')
+def test_formal_assembly_probes_actual_depth_subclip(project, capsys):
+    clip = project / 'depth.mp4'
+
+    def video(frames):
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=s=24x24:r=30',
+                        '-frames:v', str(frames), '-c:v', 'libx264', str(clip)], check=True)
+
+    video(120)
+    plan = read_json(project / PLAN)
+    plan['references']['深度'] = dict(path=clip.name, sha256=digest(clip), role='depth',
+                                     source_start_frame=121, frame_count=120)
+    plan['segments'][2].update(mode='depth', motion='深度', reference_frames=[0, 120])
+    write_json(project / PLAN, plan)
+    prompts = read_json(project / 'input.json')
+    prompts[2]['prompt'] += '\n@深度 负责坐下动作。' + DEPTH_REFERENCE_EXCLUSION
+    write_json(project / 'input.json', prompts)
+    path = pack(project)
+    original = digest(path)
+    video(240)
+    assert run(project, 'sync-plan') == 0
+    assert run(project, 'put-prompt', '--input', project / 'input.json') == 0
+    assert run(project, 'build-groups') == 2
+    error = capsys.readouterr().err
+    assert '实际深度片为 240 帧' in error and 'prepare_depth_clips.py --segment-id SEG-03' in error
+    assert digest(path) == original
 
 
 def test_put_prompt_rejects_reversed_ids_and_duplicate_inputs_atomically(project):

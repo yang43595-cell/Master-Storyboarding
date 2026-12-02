@@ -9,6 +9,7 @@ import re
 
 ELLIPSIS = re.compile(r"时间(?:省略|略过)|(?:略过|跳过|省略).{0,12}(?:时间|静待|分钟|小时)|(?:等待|静待|静置|静敷|过了)约?\s*[\d一二三四五六七八九十半几两N]+\s*(?:分钟|小时)|[\d一二三四五六七八九十半几两]+(?:分钟|小时)后")
 MOTION = re.compile(r"动接动|动作匹配|匹配动作|连续.{0,5}(?:动势|动作)|动作延续|延续.{0,4}动作|借.{0,12}起幅|顺.{0,18}动作切|沿.{0,12}方向横接|顺.{0,10}笔触匹配|借.{0,12}动势顺切")
+EVENT_COMPLETE = re.compile(r"收束|收尾|完成|结束|落定|告一段落")
 PRODUCT_ACTION = re.compile(r"配料|掰管|挤料|搅拌|蘸取|刷涂|涂抹|薄涂")
 COST = {"time_ellipsis": 0, "state_change": 1, "reaction_landed": 2,
         "event_complete": 2, "axis_change": 2, "sentence_end": 11, "shot_boundary": 16,
@@ -57,6 +58,18 @@ def ellipsis_source(left, right):
     return None
 
 
+def event_complete_source(shot):
+    cut = shot.get("cut", {})
+    for container, field in ((cut, "cut.cut_hints"), (shot, "cut_hints")):
+        hints = container.get("cut_hints", [])
+        if "event_complete" in hints:
+            return shot, f"{field}.{hints.index('event_complete')}", "event_complete"
+    for field, text in (("cut.exit", cut.get("exit", "")), ("action", shot.get("action", ""))):
+        if EVENT_COMPLETE.search(text):
+            return shot, field, text
+    return None
+
+
 def classify_boundary(left, right, state_change=False):
     cut = left.get("cut", {})
     hints = [*cut.get("cut_hints", []), *left.get("cut_hints", [])]
@@ -83,7 +96,7 @@ def classify_boundary(left, right, state_change=False):
     landed = ending + " " + left.get("action", "")
     if re.search("收势|反应落定|无声.{0,5}落定", landed):
         return Boundary("reaction_landed")
-    if re.search("收束|收尾|完成|结束|落定|告一段落", landed):
+    if event_complete_source(left):
         return Boundary("event_complete")
     return Boundary("sentence_end" if lines else "shot_boundary")
 
@@ -195,11 +208,8 @@ def _duration_cost(seconds, target, product):
             + max(0, 6 - seconds) * 5)
 
 
-def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categories=None, target_duration=25.0, max_duration=30.0):
-    if not (isfinite(target_duration) and target_duration > 0 and 4 <= max_duration <= 30):
-        raise ValueError("分段软目标须为正数，有效上限须在 4–30 秒内")
-    shots = []
-    scene_ids = []
+def shot_visual_states(storyboard, supplements=()):
+    """Index mutually exclusive states by shot and source entity."""
     states = defaultdict(dict)
     conflicts = set()
 
@@ -208,9 +218,6 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categ
             conflicts.add(sid)
 
     for scene in storyboard.get("scenes", []):
-        scene_shots = scene.get("shots", [])
-        shots.extend(scene_shots)
-        scene_ids.extend([scene["scene_id"]] * len(scene_shots))
         for state in scene.get("scene_states", []):
             for sid in state["source_shot_ids"]:
                 bind_state(sid, ("scene", state["entity_id"]), state["state_id"])
@@ -221,6 +228,38 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categ
                 for sid in use.get("source_shot_ids", []):
                     for entity in use.get("entity_ids", []):
                         bind_state(sid, ("supplement", entity), use["state_id"])
+    return states, conflicts
+
+
+def conflicting_states(before, after):
+    return any(before[key] != after[key] for key in before.keys() & after.keys())
+
+
+def validate_segment_hard_cuts(shot_ids, shots, visual_states, conflicting_shots):
+    """Enforce the planner's mandatory boundaries in a hand-authored segment."""
+    active = {}
+    previous = None
+    for shot_id in shot_ids:
+        states = visual_states.get(shot_id, {})
+        if shot_id in conflicting_shots:
+            raise ValueError(f"{shot_id} 同镜存在互斥视觉状态")
+        if previous is not None:
+            boundary = classify_boundary(shots[previous], shots[shot_id], conflicting_states(active, states))
+            if boundary.mandatory:
+                raise ValueError(f"{previous}→{shot_id} 跨越 {boundary.reason} 硬切点，须分为独立生成段")
+        active.update(states)
+        previous = shot_id
+
+
+def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categories=None, target_duration=25.0, max_duration=30.0):
+    if not (isfinite(target_duration) and target_duration > 0 and 4 <= max_duration <= 30):
+        raise ValueError("分段软目标须为正数，有效上限须在 4–30 秒内")
+    shots, scene_ids = [], []
+    for scene in storyboard.get("scenes", []):
+        scene_shots = scene.get("shots", [])
+        shots.extend(scene_shots)
+        scene_ids.extend([scene["scene_id"]] * len(scene_shots))
+    states, conflicts = shot_visual_states(storyboard, supplements)
 
     durations = [shot_seconds(s) for s in shots]
     diagnostics = [{"shot_id": sid, "reason": "conflicting_visual_states"} for sid in sorted(conflicts)]
@@ -235,8 +274,7 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categ
     boundaries = []
     for i, (left, right) in enumerate(zip(shots, shots[1:])):
         before, after = shot_states[i:i + 2]
-        conflict = any(before[k] != after[k] for k in before.keys() & after.keys())
-        boundaries.append(classify_boundary(left, right, conflict))
+        boundaries.append(classify_boundary(left, right, conflicting_states(before, after)))
     boundaries.append(Boundary("event_complete"))
     same_space = [same_space_seam(left, right, scene_ids[i], scene_ids[i + 1], boundaries[i].mandatory,
                                  asset_categories=asset_categories)
@@ -257,8 +295,7 @@ def plan_segments(storyboard, *, supplements=(), product_catalog=(), asset_categ
         refs, active_states = set(), {}
         for i in range(start, n):
             seconds = round(seconds + durations[i], 9)
-            if seconds > max_duration or any(k in active_states and active_states[k] != v
-                                            for k, v in shot_states[i].items()):
+            if seconds > max_duration or conflicting_states(active_states, shot_states[i]):
                 break
             active_states.update(shot_states[i])
             refs.update(references[i])

@@ -16,11 +16,13 @@ if __package__:
     from .core import revision_control as rc
     from .core.agent_acceptance import acceptance_binding, accept_artifact, prepare_self_check_template
     from .core.artifacts import (
+        _read_confirmed_package_source,
         load_manifest,
         project_path,
         require_writable_package_path,
         upsert_package_candidate,
         validate_candidate_submission,
+        video_prompt_dependencies,
     )
     from .core.asset_refs import resolve_final_images
     from .core.boundary_rules import diagnose_scene_state_plan
@@ -28,7 +30,9 @@ if __package__:
     from .core.io import project_lock, write_json
     from .core.production_handoff import _asset_readiness, load_kickoff
     from .core.product_reference_pack import resolve_product_pack
-    from .core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
+    from .core.project_state import load_project_state
+    from .core.prompt_body import (dialogue_body_issues, narrative_speaker_names, source_review_segments,
+                                  submitted_body_issues, submitted_prompt_body)
     from .core.quality_rules import is_faceless_scene_supplement, scan_cross_segment_seam_issues
     from .core.quality_evidence import (
         director_shot_audio,
@@ -39,17 +43,22 @@ if __package__:
         validate_required_visuals,
         validate_shot_durations,
     )
-    from .core.segment_planner import classify_boundary, ellipsis_source, narrative_asset_categories, plan_segments, product_refs, shot_seconds as _shot_seconds
+    from .core.segment_planner import (classify_boundary, ellipsis_source, event_complete_source, narrative_asset_categories, plan_segments,
+                                       product_refs, shot_seconds as _shot_seconds, shot_visual_states,
+                                       validate_segment_hard_cuts)
     from .core.stage_guidance import build_stage_guidance
+    from .core.visual_handoff import require_handoff_visual_inputs
 else:
     from core import revision_control as rc
     from core.agent_acceptance import acceptance_binding, accept_artifact, prepare_self_check_template
     from core.artifacts import (
+        _read_confirmed_package_source,
         load_manifest,
         project_path,
         require_writable_package_path,
         upsert_package_candidate,
         validate_candidate_submission,
+        video_prompt_dependencies,
     )
     from core.asset_refs import resolve_final_images
     from core.boundary_rules import diagnose_scene_state_plan
@@ -57,7 +66,9 @@ else:
     from core.io import project_lock, write_json
     from core.production_handoff import _asset_readiness, load_kickoff
     from core.product_reference_pack import resolve_product_pack
-    from core.prompt_body import dialogue_body_issues, submitted_body_issues, submitted_prompt_body
+    from core.project_state import load_project_state
+    from core.prompt_body import (dialogue_body_issues, narrative_speaker_names, source_review_segments,
+                                 submitted_body_issues, submitted_prompt_body)
     from core.quality_rules import is_faceless_scene_supplement, scan_cross_segment_seam_issues
     from core.quality_evidence import (
         director_shot_audio,
@@ -68,8 +79,11 @@ else:
         validate_required_visuals,
         validate_shot_durations,
     )
-    from core.segment_planner import classify_boundary, ellipsis_source, narrative_asset_categories, plan_segments, product_refs, shot_seconds as _shot_seconds
+    from core.segment_planner import (classify_boundary, ellipsis_source, event_complete_source, narrative_asset_categories, plan_segments,
+                                      product_refs, shot_seconds as _shot_seconds, shot_visual_states,
+                                      validate_segment_hard_cuts)
     from core.stage_guidance import build_stage_guidance
+    from core.visual_handoff import require_handoff_visual_inputs
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -91,6 +105,12 @@ def _current_entry(manifest: dict[str, Any], logical_id: str) -> dict[str, Any] 
     return hits[0] if len(hits) == 1 else None
 
 
+def _shot_index(storyboard):
+    scenes = {shot["shot_id"]: scene for scene in storyboard.get("scenes", []) for shot in scene.get("shots", [])}
+    shots = [shot for scene in storyboard.get("scenes", []) for shot in scene.get("shots", [])]
+    return {"shots_ordered": shots, "shot_by_id": {shot["shot_id"]: shot for shot in shots}, "shot_scene": scenes}
+
+
 def _context(project: Path) -> dict[str, Any]:
     manifest = load_manifest(project)
     kickoff = load_kickoff(project)
@@ -108,17 +128,12 @@ def _context(project: Path) -> dict[str, Any]:
             lid = str(entry.get("logical_id") or entry.get("id") or aid)
             supplements[aid] = entry
             supplements[lid] = entry
+    kickoff = kickoff or {}
     product_pack = resolve_product_pack(kickoff["product"]) if isinstance(kickoff.get("product"), dict) else None
     real_product_asset_id = next(
         (str(a["asset_id"]) for a in narrative.get("asset_requirements", []) if isinstance(a, dict) and a.get("category") == "REAL_PRODUCT"),
         "AST-PR-01",
     )
-    shots_ordered: list[dict[str, Any]] = []
-    shot_scene: dict[str, dict[str, Any]] = {}
-    for scene in storyboard.get("scenes", []):
-        for shot in scene.get("shots", []):
-            shots_ordered.append(shot)
-            shot_scene[shot["shot_id"]] = scene
     return {
         "project": project,
         "manifest": manifest,
@@ -130,9 +145,7 @@ def _context(project: Path) -> dict[str, Any]:
         "supplements": supplements,
         "product_pack": product_pack,
         "real_product_asset_id": real_product_asset_id,
-        "shots_ordered": shots_ordered,
-        "shot_by_id": {s["shot_id"]: s for s in shots_ordered},
-        "shot_scene": shot_scene,
+        **_shot_index(storyboard),
     }
 
 
@@ -297,27 +310,60 @@ def _resolve_materials(ctx: dict[str, Any], specs: list[dict[str, Any]], source_
             if item.get("state_id"):
                 base_entry["state_id"] = str(item["state_id"])
             materials.append(base_entry)
+        if "physical_scope" in item:
+            materials[-1]["physical_scope"] = deepcopy(item["physical_scope"])
     return materials, ext_roots
 
 
-def _refresh_scope_and_continuity(ctx: dict[str, Any], pkg: dict[str, Any]) -> None:
+def _refresh_scope_and_continuity(ctx: dict[str, Any], pkg: dict[str, Any], *, selected_shots=None) -> None:
     segs = pkg.get("generation_segments", [])
     shot_by_id = ctx["shot_by_id"]
     shot_scene = ctx["shot_scene"]
     all_shot_ids = [s["shot_id"] for s in ctx["shots_ordered"]]
+    shot_order = {shot: index for index, shot in enumerate(all_shot_ids)}
     successors = dict(zip(all_shot_ids, all_shot_ids[1:]))
+    existing_scope = pkg.get("scope") or {}
+    if selected_shots is None and existing_scope.get("type") == "selected_ranges":
+        retained = [shot for span in existing_scope.get("independent_ranges", []) for shot in span.get("shot_ids", [])]
+        if retained == [shot for row in segs for shot in source_shot_ids(row)]:
+            selected_shots = retained
+    if selected_shots is not None:
+        written = [shot for row in segs for shot in source_shot_ids(row)]
+        if (not selected_shots or len(set(selected_shots)) != len(selected_shots)
+                or any(shot not in shot_order for shot in selected_shots)
+                or written != sorted(selected_shots, key=shot_order.__getitem__)):
+            raise ValueError("--selected-shots 须准确列出已写的全部镜号，每个镜号只能使用一次")
+    ranges = []
     covered: list[str] = []
     edit_cursor = 0.0
+    source_cursor = 0
+    authored_seconds = 0.0
     for idx, seg in enumerate(segs):
-        s_ids = list(seg.get("source_shots") or [])
+        s_ids = source_shot_ids(seg)
+        if selected_shots is not None:
+            first, last = shot_order[s_ids[0]], shot_order[s_ids[-1]]
+            if s_ids != all_shot_ids[first:last + 1]:
+                raise ValueError(f"{seg['segment_id']} 的生成段内存在未覆盖的导演镜号")
+            if idx == 0 or first > source_cursor:
+                gap_seconds = [_shot_seconds(shot_by_id[sid]) for sid in all_shot_ids[source_cursor:first]]
+                if any(not math.isfinite(value) or value <= 0 for value in gap_seconds):
+                    raise ValueError("未制作范围缺准确导演镜头时长，不能计算剪辑空档")
+                edit_cursor = round(edit_cursor + sum(gap_seconds), 9)
+                ranges.append({"segment_ids": [], "shot_ids": [], "edit_range_seconds": [edit_cursor, edit_cursor]})
+            source_cursor = last + 1
         covered.extend(s_ids)
         dur = float(seg.get("target_edit_duration_seconds") or seg.get("duration_seconds") or 0)
-        seg["edit_in_seconds"] = round(edit_cursor, 2)
-        edit_cursor += dur
-        seg["edit_out_seconds"] = round(edit_cursor, 2)
+        seg["edit_in_seconds"] = edit_cursor
+        edit_cursor = round(edit_cursor + dur, 9)
+        seg["edit_out_seconds"] = edit_cursor
+        authored_seconds += dur
+        if selected_shots is not None:
+            ranges[-1]["segment_ids"].append(seg["segment_id"])
+            ranges[-1]["shot_ids"].extend(s_ids)
+            ranges[-1]["edit_range_seconds"][1] = edit_cursor
         if idx > 0 and s_ids:
             prev = segs[idx - 1]
-            prev_shots = list(prev.get("source_shots") or [])
+            prev_shots = source_shot_ids(prev)
             if prev_shots and successors.get(prev_shots[-1]) == s_ids[0]:
                 prev_tail = prev_shots[-1]
                 curr_head = s_ids[0]
@@ -342,43 +388,25 @@ def _refresh_scope_and_continuity(ctx: dict[str, Any], pkg: dict[str, Any]) -> N
                         "previous_source": {"shot_id": prev_tail, "field": prev_field, "quote": prev_exit},
                         "current_source": {"shot_id": curr_head, "field": "action", "quote": curr_act},
                     }
-                elif prev_sc == curr_sc:
-                    if not isinstance(seg.get("same_scene_split"), dict):
-                        source, field, quote = ellipsis_source(left, right) or (left, prev_field, prev_exit)
-                        seg["same_scene_split"] = {
-                            "from_segment_id": prev["segment_id"],
-                            "reason": "time_ellipsis" if boundary.reason == "time_ellipsis" else "event_complete",
-                            "evidence": quote,
-                            "source_boundary": {"shot_id": source["shot_id"], "field": field, "quote": quote},
-                        }
-                    if not isinstance(seg.get("physical_continuity"), dict):
-                        seg["physical_continuity"] = {
-                            "from_segment_id": prev["segment_id"],
-                            "permitted_change": f"沿用 {prev_sc} 同场空间承接后续动作",
-                            "props": {
-                                "status": "no_visual_needed",
-                                "previous_state": prev_exit or "前段尾帧状态",
-                                "current_state": curr_act or "本段起幅状态",
-                                "basis": "同场既有锚点与产品参考已锁定外观，无需额外切点桥图",
-                            },
-                        }
-    unwritten = [sid for sid in all_shot_ids if sid not in set(covered)]
-    if not unwritten and covered == all_shot_ids:
-        pkg["scope"] = {
-            "type": "full_local_authored",
-            "authored_segment_count": len(segs),
-            "authored_shot_count": len(covered),
-            "scope_seconds": round(edit_cursor, 2),
-            "unwritten_shot_ids": [],
-        }
-    else:
-        pkg["scope"] = {
-            "type": "partial_in_progress",
-            "authored_segment_count": len(segs),
-            "authored_shot_count": len(covered),
-            "scope_seconds": round(edit_cursor, 2),
-            "unwritten_shot_ids": unwritten,
-        }
+                elif prev_sc == curr_sc and not isinstance(seg.get("same_scene_split"), dict):
+                    evidence = event_complete_source(left) if boundary.reason == "event_complete" else ellipsis_source(left, right)
+                    if evidence:
+                        source, field, quote = evidence
+                        seg["same_scene_split"] = {"from_segment_id": prev["segment_id"], "reason": boundary.reason,
+                                                   "evidence": quote, "source_boundary": {
+                                                       "shot_id": source["shot_id"], "field": field, "quote": quote}}
+    covered_set = set(covered)
+    unwritten = [sid for sid in all_shot_ids if sid not in covered_set]
+    pkg["scope"] = {
+        "type": ("selected_ranges" if selected_shots is not None else
+                 "full_local_authored" if covered == all_shot_ids else "partial_in_progress"),
+        "authored_segment_count": len(segs),
+        "authored_shot_count": len(covered),
+        "scope_seconds": round(authored_seconds, 9),
+        "unwritten_shot_ids": [] if selected_shots is not None else unwritten,
+    }
+    if selected_shots is not None:
+        pkg["scope"].update(independent_ranges=ranges, omitted_shot_ids=unwritten)
 
 
 def _sync_reconciliation(project: Path, manifest: dict[str, Any], pkg: dict[str, Any], reason: str | None = None) -> None:
@@ -648,7 +676,8 @@ def _available_supplements(ctx, shot_ids):
 
 
 def cmd_segment_source(args: argparse.Namespace) -> int:
-    ctx = _context(Path(args.project).resolve())
+    project = Path(args.project).resolve()
+    ctx = _context(project)
     shot_ids = [s.strip() for s in args.shots.split(",") if s.strip()]
     shots = [ctx["shot_by_id"][sid] for sid in shot_ids if sid in ctx["shot_by_id"]]
     missing = [sid for sid in shot_ids if sid not in ctx["shot_by_id"]]
@@ -656,6 +685,14 @@ def cmd_segment_source(args: argparse.Namespace) -> int:
         raise SystemExit(f"导演包中不存在镜头：{missing}")
     suggested_dur = round(sum(_shot_seconds(s, 0.0) for s in shots), 9)
     pacing = scan_segment_pacing_issues(shots, suggested_dur if suggested_dur > 0 else 1.0)
+    visual_readiness = {}
+    for shot_id in shot_ids:
+        try:
+            require_handoff_visual_inputs(project, ctx["storyboard"], ctx["dir_entry"], [shot_id],
+                                          manifest=ctx["manifest"])
+            visual_readiness[shot_id] = {"ready": True, "blockers": []}
+        except ValueError as exc:
+            visual_readiness[shot_id] = {"ready": False, "blockers": [str(exc)]}
     print(json.dumps({
         "shot_ids": shot_ids,
         "suggested_duration_seconds": suggested_dur,
@@ -664,6 +701,7 @@ def cmd_segment_source(args: argparse.Namespace) -> int:
         "pacing_note": "若有对标视频，本段生成时长须比对标对应区间留长 15%–25%（抵消原片后期加速）；不得压缩时长塞入高密台词。",
         "available_supplements": _available_supplements(ctx, shot_ids),
         "asset_profiles": _build_asset_profiles(ctx, shot_ids),
+        "visual_readiness": visual_readiness,
         "shots": shots,
     }, ensure_ascii=False, indent=2))
     return 0
@@ -769,6 +807,8 @@ def _init(project, out_path, args):
                 else:
                     specs.append({"ref": f"{m['asset_id']}@{m['output_id']}", "role": m["role"], "source_shot_ids": m.get("source_shot_ids"),
                                   "requires_face_certification": m.get("requires_face_certification", True)})
+                if "physical_scope" in m:
+                    specs[-1]["physical_scope"] = m["physical_scope"]
             mats, ext = _resolve_materials(ctx, specs, s_shots)
             roots |= ext
             old_seg["materials"] = mats
@@ -776,6 +816,9 @@ def _init(project, out_path, args):
             cloned_segs.append(old_seg)
         pkg["input_roots"] = sorted(roots)
         pkg["generation_segments"] = cloned_segs
+        for key in ("audio_policy", "voice_reference_manifest_path", "scope"):
+            if key in base:
+                pkg[key] = base[key]
     _refresh_scope_and_continuity(ctx, pkg)
     _sync_reconciliation(project, ctx["manifest"], pkg)
     _save_json(out_path, pkg)
@@ -805,6 +848,11 @@ def _put_segment(project: Path, args: argparse.Namespace) -> int:
     for sid in source_shots:
         if sid not in ctx["shot_by_id"]:
             raise SystemExit(f"未知镜头 ID：{sid}")
+    try:
+        states, conflicts = shot_visual_states(ctx["storyboard"], ctx.get("supplements", {}).values())
+        validate_segment_hard_cuts(source_shots, ctx["shot_by_id"], states, conflicts)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     edit_seconds = float(seg_in["duration_seconds"])
     # The canvas takes whole seconds. Keep the source edit and put any padding on the tail.
     duration = math.ceil(edit_seconds)
@@ -845,7 +893,8 @@ def _put_segment(project: Path, args: argparse.Namespace) -> int:
     )
     if pacing["blocking_errors"]:
         raise SystemExit("分段语速超出自然上限，已拦截：" + "；".join(pacing["blocking_errors"]))
-    body_errs.extend(dialogue_body_issues(prompt, source_audio, source_shots))
+    body_errs.extend(dialogue_body_issues(prompt, source_audio, source_shots,
+                                         speaker_names=narrative_speaker_names(ctx.get("narrative") or {})))
     if body_errs:
         raise SystemExit("提示词正文未过门禁：" + "；".join(body_errs))
     canvas = ctx["kickoff"].get("canvas") or {}
@@ -867,9 +916,10 @@ def _put_segment(project: Path, args: argparse.Namespace) -> int:
         "materials": materials,
         "prompt": prompt,
     }
-    for opt_k in ("cross_scene_continuity", "same_scene_split", "physical_continuity"):
-        if isinstance(seg_in.get(opt_k), dict):
-            built[opt_k] = seg_in[opt_k]
+    for key in ("continuity", "cross_scene_continuity", "same_scene_split", "physical_continuity",
+                "departed_character_ids", "prompt_state_control", "speaking_characters"):
+        if key in seg_in:
+            built[key] = deepcopy(seg_in[key])
     seg_errs: list[str] = []
     try:
         validate_shot_durations(built, built["parameters"])
@@ -1021,15 +1071,20 @@ def cmd_status(args: argparse.Namespace) -> int:
             )
         )
     try:
+        manifest = load_manifest(project)
+        entry = next((row for row in manifest["artifacts"] if row.get("logical_id") == "video.prompt"
+                      and project_path(project, row.get("path_or_url", "")) == pkg_path.resolve()), None)
         validate_candidate_submission(
             project,
-            {
+            entry or {
                 "artifact_id": f"VID-{pkg.get('revision', 'R01')}",
                 "logical_id": "video.prompt",
                 "type": "video.prompt",
                 "revision": str(pkg.get("revision", "R01")),
                 "path_or_url": args.package,
             },
+            manifest,
+            check_registered_dependencies=entry is not None,
         )
     except Exception as exc:
         errs.append(str(exc))
@@ -1063,8 +1118,36 @@ def _register(project, args):
                      or row.get('user_approved') or 'agent_acceptance' in row)):
             raise ValueError(f"候选路径已绑定 {row['artifact_id']}，请使用原候选或另存返修文件")
     pkg = _load_json(pkg_path)
-    if pkg.get("scope", {}).get("type") != "full_local_authored":
+    old_pkg = deepcopy(pkg)
+    director = _current_entry(manifest, "storyboard.package")
+    if not director:
+        raise ValueError("视频稿登记须有唯一当前导演包")
+    state = load_project_state(project)
+    storyboard, _ = _read_confirmed_package_source(
+        project, manifest, state, pkg.get("source_storyboard"), "storyboard.package")
+    selected_shots = getattr(args, "selected_shots", None)
+    if selected_shots is not None:
+        _refresh_scope_and_continuity(_shot_index(storyboard), pkg,
+                                      selected_shots=[shot.strip() for shot in selected_shots.split(",") if shot.strip()])
+    scope = pkg.get("scope") or {}
+    selected = scope.get("type") == "selected_ranges"
+    if scope.get("type") != "full_local_authored" and not selected:
         raise SystemExit(f"尚未写完全片镜头，剩余：{pkg.get('scope', {}).get('unwritten_shot_ids')}")
+    segments = source_review_segments(pkg)
+    if selected:
+        if scope.get("unwritten_shot_ids") or not scope.get("independent_ranges") or pkg.get("production_blocked"):
+            raise ValueError("视频稿所选范围仍有阻塞或未写镜号")
+        if any(row.get("production_blocked") is True or row.get("submit_ready") is False or row.get("blockers")
+               for row in segments):
+            raise ValueError("所选范围中有未就绪的视频段")
+        require_handoff_visual_inputs(project, storyboard, director,
+                                      list(dict.fromkeys(shot for row in segments for shot in source_shot_ids(row))),
+                                      rows=segments, manifest=manifest, state=state)
+    depends_on, snapshots = video_prompt_dependencies(project, pkg, segments, storyboard, manifest, state)
+    if snapshots:
+        pkg["source_voice_references"] = snapshots
+    else:
+        pkg.pop("source_voice_references", None)
     active = rc.show_change(project).get("active_change")
     chg_id = getattr(args, "change_id", None) or (
         active["change_id"] if active and any(t.get("logical_id") == "video.prompt" for t in active["targets"])
@@ -1073,17 +1156,16 @@ def _register(project, args):
     existing = next((row for row in manifest["artifacts"] if row["artifact_id"] == args.artifact_id), None)
     reason = getattr(args, "reconcile_reason", None)
     if not (chg_id and existing and existing.get("checksum") == _sha256(pkg_path) and not reason):
-        previous = pkg.get("segment_reconciliation")
         _sync_reconciliation(project, manifest, pkg, reason)
-        if previous != pkg.get("segment_reconciliation"):
-            _save_json(pkg_path, pkg)
+    if old_pkg != pkg:
+        _save_json(pkg_path, pkg)
     checksum = _sha256(pkg_path)
     result = {"registered": args.artifact_id, "sha256": checksum, "seam_warnings": _package_seam_warnings(project, pkg)}
     if chg_id:
         rc.record_candidate(
             project, change_id=chg_id, artifact_id=args.artifact_id, logical_id="video.prompt",
             artifact_type="video.prompt", candidate_path=rel, revision=str(pkg["revision"]),
-            depends_on=["storyboard.package"],
+            depends_on=depends_on,
         )
         print(json.dumps({**result, "change_id": chg_id, "status": "candidate"}, ensure_ascii=False, indent=2))
         return 0
@@ -1093,7 +1175,7 @@ def _register(project, args):
         "type": "video.prompt",
         "path_or_url": rel,
         "revision": str(pkg["revision"]),
-        "depends_on": ["storyboard.package"],
+        "depends_on": depends_on,
         "checksum": checksum,
         "user_approved": False,
     })
@@ -1211,13 +1293,14 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--package", required=True)
     p_st.set_defaults(func=cmd_status)
 
-    p_reg = sub.add_parser("register", help="登记全片候选，同一未审 ID 可续办修订",
+    p_reg = sub.add_parser("register", help="登记全片或已选镜号候选，同一未审 ID 可续办修订",
                            description="已有采用版时先 stage_context_cli.py open-change，再 register --change-id。已单独登记的同路径、同字节普通候选沿用原 ID。")
     p_reg.add_argument("--project", required=True)
     p_reg.add_argument("--package", required=True)
     p_reg.add_argument("--artifact-id", required=True)
     p_reg.add_argument("--change-id", help="可选：绑定活动变更案编号（省略时自动检测）")
     p_reg.add_argument("--reconcile-reason", help="可选：生成段返修对账理由")
+    p_reg.add_argument("--selected-shots", help="逗号分隔的已写镜号，登记这些就绪范围")
     p_reg.set_defaults(func=cmd_register)
 
     p_sc = sub.add_parser("self-check-template", help="生成绑定好指纹的自查表骨架（支持 --observation 与 --auto-accept）")

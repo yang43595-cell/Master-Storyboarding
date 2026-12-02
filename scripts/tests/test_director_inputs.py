@@ -8,6 +8,7 @@ from scripts import return_director_segment as cli
 from scripts.core import director_inputs as di
 from scripts.core.artifacts import digest
 from scripts.core.io import read_json, sha256_json, write_json
+from scripts.core.project_kickoff import REQUEST_PATH
 from scripts.core.recreation_segments import segment_steps
 
 
@@ -159,3 +160,32 @@ def test_packaging_only_director_return_rejects_stale_appearance(tmp_path, monke
     with pytest.raises(ValueError, match="参考"):
         cli.submit(root, result)
     assert (root / di.PLAN).read_bytes() == saved
+
+
+def test_no_product_director_returns_text_over_original_product_window(tmp_path, monkeypatch):
+    story = dict(story_paragraphs=[dict(paragraph_id='P', text='她将桌面收好。')],
+                 dialogues=[], asset_requirements=[])
+    write_json(tmp_path / 'story.json', story)
+    entry = dict(artifact_id='N1', revision='R01', path_or_url='story.json', checksum=digest(tmp_path / 'story.json'))
+    write_json(tmp_path / REQUEST_PATH, {'kickoff': dict(decision_ref='fixture', product={'mode': 'none'},
+               creation={'workflow': 'depth-guided-recreation'})})
+    movie = tmp_path / 'source.mp4'
+    movie.write_bytes(b'old product demo')
+    old_ref = dict(path=movie.name, sha256=digest(movie), role='depth', source_start_frame=0, frame_count=25)
+    row = dict(id='S', mode='rewrite', motion='原动作', reference_frames=[0, 25], appearance=[], frames=[0, 25],
+               paragraph_ids=['P'], dialogue_ids=[], change='去掉原商品和操作', requires_new_motion=True)
+    write_json(tmp_path / di.PLAN, dict(narrative_id='N1', narrative_sha256=entry['checksum'], fps=25,
+               first_frame=0, end_frame=25, segments=[row], references={'原动作': old_ref}, product_visible_frames=[[0, 25]]))
+    di.dispatch(tmp_path, entry, ['S'])
+    job = read_json(di.job_path(tmp_path, 'S'))
+    monkeypatch.setattr(cli.handoff, '_package', lambda *args: (entry, story))
+    monkeypatch.setattr(cli.handoff, 'require_production_handoff', lambda *args, **kwargs: None)
+    result = dict(segment_id='S', job_sha256=job['job_sha256'], mode='text', motion=None, reference_frames=[],
+                  appearance=[], decision='整理桌面后转身', entry_state='人站在桌前', exit_state='人面向门口',
+                  reference_use='只用文字交代动作，无商品外观和操作视频')
+    with pytest.raises(ValueError, match='不带动作'):
+        cli.submit(tmp_path, {**result, 'technique_refs': ['原动作']})
+    cli.submit(tmp_path, result)
+    saved = read_json(tmp_path / di.PLAN)['segments'][0]
+    assert saved['director_return'] and saved['motion'] is None and saved['mode'] == 'text'
+    assert segment_steps(tmp_path, story, entry)[0]['status'] == 'ready'

@@ -170,7 +170,7 @@ def test_status_reports_package_seams(tmp_path, monkeypatch, capsys):
     (tmp_path / "director.json").write_text(json.dumps(scene([shot(1), shot(2)])))
     pkg = {"source_storyboard": {"path": "director.json"}, "generation_segments": pair()}
     (tmp_path / "video.json").write_text(json.dumps(pkg))
-    monkeypatch.setattr(cli, "validate_candidate_submission", lambda *args: None)
+    monkeypatch.setattr(cli, "validate_candidate_submission", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "load_kickoff", lambda project: {})
     assert cli.cmd_status(argparse.Namespace(project=tmp_path, package="video.json")) == 0
     assert "Jump Cut" in json.loads(capsys.readouterr().out)["seam_warnings"][0]
@@ -256,6 +256,8 @@ def office_project(root):
         row["camera"]["framing"] = "中景" if i < 4 else "特写"
         if i:
             row.update(source_dialogue_ids=[], audio={"dialogue": [], "sfx": []}, action="同事抬眼，主角仍坐在桌边。")
+        if i == 3:
+            row["cut"]["cut_hints"] = ["event_complete"]
         scene["shots"].append(row)
 
     entries = [nar]
@@ -353,12 +355,102 @@ def test_office_supplement_full_workflow(tmp_path, capsys):
         data = {"segment_id": segment["segment_id"], "source_shots": segment["shot_ids"],
                 "duration_seconds": src["suggested_duration_seconds"], "prompt": prompt,
                 "materials": [{"ref": assets[0]}, {"ref": assets[1]}, {"ref": "SUP-01"}]}
+        if segment == right:
+            data["physical_continuity"] = {
+                "from_segment_id": left["segment_id"], "permitted_change": "同事由中景切入特写",
+                "props": {"status": "no_visual_needed", "previous_state": "物品留在桌面",
+                          "current_state": "物品仍在桌面", "basis": "两镜同一张桌，桌上的物品位置不变"},
+            }
         write_json(tmp_path / "segment.json", data)
         run(cli, "put-segment", "--package", package, "--input", str(tmp_path / "segment.json"))
     status = run(cli, "status", "--package", package)
     assert status["validation_ok"] and not status["seam_warnings"]
     assert run(visual, "outline")["recommended_seam_supplements"] == []
     assert all(s["materials"][-1]["requires_face_certification"] for s in read_json(tmp_path / package)["generation_segments"])
+
+
+def test_selected_video_registers_and_adopts_ready_ranges_with_exact_voice(tmp_path, capsys):
+    from scripts import visual_stage_cli as visual
+    from scripts.core import artifacts
+    from scripts.core.io import read_json, write_json
+    from scripts.core.manifest_store import voice_reference_manifest_path
+    from scripts.core.project_state import load_project_state, write_project_state
+
+    _, shots = office_project(tmp_path)
+    project = ["--project", str(tmp_path)]
+    selected = [shots[0], shots[2]]
+    checks = tmp_path / "checks.json"
+    write_json(checks, [{"request_id": f"VS-0{i}", "source_shot_ids": [shot],
+                         "decision": "no_supplement", "observation": "合成测试，当前镜已有足够参考。"}
+                        for i, shot in enumerate(selected, 1)])
+    assert visual.main(["batch-save-checks", *project, "--input", str(checks)]) == 0
+    capsys.readouterr()
+    assert cli.main(["segment-source", *project, "--shots", ",".join(shots[:3])]) == 0
+    readiness = json.loads(capsys.readouterr().out)["visual_readiness"]
+    assert [readiness[shot]["ready"] for shot in shots[:3]] == [True, False, True]
+    assert shots[1] in readiness[shots[1]]["blockers"][0]
+
+    wave = tmp_path / "voice.wav"
+    wave.write_bytes(b"synthetic approved voice snapshot bytes")
+    write_json(voice_reference_manifest_path(tmp_path), {"assignments": [{
+        "character_id": "CHR-A", "status": "current", "confirmed_by_user": True, "approval_ref": "fixture",
+        "authorization": {"status": "authorized"}, "snapshot_path": wave.name, "sha256": artifacts.digest(wave),
+    }]})
+    manifest = artifacts.load_manifest(tmp_path)
+    manifest["artifacts"].append({"artifact_id": "ART-VOICE-CHR-A", "logical_id": "voice.character.CHR-A",
+        "type": "voice_reference", "status": "current", "revision": "", "path_or_url": wave.name,
+        "user_approved": True, "confirmation_ref": "fixture", "depends_on": []})
+    artifacts.save_manifest(tmp_path, manifest)
+    state = load_project_state(tmp_path)
+    state["current_artifacts"].append("ART-VOICE-CHR-A")
+    write_project_state(tmp_path, state)
+
+    package = tmp_path / "video.json"
+    source = {"artifact_id": "DIR-R01", "revision": "R01", "path": "03_导演/R01.json"}
+    candidate = {"schema_version": "2.0", "revision": "R01", "source_storyboard": source,
+                 "scope": {"type": "partial_in_progress"}, "audio_policy": "voice_reference",
+                 "generation_segments": []}
+    write_json(package, candidate)
+    input_path = tmp_path / "segment.json"
+    for i, shot in enumerate(selected):
+        write_json(input_path, {"segment_id": f"SEG-0{i + 1}", "source_shots": [shot],
+                                "duration_seconds": 6.125 if i == 0 else 5,
+                                "prompt": "主角说：“不。”" if i == 0 else "同事抬眼。"})
+        assert cli.main(["put-segment", *project, "--package", package.name, "--input", str(input_path)]) == 0
+    register = ["register", *project, "--package", package.name, "--artifact-id", "VID-R01",
+                "--selected-shots", ",".join(selected)]
+    before = package.read_bytes()
+    middle_check = tmp_path / "05_分镜/VS-02_视觉补充请求.json"
+    original_check = middle_check.read_bytes()
+    middle_check.unlink()
+    with pytest.raises(ValueError, match=shots[2]):
+        cli.main(register)
+    assert package.read_bytes() == before
+    middle_check.write_bytes(original_check)
+    assert cli.main(register) == 0
+    pkg = read_json(package)
+    assert pkg["scope"]["type"] == "selected_ranges"
+    assert shots[1] in pkg["scope"]["omitted_shot_ids"]
+    assert [span["edit_range_seconds"] for span in pkg["scope"]["independent_ranges"]] == [[0, 6.125], [12.125, 17.125]]
+    first = pkg["generation_segments"][0]
+    assert first["duration_seconds"] == 7
+    assert first["edit_out_seconds"] == first["target_edit_duration_seconds"] == 6.125
+    snapshot, = pkg["source_voice_references"]
+    assert snapshot["sha256"] == artifacts.digest(wave)
+    entry = next(row for row in artifacts.load_manifest(tmp_path)["artifacts"] if row["artifact_id"] == "VID-R01")
+    assert entry["depends_on"] == ["storyboard.package", "visual.asset.manifest", "voice.character.CHR-A"]
+    assert cli.main(["status", *project, "--package", package.name]) == 0
+
+    middle_check.unlink()
+    with pytest.raises(ValueError, match=shots[2]):
+        artifacts.adopt_initial_package(tmp_path, "VID-R01", "synthetic selected scope approval")
+    middle_check.write_bytes(original_check)
+    original_voice = wave.read_bytes()
+    wave.write_bytes(b"changed snapshot")
+    with pytest.raises(ValueError, match="voice.character.CHR-A"):
+        artifacts.adopt_initial_package(tmp_path, "VID-R01", "synthetic selected scope approval")
+    wave.write_bytes(original_voice)
+    assert artifacts.adopt_initial_package(tmp_path, "VID-R01", "synthetic selected scope approval")["artifact"]["status"] == "current"
 
 
 @pytest.mark.parametrize("roles,entities,expected", [

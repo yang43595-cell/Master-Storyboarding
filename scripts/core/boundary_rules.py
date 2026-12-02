@@ -25,6 +25,7 @@ from .quality_rules import (
     validate_scene_state_coverage,
     validate_shot_durations,
 )
+from .segment_planner import classify_boundary, conflicting_states, shot_visual_states, validate_segment_hard_cuts
 
 _CREATOR_BOWL_BRUSH_OFFER = re.compile(r"送(?:给?你|给大家)?\s*高定\s*调膜\s*碗\s*(?:[、和与及]\s*)?刷")
 _DIRECTOR_BODY_FIELDS = {
@@ -159,9 +160,9 @@ def _source_boundary(record, boundary_shots, shots, *, allow_dialogue=False, spl
     _need(field.split(".")[0] in {"action", "take", "cut", "cut_hints", "rhythm", "continuity", "audio"},
           "导演边界须引用动作、节奏、完整对白或剪辑字段")
     if field.split(".")[0] == "cut_hints" or field.startswith("cut.cut_hints."):
-        _need(split_reason == quote == "time_ellipsis"
+        _need(split_reason == quote and quote in {"time_ellipsis", "state_change", "event_complete"}
               and re.fullmatch(r"(?:cut\.)?cut_hints\.\d+", field),
-              "拆段引用的镜间提示须与实际时间省略理由一致")
+              "拆段引用的镜间提示须与实际拆段理由一致")
     if field.startswith("audio."):
         _need(allow_dialogue
               and re.fullmatch(r"audio\.dialogue\.\d+\.text", field),
@@ -498,7 +499,8 @@ def _require_physical_refs(refs, row, shot, dimension, side, hashes, boundary, *
 def validate_generation_boundaries(payload, storyboard, project, *, require_physical=True,
                                    delivery_platform=None, delivery_segment_ids=None, action_shots=None,
                                    review_segment_ids=None, source_artifact=None, state=None,
-                                   prompt_content_segment_ids=None, read_evidence=None, load_kickoff_fn=load_kickoff):
+                                   prompt_content_segment_ids=None, enforce_hard_cuts=False,
+                                   state_supplements=(), read_evidence=None, load_kickoff_fn=load_kickoff):
     """Validate a full or partial current draft without writing/approving it.
 
     Missing facts may remain in a candidate, but this strict check fails until
@@ -513,7 +515,8 @@ def validate_generation_boundaries(payload, storyboard, project, *, require_phys
         result = _validate(payload, storyboard, Path(project).resolve(), require_physical=require_physical,
                            delivery_platform=delivery_platform, delivery_segment_ids=delivery_segment_ids,
                            action_shots=action_shots, review_segment_ids=review_segment_ids,
-                           prompt_content_segment_ids=prompt_content_segment_ids, read_evidence=read_evidence,
+                           prompt_content_segment_ids=prompt_content_segment_ids, enforce_hard_cuts=enforce_hard_cuts,
+                           state_supplements=state_supplements, read_evidence=read_evidence,
                            load_kickoff_fn=load_kickoff_fn)
         result['scene_state_plan'] = diagnose_scene_state_plan(
             payload, storyboard, segment_ids=review_segment_ids, project=project,
@@ -525,7 +528,8 @@ def validate_generation_boundaries(payload, storyboard, project, *, require_phys
 
 
 def _validate(payload, storyboard, root, *, require_physical, delivery_platform, delivery_segment_ids, action_shots,
-              review_segment_ids, prompt_content_segment_ids, read_evidence, load_kickoff_fn=load_kickoff):
+              review_segment_ids, prompt_content_segment_ids, read_evidence, enforce_hard_cuts=False,
+              state_supplements=(), load_kickoff_fn=load_kickoff):
     rows = _rows(payload)
     local_review = review_segment_ids is not None
     if local_review:
@@ -552,6 +556,8 @@ def _validate(payload, storyboard, root, *, require_physical, delivery_platform,
             key = shot.get("shot_id")
             _need(_text(key) and key not in shots and _text(scene.get("scene_id")), "导演场景/镜号缺失或重复")
             shots[key] = (scene["scene_id"], shot)
+    shot_records = {key: shot for key, (_, shot) in shots.items()}
+    visual_states, conflicting_shots = shot_visual_states(storyboard, state_supplements) if enforce_hard_cuts else ({}, set())
     mapped = []
     order = {key: index for index, key in enumerate(shots)}
     previous = -1
@@ -576,6 +582,8 @@ def _validate(payload, storyboard, root, *, require_physical, delivery_platform,
                 require_coverage=(storyboard.get("schema_version") in ("4.0", "5.0")
                                   and payload.get("schema_version") != "2.0"))
         row_reviewed = not local_review or row['segment_id'] in review_segment_ids
+        if row_reviewed and enforce_hard_cuts:
+            validate_segment_hard_cuts(ids, shot_records, visual_states, conflicting_shots)
         if check_scope and row_reviewed:
             _need(all(order[after] == order[before] + 1 for before, after in zip(ids, ids[1:])),
                   f"{row['segment_id']} 的生成段内存在未覆盖的导演镜号")
@@ -597,7 +605,8 @@ def _validate(payload, storyboard, root, *, require_physical, delivery_platform,
     if scope_type == "full_local_authored" and not local_review:
         _need(covered == set(shots), "全片稿生成段未完整覆盖准确导演镜号")
     reviewed_shots = {shot for row in reviewed_rows for shot in source_shot_ids(row)} if local_review else None
-    selected_shots = () if local_review else tuple(shot for shot in shots if not range_joins or shot in covered)
+    selected_shots = () if local_review else tuple(
+        shot for shot in shots if scope_type != "selected_ranges" or shot in covered)
     validate_required_visuals(reviewed_rows, required_visuals(storyboard, shot_ids=reviewed_shots),
                               shot_order=selected_shots, project=root,
                               action_shots=action_shots)
@@ -646,8 +655,16 @@ def _validate(payload, storyboard, root, *, require_physical, delivery_platform,
         _need(isinstance(split, dict) and split.get("from_segment_id") == left["segment_id"]
               and _text(split.get("evidence")), "同场景默认合并；拆段须说明具体依据，不能按固定秒数、镜头数或图片数拆分")
         reason = split.get("reason")
-        _need(reason in {"model_duration_exceeded", "execution_limit", "event_complete", "time_ellipsis"},
+        _need(reason in {"model_duration_exceeded", "execution_limit", "event_complete", "time_ellipsis", "state_change"},
               "缺少真实承载限制或导演已有事件/时间边界的拆段理由")
+        if enforce_hard_cuts:
+            boundary = classify_boundary(shot_records[before[-1]], shot_records[after[0]], conflicting_states(
+                visual_states.get(before[-1], {}), visual_states.get(after[0], {})))
+            if reason == "event_complete":
+                _need(boundary.reason != "action_continues",
+                      "导演在切点仍延续动作，不能登记为事件已完成")
+            if reason == "state_change":
+                _need(boundary.reason == "state_change", "切点缺少导演指定或互斥的视觉状态变化")
         _source_boundary(split.get("source_boundary"), (before[-1], after[0]), shots,
                          allow_dialogue=reason in {"model_duration_exceeded", "execution_limit"}, split_reason=reason)
         if reason == "model_duration_exceeded":

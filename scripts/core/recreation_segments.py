@@ -6,14 +6,16 @@ import re
 from pathlib import Path
 
 from .artifacts import digest, project_path
+from .depth_reference_review import product_visible_frames, require_product_free_window
 from .io import read_json, sha256_json
-from .director_inputs import job_path, return_binding
+from .director_inputs import job_input, job_path, return_binding
 from .asset_refs import MASTER_DIR, confirmed_images, effective, read_choices
 from .recreation_assets import segment_asset_problems
 from .media_types import MEDIA_EXTENSIONS
 from .product_reference_pack import resolve_product_pack
-from .project_kickoff import load_kickoff
+from .project_kickoff import load_kickoff, load_project_request
 from .prompt_body import reference_aliases, submitted_body_issues
+from .revision_store import guard_action, inspect_revision_status
 
 PLAN = Path("01_原始资料/复刻分段.json")
 PROMPTS = Path("06_视频/复刻视频提示词.json")
@@ -37,6 +39,96 @@ def checked_file(root, item, hashes):
 def segment_reference_keys(segment):
     motion = segment.get("motion")
     return [*([motion] if motion else []), *segment.get("technique_refs", []), *segment["appearance"]]
+
+
+def require_recreation_unfrozen(root, *, formal_delivery=False):
+    """Apply the ordinary handoff freeze to direct CLI entry points."""
+    _, _, blockers = inspect_revision_status(root)
+    if blockers:
+        raise ValueError("；".join(blockers))
+    scope = ["narrative.package"]
+    if formal_delivery:
+        scope += ["video.prompt"]
+    guard_action(root, logical_ids=scope)
+
+
+def require_reference_use(root, segment, plan, kickoff, installed):
+    sid, mode = segment["id"], segment["mode"]
+    if mode not in {"text", "depth", "product", "product-display"}:
+        raise ValueError(f"{sid} 须先完成局部导演回传或修正参考职责")
+    refs = plan["references"]
+    motion = segment.get("motion")
+    technique = segment.get("technique_refs", [])
+    appearance = segment["appearance"]
+    for keys in (technique, appearance):
+        if not isinstance(keys, list) or any(not isinstance(key, str) or not key for key in keys):
+            raise ValueError(f"{sid} 的 technique_refs 或 appearance 参考名无效")
+    keys = segment_reference_keys(segment)
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"{sid} 的参考重复或同时承担多个槽位用途")
+    if mode in {"text", "product-display"} and (motion is not None or segment["reference_frames"] != [] or technique):
+        raise ValueError(f"{sid} 仅用文字和外观的段落不能带视频动作参考")
+    if any(key not in refs for key in keys):
+        raise ValueError(f"{sid} 引用了未登记的参考：" + "、".join(key for key in keys if key not in refs))
+    if mode in {"depth", "product"} and (not motion or refs[motion].get("role") != mode):
+        raise ValueError(f"{sid} 主参考职责与段落不符")
+    if mode == "depth":
+        require_product_free_window(*segment["frames"], product_visible_frames(plan), sid)
+    if any(refs[key].get("role") in {"depth", "product", "technique"} for key in appearance):
+        raise ValueError(f"{sid} 的外观槽不能使用深度或动作参考")
+    if mode == "text" and any(Path(refs[key]["path"]).suffix.lower() in MEDIA_EXTENSIONS["video"] for key in appearance):
+        raise ValueError(f"{sid} 纯文字段只允许使用图像外观参考")
+    product = kickoff.get("product") or {}
+    bundle = plan.get("product_pack") or {}
+    if product.get("mode") == "none" and any(
+        key in bundle.get("packaging", []) or refs[key].get("role") == "packaging" for key in appearance
+    ):
+        raise ValueError(f"{sid} 开工为无产品，本段不能引用产品包装")
+    if technique:
+        allowed = {row["sha256"] for row in (installed or {}).get("references", []) if row["role"] in {"action", "technique"}}
+        if (mode != "product" or product.get("product_usage") != "real_use"
+                or any(refs[key].get("role") not in {"product", "technique"}
+                       or Path(refs[key]["path"]).suffix.lower() not in MEDIA_EXTENSIONS["video"]
+                       or key not in bundle.get("operations", [])
+                       or (installed and refs[key]["sha256"] not in allowed) for key in technique)):
+            raise ValueError(f"{sid} technique_refs 须为本段开工选用商品所登记的同款实操视频")
+    if keys:
+        _require_source_scope(root, sid, refs, keys, kickoff)
+
+
+def _require_source_scope(root, sid, refs, keys, kickoff):
+    scope = (kickoff.get("creation") or {}).get("reference_scope")
+    grants = scope.get("generation", []) if isinstance(scope, dict) else []
+    sources = load_project_request(root).get("source_files", [])
+    source_paths = set()
+    for source in sources if isinstance(sources, list) else []:
+        path = source.get("path") if isinstance(source, dict) else source
+        if isinstance(path, str) and Path(path).suffix.lower() in MEDIA_EXTENSIONS["video"]:
+            source_paths.add(project_path(root, path))
+    for key in keys:
+        ref = refs[key]
+        role = ref.get("role", "appearance")
+        original = ref.get("origin") == "source" or project_path(root, ref["path"]) in source_paths
+        source_frames = ref.get("source_frames")
+        if source_frames is None and type(ref.get("source_start_frame")) is int and type(ref.get("frame_count")) is int:
+            source_frames = [ref["source_start_frame"], ref["source_start_frame"] + ref["frame_count"]]
+        if not (role == "depth" or original or source_frames is not None):
+            continue
+        if scope is None and not original:
+            continue  # Legacy clip plans without an explicit scope still use their registered windows.
+        if (not isinstance(grants, list) or not any(
+            isinstance(grant, dict) and grant.get("reference") == key and grant.get("role") == role
+            and (grant.get("segment_ids") is None or (isinstance(grant["segment_ids"], list) and sid in grant["segment_ids"]))
+            and _covers_frames(grant.get("source_frames"), source_frames)
+            for grant in grants
+        )):
+            raise ValueError(f"{sid} 的原片参考 {key} 缺开工 reference_scope 中对应帧窗和用途的生成授权")
+
+
+def _covers_frames(allowed, actual):
+    return (isinstance(allowed, list) and isinstance(actual, list) and len(allowed) == len(actual) == 2
+            and all(type(frame) is int for frame in [*allowed, *actual])
+            and allowed[0] <= actual[0] < actual[1] <= allowed[1])
 
 
 def require_action_chain(segment, plan):
@@ -82,6 +174,8 @@ def require_recreation_body(sid, prompt, keys, dialogue_ids, lines, *, inventory
 
 
 def validate_prompt_sources(source, plan, narrative, *, inventory_only=False):
+    if not inventory_only and source.get("pending_segments"):
+        raise ValueError("仍待核对或写词的复刻段：" + "、".join(source["pending_segments"]))
     rows = source.get("segments")
     if not isinstance(rows, list) or [r["id"] for r in rows] != [s["id"] for s in plan["segments"]]:
         raise ValueError("源提示词须逐段同序完整覆盖复刻分段")
@@ -91,6 +185,11 @@ def validate_prompt_sources(source, plan, narrative, *, inventory_only=False):
                                 lines, inventory_only=inventory_only)
         if not inventory_only:
             require_segment_action(seg, plan, row["prompt"])
+    if not inventory_only:
+        entry = {"checksum": source["narrative_sha256"]}
+        for row, seg in zip(rows, plan["segments"], strict=True):
+            if not prompt_binding_matches(row, entry, plan, seg, same_plan=True):
+                raise ValueError(f"{seg['id']} 写词依据或相邻接缝有变化，须重新核对并交稿")
 
 
 def require_segment_action(segment, plan, prompt):
@@ -100,8 +199,27 @@ def require_segment_action(segment, plan, prompt):
 
 
 def segment_basis(entry, plan, segment):
-    return sha256_json([entry["checksum"], plan["fps"], segment,
+    rows = plan["segments"]
+    index = next(i for i, row in enumerate(rows) if row["id"] == segment["id"])
+    adjacent = []
+    for i, state, frame_index in ((index - 1, "exit_state", 1), (index + 1, "entry_state", 0)):
+        if 0 <= i < len(rows):
+            adjacent.append([rows[i]["frames"][frame_index], _seam_side(rows[i], state, {segment["id"]})])
+    return sha256_json([entry["checksum"], plan["fps"], segment, adjacent,
                         [plan["references"][k] for k in segment_reference_keys(segment)]])
+
+
+def prompt_binding_matches(row, entry, plan, segment, *, same_plan=False):
+    if any(key not in plan["references"] for key in segment_reference_keys(segment)):
+        return False
+    stored = row.get("segment_sha256")
+    if stored and stored == segment_basis(entry, plan, segment):
+        return True
+    if not same_plan:
+        return False
+    legacy = sha256_json([entry["checksum"], plan["fps"], segment,
+                          [plan["references"][k] for k in segment_reference_keys(segment)]])
+    return stored is None or stored == legacy
 
 
 def _require_plan_source(plan, entry):
@@ -116,6 +234,19 @@ def _seam_side(segment, state_key, selected):
     elif segment["id"] not in selected and segment.get("event"):
         side["event"] = segment["event"]
     return side
+
+
+def _dialogue_declaration(dialogue_id, text):
+    return (rf"[（(]{re.escape(dialogue_id)}[）)]\s*[：:]\s*"
+            rf'["“「『]?{re.escape(text)}["”」』]?(?=[ \t]*(?:\r?\n|$))')
+
+
+def narrative_action_text(text, dialogues):
+    """Compare action prose independently of standalone, explicitly numbered dialogue lines."""
+    for line in dialogues:
+        declaration = _dialogue_declaration(line["dialogue_id"], line["text"])
+        text = re.sub(rf"(?m)^[^\r\n。！？；：:]*?{declaration}[ \t]*(?:\r?\n|$)", "", text)
+    return text.strip()
 
 
 def prompt_context(root, narrative, entry, segment_ids):
@@ -158,9 +289,7 @@ def prompt_context(root, narrative, entry, segment_ids):
             if name := names.get(line["speaker_id"].removeprefix("CHR-")):
                 item["speaker_name"] = name
             paragraph = prose.get(line["source_paragraph_id"], "")
-            declaration = (rf"[（(]{re.escape(did)}[）)]\s*[：:]\s*"
-                           rf'["“「『]?{re.escape(line["text"])}["”」』]?(?=[ \t]*(?:\n|$))')
-            if re.search(declaration, paragraph):
+            if re.search(_dialogue_declaration(did, line["text"]), paragraph):
                 item.pop("text")
                 item["text_in_paragraph"] = True
             dialogues[did] = item
@@ -183,6 +312,7 @@ def prompt_context(root, narrative, entry, segment_ids):
     pending = segment_asset_problems(root, narrative, plan, installed, packaging, lambda: confirmed_images(root))
     pending = {row["id"]: list(pending[row["id"]]) for row in segments if pending.get(row["id"])}
     for row in segments:
+        require_reference_use(root, row, plan, kickoff, installed)
         if row["mode"] == "product-display" and packaging and not set(packaging).intersection(row["appearance"]):
             pending.setdefault(row["id"], []).append("待挂所选产品包的包装外观")
     for key in keys:
@@ -322,20 +452,23 @@ def prompt_narrative_issue(draft, entry):
     return None
 
 
-def written_prompts(root, entry):
+def written_prompts(root, entry, plan):
     if not (root / PROMPTS).is_file():
-        return {}, None
+        return {}, None, False
     draft = read_json(root / PROMPTS)
     if issue := prompt_narrative_issue(draft, entry):
-        return {}, issue
+        return {}, issue, False
     same_plan = draft.get("plan_sha256") == digest(root / PLAN)
     prompts = {}
+    segments = {s["id"] for s in plan["segments"]}
     for row in draft["segments"]:
-        if row["id"] in prompts:
+        sid = row["id"]
+        if sid in prompts:
             raise ValueError("提示词段号重复")
-        if same_plan or row.get("segment_sha256"):
-            prompts[row["id"]] = (row["prompt"], None if same_plan else row["segment_sha256"])
-    return prompts, None
+        if sid not in segments and same_plan:
+            raise ValueError("提示词含无来源段号")
+        prompts[sid] = row
+    return prompts, None, same_plan
 
 
 def group_steps(steps):
@@ -378,7 +511,7 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
     if not isinstance(fps, (int, float)) or not 0 < fps <= 240:
         raise ValueError("原片帧率无效")
     ids, lines, hashes, steps, deliveries = set(), [], {}, [], []
-    written, prompt_issue = ({}, None) if proposed else written_prompts(root, entry)
+    written, prompt_issue, same_plan = ({}, None, False) if proposed else written_prompts(root, entry, plan)
     installed = resolve_product_pack(product) if product and product.get("mode") != "none" else None
     custom_packaging = []
     bundle = plan.get("product_pack") or {}
@@ -399,7 +532,7 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
 
     asset_problems = segment_asset_problems(root, narrative, plan, installed, custom_packaging, load_images)
     masters = None
-    for row in plan["segments"]:
+    for index, row in enumerate(plan["segments"]):
         sid = row["id"]
         start, end = row["frames"]
         if (
@@ -434,6 +567,7 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
             step.update(action="director", skill="storyboard-planner", reason=row["change"])
         else:
             try:
+                require_reference_use(root, row, plan, kickoff, installed)
                 pending = list(asset_problems.get(sid, []))
                 if pending and (not allow_pending_assets or any(issue.startswith("visible_asset_ids") for issue in pending)):
                     raise ValueError("；".join(pending))
@@ -463,12 +597,11 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
                         or row["director_return"] != return_binding(row, refs, job["job_sha256"])
                     ):
                         raise ValueError("局部导演改法缺失或已变化，请按原段回传")
-                if row["mode"] in ("text", "product-display"):
-                    if row.get("motion") is not None or row["reference_frames"]:
-                        raise ValueError("仅用文字和图像的段落不能带视频")
-                elif row["mode"] in ("depth", "product"):
-                    if refs[row["motion"]]["role"] != row["mode"]:
-                        raise ValueError("主参考职责与段落不符")
+                    dispatched = {**plan, "segments": [*plan["segments"]]}
+                    dispatched["segments"][index] = job["input"]["segment"]
+                    if sha256_json(job_input(root, dispatched, index, entry)) != job["job_sha256"]:
+                        raise ValueError("局部导演任务的编导、原参考或相邻接缝已变化，请重新派单")
+                if row["mode"] in ("depth", "product"):
                     window = row["reference_frames"]
                     if len(window) != 2 or not all(type(frame) is int for frame in window):
                         raise ValueError("参考帧界无效")
@@ -485,8 +618,6 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
                         and motion["source_start_frame"] + window[0] != start
                     ):
                         raise ValueError("深度参考窗与原片起点不符")
-                else:
-                    raise ValueError("未知的复刻参考职责")
                 for key in segment_reference_keys(row):
                     ref = refs[key]
                     try:
@@ -515,13 +646,12 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
                     step["pending_asset_bindings"] = {sid: list(dict.fromkeys(pending))}
                     step["reason"] = "按计划资产用途先写本地提示词，资产补齐后挂图"
                 if sid in written:
-                    prompt, previous_basis = written[sid]
-                    basis = segment_basis(entry, plan, row)
-                    if previous_basis is not None and previous_basis != basis:
-                        if allow_pending_assets:
-                            step["reason"] = "沿用本地稿，核对本段补挂素材并更新交稿依据"
+                    stored = written[sid]
+                    if not prompt_binding_matches(stored, entry, plan, row, same_plan=same_plan):
+                        step["reason"] = "本段输入或相邻接缝变化，须核对并更新交稿依据"
                         steps.append(step)
                         continue
+                    prompt = stored["prompt"]
                     if (
                         not isinstance(prompt, str)
                         or not prompt.strip()
@@ -538,6 +668,4 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
         steps.append(step)
     if not ids or cursor != plan["end_frame"] or lines != list(dialogue):
         raise ValueError("复刻段未覆盖选定全片或对白遗漏、重复、顺序不符")
-    if any(basis is None and sid not in ids for sid, (_, basis) in written.items()):
-        raise ValueError("提示词含无来源段号")
     return group_steps(steps + deliveries)

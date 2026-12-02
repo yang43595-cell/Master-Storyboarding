@@ -451,6 +451,56 @@ def modern_prompt_fixture(project, *, dependency=True, voice_selected=True, nest
     return prompt
 
 
+def test_bind_scoped_dialogue_requires_exact_adopted_character(tmp_path):
+    _library, project, common = voice_fixture(tmp_path)
+    scope = {**common, "voice_id": "V1", "dialogue_scope": "specific_dialogue_ids"}
+    with pytest.raises(MODULE.VoiceReferenceError, match="DLG-\\* 格式"):
+        MODULE.command_bind(args(**scope, dialogue_id=["D1"]))
+    with pytest.raises(MODULE.VoiceReferenceError, match="已采用编导稿"):
+        MODULE.command_bind(args(**scope, dialogue_id=["DLG-1"]))
+
+    modern_prompt_fixture(project, entity_id="CHR-C1")
+    for character, dialogue in [("C1", "DLG-NONE"), ("C2", "DLG-1")]:
+        with pytest.raises(MODULE.VoiceReferenceError, match="不属于"):
+            MODULE.command_bind(args(**{**scope, "character_id": character}, dialogue_id=[dialogue]))
+    assert not MODULE.project_manifest_path(project).exists()
+    result = MODULE.command_bind(args(**scope, dialogue_id=["DLG-1"]))
+    assert result["assignment"]["dialogue_ids"] == ["DLG-1"]
+
+
+@pytest.mark.parametrize("operation", ["add", "bind"])
+def test_voice_copy_runs_under_library_lock_and_rejects_corruption(tmp_path, monkeypatch, operation):
+    library, project, common = voice_fixture(tmp_path)
+    library_before = library.read_bytes()
+    original_lock = MODULE.library_lock
+    lock_held = False
+
+    @MODULE.contextmanager
+    def observed_lock(path):
+        nonlocal lock_held
+        with original_lock(path):
+            lock_held = True
+            try:
+                yield
+            finally:
+                lock_held = False
+
+    def corrupt_copy(_source, staged):
+        assert lock_held
+        Path(staged).write_bytes(b"different audio")
+
+    monkeypatch.setattr(MODULE, "library_lock", observed_lock)
+    monkeypatch.setattr(MODULE.shutil, "copy2", corrupt_copy)
+    with pytest.raises(MODULE.VoiceReferenceError, match="SHA-256"):
+        if operation == "add":
+            MODULE.command_add(add_args(library=library, voice_id="V3", audio=write_wav(tmp_path / "V3.wav")))
+        else:
+            MODULE.command_bind(args(**common, voice_id="V1"))
+    assert library.read_bytes() == library_before
+    assert not (library.parent / "audio" / "V3.wav").exists()
+    assert not MODULE.project_manifest_path(project).exists()
+
+
 @pytest.mark.parametrize("change", ["voice", "audio", "scope", "use"])
 @pytest.mark.parametrize("nested", [False, True])
 def test_modern_prompt_without_retired_plan_invalidates_exact_dependencies(tmp_path, change, nested):

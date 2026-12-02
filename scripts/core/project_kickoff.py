@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -182,6 +183,32 @@ def production_workflow(kickoff):
     if workflow not in (CREATIVE_WORKFLOW, RECREATION_WORKFLOW, PENDING_WORKFLOW):
         raise ValueError("creation.workflow 须选 creative、depth-guided-recreation 或 pending")
     return workflow
+
+
+def requires_dialogue_source(kickoff):
+    """Whether the kickoff identifies a source-based script, even for a reshoot."""
+    kickoff = kickoff or {}
+    creation = kickoff.get("creation") or {}
+    if not isinstance(creation, dict):
+        creation = {}
+    if production_workflow(kickoff) in {RECREATION_WORKFLOW, PENDING_WORKFLOW}:
+        return True
+    for record in (creation, kickoff):
+        if any(record.get(key) for key in ("original_video", "source_video", "reference_video", "source_film")):
+            return True
+        origin = next((record[key] for key in ("story_origin", "story_source", "story_mode", "source_mode")
+                       if record.get(key)), None)
+        if record.get("is_original") is False or (
+                origin and str(origin).strip().lower() not in {"original", "original_story", "原创", "纯原创"}):
+            return True
+        for key in ("creative_scope", "reference_scope"):
+            scope = str(record.get(key) or "")
+            scope = re.sub(r"(?:不(?:使用|参考|依据|做)?|无)(?:任何)?(?:对标|原片|复刻)", "", scope)
+            if re.search(r"对标|原片|复刻|非纯?原创|改编|recreat|adaptation|benchmark|non[-_ ]original", scope, re.I):
+                return True
+            if key == "reference_scope" and re.search(r"original_video|source_video|source_film|\.(?:mp4|mov|mkv)\b", scope, re.I):
+                return True
+    return False
 
 
 def _positive_seconds(value):

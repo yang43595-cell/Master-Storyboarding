@@ -94,6 +94,12 @@ def project_path(root, raw):
     return (path if path.is_absolute() else root / path).resolve()
 
 
+def voice_reference_manifest_path(project: Path) -> Path:
+    legacy = project / "05_声音与配音"
+    current = project / "07_声音与配音"
+    return (legacy if legacy.is_dir() and not current.is_dir() else current) / "voice_reference_manifest.json"
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 

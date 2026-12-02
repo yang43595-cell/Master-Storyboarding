@@ -145,8 +145,8 @@ def test_director_cli_flag_order_and_visual_batch_commands(tmp_path: Path, monke
         "project": proj,
         "dir_entry": {"artifact_id": "DIR-R01", "revision": "R01", "path_or_url": dir_rel, "user_approved": True},
         "dir_path": proj / dir_rel,
-        "dir_sha256": "b" * 64,
-        "storyboard": {"project_id": "vp", "scenes": []},
+        "dir_sha256": vs._sha256(proj / dir_rel),
+        "storyboard": {"project_id": "vp", "scenes": [{"shots": [{"shot_id": "S01-001"}, {"shot_id": "S01-002"}]}]},
         "chosen_by_ast": {"AST-001": "AST-001@1x4"},
         "resolved_map": {"AST-001@1x4": {"path": str(proj / ast_rel)}},
         "waiting_assets": [],
@@ -157,8 +157,10 @@ def test_director_cli_flag_order_and_visual_batch_commands(tmp_path: Path, monke
     monkeypatch.setattr(vs, "validate_visual_supplement_request", lambda doc, project_root=None: None)
     batch_in = tmp_path / "batch_vs.json"
     batch_in.write_text(json.dumps([
-        {"request_id": "VS-01", "source_shot_ids": ["S01-001"], "assets": ["AST-001"], "decision": "reuse_existing"},
-        {"request_id": "VS-02", "source_shot_ids": ["S01-002"], "assets": ["AST-001"], "decision": "request_supplement"},
+        {"request_id": "VS-01", "source_shot_ids": ["S01-001"], "assets": ["AST-001"], "decision": "reuse_existing",
+         "observation": "已确认图含左侧座位和右侧人物全身。"},
+        {"request_id": "VS-02", "source_shot_ids": ["S01-002"], "assets": ["AST-001"], "decision": "request_supplement",
+         "observation": "现图缺角色起身后的相对位置。"},
     ], ensure_ascii=False), encoding="utf-8")
     assert vs.main(["batch-save-checks", "--project", str(proj), "--input", str(batch_in)]) == 0
     assert (proj / "05_分镜/VS-01_视觉补充请求.json").is_file()

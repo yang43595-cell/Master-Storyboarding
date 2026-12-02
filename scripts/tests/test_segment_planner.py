@@ -127,6 +127,65 @@ def test_scope_refresh_uses_temporal_evidence_and_action_handoff():
     assert third["cross_scene_continuity"]["previous_source"]["quote"] == middle["cut"]["handoff"]
 
 
+@pytest.mark.parametrize("reason", ["time_ellipsis", "state_change"])
+def test_put_and_formal_validation_share_the_planner_hard_cut(tmp_path, monkeypatch, reason):
+    from scripts.core.boundary_rules import validate_generation_boundaries
+
+    sc = scene("S01", [5, 5])
+    board = {"scenes": [sc]}
+    left, right = sc["shots"]
+    if reason == "time_ellipsis":
+        left["cut"]["cut_hints"] = ["time_ellipsis"]
+    else:
+        sc["scene_states"] = [{"entity_id": "TABLE", "state_id": state, "source_shot_ids": [shot["shot_id"]]}
+                              for shot, state in ((left, "EMPTY"), (right, "OCCUPIED"))]
+    ids = [left["shot_id"], right["shot_id"]]
+    assert len(plan_segments(board)["segments"]) == 2
+    monkeypatch.setattr(cli, "_context", lambda _: {"storyboard": board, **cli._shot_index(board)})
+    input_path = tmp_path / "segment.json"
+    segment = {"segment_id": "SEG-01", "source_shots": ids, "duration_seconds": 10, "prompt": "她放下杯子。"}
+    input_path.write_text(json.dumps(segment))
+    package = tmp_path / "video.json"
+    package.write_text('{"generation_segments":[]}')
+    with pytest.raises(SystemExit, match=reason):
+        cli.main(["put-segment", "--project", str(tmp_path), "--package", package.name, "--input", str(input_path)])
+    assert json.loads(package.read_text())["generation_segments"] == []
+    with pytest.raises(ValueError, match=reason):
+        validate_generation_boundaries({"schema_version": "2.0", "generation_segments": [segment]}, board, tmp_path,
+                                       enforce_hard_cuts=True)
+
+
+def test_long_continuous_action_keeps_authored_evidence_and_adds_no_unsupported_checks(tmp_path, monkeypatch):
+    sc = scene("S01", [18, 18])
+    left, right = sc["shots"]
+    left["cut"]["cut_hints"] = ["action_continues"]
+    board = {"scenes": [sc]}
+    ids = [left["shot_id"], right["shot_id"]]
+    image = {"artifact_id": "SUP-01", "revision": "R01", "path_or_url": "relation.png",
+             "checksum": "a" * 64, "quality_evidence": {"source_shot_ids": ids}}
+    ctx = {"project": tmp_path, "storyboard": board, "manifest": {"artifacts": []}, "kickoff": {},
+           "ready_assets": {}, "supplements": {"SUP-01": image}, "product_pack": None, **cli._shot_index(board)}
+    monkeypatch.setattr(cli, "_context", lambda _: ctx)
+    package = tmp_path / "video.json"
+    package.write_text('{"generation_segments":[]}')
+    input_path = tmp_path / "segment.json"
+    args = ["put-segment", "--project", str(tmp_path), "--package", package.name, "--input", str(input_path)]
+    for i, shot in enumerate(ids, 1):
+        segment = {"segment_id": f"SEG-0{i}", "source_shots": [shot], "duration_seconds": 18,
+                   "prompt": "她稳住杯子。", "materials": [{"ref": "SUP-01", "physical_scope": ["props"]}]}
+        input_path.write_text(json.dumps(segment))
+        assert cli.main(args) == 0
+    last = json.loads(package.read_text())["generation_segments"][-1]
+    assert "same_scene_split" not in last and "physical_continuity" not in last
+    continuity = {"previous_segment_id": "SEG-01", "boundary": {"state_id": "CUP", "description": "右手握杯"}}
+    segment["continuity"] = continuity
+    input_path.write_text(json.dumps(segment))
+    assert cli.main(args) == 0
+    last = json.loads(package.read_text())["generation_segments"][-1]
+    assert last["continuity"] == continuity
+    assert last["materials"][0]["physical_scope"] == ["props"]
+
+
 def test_cli_plan_outline_short_target_override_and_fractional_write(tmp_path, monkeypatch, capsys):
     scenes = [scene("S01", [5.3]), scene("S02", [5.4])]
     shots = [sc["shots"][0] for sc in scenes]

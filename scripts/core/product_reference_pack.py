@@ -5,7 +5,10 @@ import json
 import re
 from pathlib import Path, PurePosixPath
 
+from PIL import Image
+
 from .io import sha256_file
+from .manifest_store import project_path
 from .media_types import MEDIA_EXTENSIONS
 
 
@@ -191,6 +194,39 @@ def resolve_product_pack(product, *, for_registration=False, include_evidence=Fa
 
 def _same_file(path, expected):
     return path == expected or (path.is_file() and expected.is_file() and path.samefile(expected))
+
+
+def project_product_photo(project, raw):
+    """Resolve an image in the original project materials, excluding generated exports."""
+    path = project_path(project, raw)
+    original = Path(project).resolve() / "01_原始资料"
+    if not path.is_relative_to(original) or path.suffix.lower() not in MEDIA_EXTENSIONS["image"] or not path.is_file():
+        return None
+    try:
+        with Image.open(path) as image:
+            image.verify()
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def real_product_image_sources(project, requirement, pack=None):
+    """Return the real visual sources actually declared by this product AST."""
+    if requirement.get("category") != "REAL_PRODUCT":
+        return set()
+    declared = [raw for raw in requirement.get("reference_paths", []) if isinstance(raw, str) and raw.strip()]
+    sources = {photo for raw in declared if (photo := project_product_photo(project, raw)) is not None}
+    if not pack:
+        return sources
+    bindings = {project_path(root, raw) for root in (project, REPO) for raw in declared}
+    manifests = {Path(pack[key]) for key in ("manifest_path", "current_manifest_path") if pack.get(key)}
+    uses_pack = bool(manifests & bindings)
+    for ref in pack["references"]:
+        path = Path(ref["path"])
+        if (ref["role"] in {"packaging", "material", "state"} and path.suffix.lower() in MEDIA_EXTENSIONS["image"]
+                and (uses_pack or path in bindings)):
+            sources.add(path)
+    return sources
 
 
 def resolve_pack_media(project, pack, reference, asset_requirements):

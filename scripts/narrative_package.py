@@ -20,7 +20,7 @@ if __package__:
     from .core.quality_rules import scan_narrative_compliance_warnings
     from .core.story_sources import validate_dialogue_review
     from .core.product_reference_pack import resolve_product_pack
-    from .core.project_kickoff import load_kickoff
+    from .core.project_kickoff import load_kickoff, requires_dialogue_source
     from .core.schema_contracts import require_schema
     from .core.stage_guidance import build_stage_guidance
 else:
@@ -31,7 +31,7 @@ else:
     from core.quality_rules import scan_narrative_compliance_warnings
     from core.story_sources import validate_dialogue_review
     from core.product_reference_pack import resolve_product_pack
-    from core.project_kickoff import load_kickoff
+    from core.project_kickoff import load_kickoff, requires_dialogue_source
     from core.schema_contracts import require_schema
     from core.stage_guidance import build_stage_guidance
 
@@ -194,47 +194,67 @@ def cmd_put_paragraph(args: argparse.Namespace) -> int:
         _editable(project, pkg_path, pkg)
         pars = list(pkg.get("story_paragraphs") or [])
         dlgs = list(pkg.get("dialogues") or [])
+        after, before = getattr(args, "after", None), getattr(args, "before", None)
+        position = len(pars)
+        if anchor := (after or before):
+            anchor_idx = next((i for i, p in enumerate(pars) if p["paragraph_id"] == anchor), None)
+            if anchor_idx is None:
+                raise SystemExit(f"找不到插场锚点：{anchor}")
+            position = anchor_idx + bool(after)
         for item in items:
             pid = str(item["paragraph_id"])
             p_obj = {"paragraph_id": pid, "text": str(item["text"])}
             idx = next((i for i, p in enumerate(pars) if p.get("paragraph_id") == pid), None)
             if idx is None:
-                pars.append(p_obj)
+                pars.insert(position, p_obj)
+                position += 1
             else:
+                for prior in dlgs:
+                    if prior.get("status") != "locked" or prior["source_paragraph_id"] != pid:
+                        continue
+                    anchor_pattern = rf"[（(]{re.escape(prior['dialogue_id'])}[）)]"
+                    old_lines = re.findall(rf"^.*{anchor_pattern}.*$", pars[idx]["text"], re.M)
+                    new_lines = re.findall(rf"^.*{anchor_pattern}.*$", p_obj["text"], re.M)
+                    if old_lines != new_lines:
+                        raise SystemExit(f"已锁定对白 {prior['dialogue_id']} 的正文标注不允许改写")
                 pars[idx] = p_obj
             for d in item.get("dialogues") or []:
                 did = str(d["dialogue_id"])
                 if f"（{did}）" not in p_obj["text"] and f"({did})" not in p_obj["text"]:
                     raise SystemExit(f"段落 {pid} 正文中缺少对白锚点标记（{did}）")
+                d_idx = next((i for i, x in enumerate(dlgs) if x.get("dialogue_id") == did), None)
+                prior = dlgs[d_idx] if d_idx is not None else {}
                 d_obj = {
+                    **prior,
                     "dialogue_id": did,
-                    "speaker_id": str(d.get("speaker_id") or d["speaker"]),
+                    "speaker_id": str(d.get("speaker_id") or d.get("speaker") or prior["speaker_id"]),
                     "text": str(d["text"]),
                     "source_paragraph_id": pid,
-                    "status": str(d.get("status") or "confirmed"),
-                    "source_ref": str(d.get("source_ref") or f"{pkg['revision']} 原创台词"),
+                    "status": str(d.get("status") or prior.get("status") or "confirmed"),
+                    "source_ref": str(d.get("source_ref") or prior.get("source_ref") or f"{pkg['revision']} 原创台词"),
                 }
-                d_idx = next((i for i, x in enumerate(dlgs) if x.get("dialogue_id") == did), None)
+                if "performance_intent" in d:
+                    d_obj["performance_intent"] = d["performance_intent"]
+                if prior.get("status") == "locked" and any(d_obj[key] != prior[key] for key in ("text", "speaker_id", "status")):
+                    raise SystemExit(f"已锁定对白 {did} 不允许改词、换说话人或解除锁定")
                 if d_idx is None:
                     dlgs.append(d_obj)
                 else:
-                    prior = dlgs[d_idx]
-                    if pkg.get("dialogue_evidence_path"):
-                        d_obj["source_ref"] = d.get("source_ref") or f"{args.package}#{pid}/{did}"
-                        d_obj["status"] = d.get("status") or "draft"
-                    if d_obj["text"] == prior["text"] and d_obj["speaker_id"] == prior["speaker_id"]:
-                        d_obj = {**prior, **d_obj, "status": d.get("status", prior["status"]),
-                                 "source_ref": d.get("source_ref", prior["source_ref"])}
                     dlgs[d_idx] = d_obj
-        pkg["story_paragraphs"] = sorted(pars, key=lambda x: x["paragraph_id"])
+        pkg["story_paragraphs"] = pars
+        order = {
+            (p["paragraph_id"], did): (i, j)
+            for i, p in enumerate(pars)
+            for j, did in enumerate(re.findall(r"[（(](DLG-[A-Z0-9-]+)[）)]", p["text"]))
+        }
+        positions = {p["paragraph_id"]: i for i, p in enumerate(pars)}
+        pkg["dialogues"] = sorted(dlgs, key=lambda d: order.get(
+            (d["source_paragraph_id"], d["dialogue_id"]),
+            (positions.get(d["source_paragraph_id"], len(pars)), len(order)),
+        ))
         if pkg.get("dialogue_evidence_path"):
-            # A cloned source may interleave non-numeric dialogue IDs.
-            order = {did: i for i, did in enumerate(re.findall(
-                r"[（(](DLG-[A-Z0-9-]+)[）)]", "\n".join(p["text"] for p in pkg["story_paragraphs"])))}
-            pkg["dialogues"] = sorted(dlgs, key=lambda d: order.get(d["dialogue_id"], len(order)))
             _sync_bound(project, pkg_path, pkg)
         else:
-            pkg["dialogues"] = sorted(dlgs, key=lambda x: x["dialogue_id"])
             write_json(pkg_path, pkg)
     print(json.dumps({"paragraphs": [p["paragraph_id"] for p in pkg["story_paragraphs"]], "dialogues_count": len(pkg["dialogues"])}, ensure_ascii=False))
     return 0
@@ -287,7 +307,7 @@ def _put_assets(project, args):
             entry["entity_id"] = f"CHR-{aid.replace('AST-CH-', '').replace('AST-', '')}"
         if cat == "CHARACTER":
             entry["character_type"] = str(a.get("character_type") or "HUMAN")
-            if entry["character_type"] == "HUMAN":
+            if entry["character_type"] in {"HUMAN", "HUMANOID"}:
                 kind = str(a.get("character_output_kind") or ("人物1x4" if a.get("board_output_id") else "人物单图"))
                 entry["character_output_kind"] = kind
                 if a.get("wardrobe_states"):
@@ -408,6 +428,8 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
             _sync_bound(project, pkg_path, pkg)
     else:
         _editable(project, pkg_path, pkg)
+        if pkg.get("dialogues") and (pkg.get("dialogue_evidence") or requires_dialogue_source(load_kickoff(project))):
+            raise SystemExit("请先绑定对白溯源记录 dialogue_evidence_path / dialogue_evidence_sha256，再送审")
         ev_cmd = [
             sys.executable, str(REPO / "scripts/visual_stage_cli.py"),
             "init-dialogue-evidence", "--project", str(project), "--narrative", pkg_rel,
@@ -482,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
     p2.add_argument("--project", required=True)
     p2.add_argument("--package", required=True)
     p2.add_argument("--input", required=True)
+    insertion = p2.add_mutually_exclusive_group()
+    insertion.add_argument("--after", metavar="STP-ID", help="将新段落插在指定段落后")
+    insertion.add_argument("--before", metavar="STP-ID", help="将新段落插在指定段落前")
     p2.set_defaults(func=cmd_put_paragraph)
 
     p3 = sub.add_parser("put-assets", help="批量写入资产需求（自动补齐人类角色/空间/真实商品默认必填项）")

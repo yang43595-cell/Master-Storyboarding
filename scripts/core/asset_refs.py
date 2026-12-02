@@ -21,6 +21,8 @@ from typing import Iterable
 from .character_assets import (character_type, uses_wardrobe, requires_face_certification, scoped_output_requirements,
                                validate_output_plan, final_output_problems)
 from .image_technical import character_board_image_problem
+from .product_reference_pack import real_product_image_sources, resolve_product_pack
+from .project_kickoff import load_kickoff
 
 if __package__ in {"scripts.core", "core"}:
     from .acceptance_rules import (  # type: ignore
@@ -90,6 +92,14 @@ NAME_ALIASES = {
 
 def _read(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def product_image_sources(root: Path, requirement: dict) -> list[dict]:
+    """Pin the real image sources already associated with this requirement."""
+    kickoff = load_kickoff(root) or {}
+    pack = resolve_product_pack(kickoff.get("product"))
+    return [{"path": str(path), "sha256": digest(path)}
+            for path in sorted(real_product_image_sources(root, requirement, pack))]
 
 
 def confirmation_reference(root: Path, ref: str) -> tuple[Path, str]:
@@ -482,6 +492,12 @@ def _confirmed_output(root: Path, asset_id: str, output: dict, *, confirmation_c
         if not image_receipt.get("image_sha256") or image_receipt.get("agent_review") or image_receipt.get("derivation"):
             return None
         verify_image_confirmation(image_path, image_receipt, file_digest=file_digest)
+        if "product_sources" in image_receipt:
+            requirement = next((req for req in effective(current_narrative(root), read_choices(root))
+                                if req["asset_id"] == asset_id and req["category"] == "REAL_PRODUCT"), None)
+            current = product_image_sources(root, requirement) if requirement else []
+            if not image_receipt["product_sources"] or any(source not in current for source in image_receipt["product_sources"]):
+                return None
         covered_states = output.get('covered_states')
         if covered_states is not None:
             if (not isinstance(covered_states, list) or not covered_states
@@ -510,6 +526,8 @@ def _confirmed_output(root: Path, asset_id: str, output: dict, *, confirmation_c
         "candidate_id": output.get("candidate_id"),
         "path": str(image_path),
         "confirmation_ref": reference,
+        **{field: image_receipt[field] for field in ("limitations", "accepted_deviation", "product_sources")
+           if field in image_receipt and image_receipt[field] not in (None, "")},
         **identity,
         **({"sha256": image_receipt["image_sha256"]} if "image_sha256" in image_receipt else {}),
         "confirmed_at": str(receipt.get("at") or ""),
@@ -1202,8 +1220,9 @@ def require_references(root: Path, artifact_ids: list[str], shot_ids: list[str] 
                 permitted_shots = set(image_usage_shots(report.get('usage'), required=True))
             else:
                 exact = [r for r in state['user_confirmations']
-                         if r.get('kind') == 'revision-candidate'
+                         if r.get('kind') in {'revision-candidate', 'visual-supplement-confirmation'}
                          and r.get('artifact_id') == ident and is_whole_artifact(r)
+                         and r.get('revision', entry.get('revision')) == entry.get('revision')
                          and r.get('sha256') == entry['checksum'] and r.get('approval_ref')]
                 if not exact and not formal_adoption(entry, root):
                     raise ValueError('分镜图缺少绑定该版本的具体确认依据')

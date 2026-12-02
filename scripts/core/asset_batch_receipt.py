@@ -120,6 +120,9 @@ def stage_asset_candidates(project, narrative, requirements, candidates):
         }
         if item.get('final_output_id'):
             row['final_output_id'] = str(item['final_output_id'])
+        for field in ('limitations', 'accepted_deviation', 'blocking_issue'):
+            if field in item:
+                row[field] = item[field]
         staged_rows[target] = row
 
     receipts = []

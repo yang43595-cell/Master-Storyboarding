@@ -4,16 +4,16 @@ import json
 import math
 import re
 from uuid import uuid4
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from itertools import combinations, permutations
 from pathlib import Path
 
 from .artifacts import artifact_is_adopted, digest, load_manifest, project_path
-from .asset_refs import confirmed_images, resolve_final_images
-from .depth_reference_review import check_depth_coverage, check_depth_group, product_visible_frames
+from .asset_refs import resolve_confirmed_images, resolve_final_images
+from .depth_reference_review import check_depth_coverage, check_depth_group, check_depth_subclip, product_visible_frames
 from .draft_delivery import DELIVERY_RECEIPT, draft_delivery_lock, load_draft_receipt
-from .io import read_json, write_json
+from .io import project_lock, read_json, write_json
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .product_reference_pack import resolve_product_pack
@@ -25,9 +25,9 @@ from .project_kickoff import (
     require_canvas_title,
 )
 from .project_state import load_project_state
-from .recreation_assets import matches_product_rendition
+from .recreation_assets import film_state_keys, matches_product_rendition, require_film_state
 from .recreation_segments import (PLAN, PROMPTS, prompt_narrative_issue, require_segment_action, validate_prompt_sources,
-                                  require_recreation_body, segment_reference_keys, segment_steps)
+                                  require_recreation_body, require_recreation_unfrozen, segment_reference_keys, segment_steps)
 from .redframe_image_ui import _valid_face_certificate
 from .redframe_workspace import NativeTag, _image_output_path, video_generation_records
 
@@ -95,6 +95,8 @@ def _inventory_canvas(project, receipt, group_canvas):
 
 def recreation_groups(project, group_path, *, for_write=False, required_faces=None, inventory_only=False):
     """Bind exact user-selected groups to the current adopted narrative and clip plan."""
+    if for_write:
+        require_recreation_unfrozen(project, formal_delivery=True)
     group_path = group_path.resolve()
     if not group_path.is_relative_to(project):
         raise ValueError('分组稿须在当前项目内')
@@ -148,6 +150,9 @@ def recreation_groups(project, group_path, *, for_write=False, required_faces=No
     windows = product_visible_frames(plan, required=needs_review)
     if needs_review:
         check_depth_coverage(plan, windows)
+        for segment in plan['segments']:
+            if segment['mode'] == 'depth' and segment.get('motion'):
+                check_depth_subclip(project, plan, segment)
     if windows is not None:
         for group in groups['groups']:
             check_depth_group(delivery_plan, group, windows)
@@ -282,7 +287,7 @@ def _require_appearance_outputs(project, plan, product, locations=()):
         evidence = bundle['source']
         _checked_path(project, evidence['path'], evidence['sha256'])
         custom_packaging.update(bundle.get('packaging', []))
-    face_cards = {row['face_state_ref'] for row in plan['segments'] if row.get('face_application')}
+    face_cards = film_state_keys(plan)
     bindings = {}
     missing = []
     for key in appearance:
@@ -302,7 +307,17 @@ def _require_appearance_outputs(project, plan, product, locations=()):
         raise ValueError('复刻外观参考缺少正式资产输出绑定：' + '、'.join(missing))
     if len(set(bindings.values())) != len(bindings):
         raise ValueError('同一正式资产输出只能登记一个复刻参考名')
-    outputs = resolve_final_images(project, list(bindings.values()))
+    outputs = resolve_final_images(project, [binding for key, binding in bindings.items() if key not in face_cards])
+    portrait_bindings = {}
+    for key in face_cards:
+        ref = plan['references'][key]
+        portrait = ref.get('headshot_output_id')
+        if not portrait or ref['sha256'] in product_images or key in custom_packaging:
+            raise ValueError(f'{key} 须为从本角色大头照生成的独立上脸膜态图')
+        portrait_bindings[key] = f"{ref.get('headshot_asset_id', ref['asset_id'])}@{portrait}"
+    if face_cards:
+        requests = dict.fromkeys([*(bindings[key] for key in face_cards), *portrait_bindings.values()])
+        outputs.update(resolve_confirmed_images(project, list(requests)))
     for key, binding in bindings.items():
         ref = plan['references'][key]
         output = outputs[binding]
@@ -317,19 +332,7 @@ def _require_appearance_outputs(project, plan, product, locations=()):
                             for k in ("living_detail", "product_placement"))):
                 raise ValueError(f"{key} 须核对广角全景、具体生活痕迹及台面产品摆放（无产品写明）")
         if key in face_cards:
-            portrait = ref.get("headshot_output_id")
-            if (not portrait or portrait == ref["output_id"] or _media_kind({"path": ref["path"]}) != "image"
-                    or ref["sha256"] in product_images or key in custom_packaging):
-                raise ValueError(f"{key} 须为从本角色大头照生成的独立上脸膜态图")
-            actor = ref.get("headshot_asset_id", ref["asset_id"])
-            confirmed = confirmed_images(project, requests=[f"{actor}@{portrait}"]).get(actor, {})
-            portraits = [out for out in confirmed.get("outputs", []) if out["output_id"] == portrait]
-            if confirmed.get("status") != "confirmed" or len(portraits) != 1:
-                raise ValueError(f"{key} 缺少角色已确认的大头照")
-            source, = portraits
-            if (source.get("output_kind") != "大头照" or source["sha256"] != ref.get("headshot_sha256")
-                    or source["sha256"] == ref["sha256"]):
-                raise ValueError(f"{key} 上脸膜态卡的大头照来源或字节不符")
+            require_film_state(key, ref, output, outputs[portrait_bindings[key]])
     return face_cards | {key for key, binding in bindings.items() if outputs[binding].get("requires_face_certification")}
 
 
@@ -689,7 +692,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         raise ValueError('画布对齐或重建与 --append-revision 分开执行')
     if sync_canvas and rebuild_segments:
         raise ValueError('--sync-canvas 与 --rebuild-segment 请分开执行')
-    with draft_delivery_lock(project), ExitStack() as session:
+    with (nullcontext() if sync_canvas else project_lock(project)), draft_delivery_lock(project), ExitStack() as session:
         if sync_canvas:
             return _sync_recreation_canvas(project, group_path, load_draft_receipt(project), host_browser)
         source = {'group_path': str(group_path.resolve().relative_to(project)), 'group_sha256': digest(group_path)}

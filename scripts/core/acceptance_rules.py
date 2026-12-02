@@ -8,7 +8,7 @@ from pathlib import Path
 from . import confirmation_scope
 from .confirmation_scope import SCOPE_ID_FIELDS, image_usage_shots
 from .io import canonical_json_bytes, project_lock, read_json, sha256_file, sha256_json, utc_now
-from .manifest_store import digest, load_manifest, project_path
+from .manifest_store import digest, load_manifest, project_path, voice_reference_manifest_path
 from .project_state import load_project_state, write_project_state
 from .quality_evidence import validate_image_evidence
 from .revision_store import formal_adoption as _store_formal_adoption, require_production
@@ -395,11 +395,39 @@ def _whole_artifact_receipt(receipt):
     return confirmation_scope.is_whole_artifact(receipt)
 
 
+def _confirmed_voice_snapshot(entry, state, root, *, file_digest, read_json_fn):
+    root = Path(root).resolve()
+    path = project_path(root, entry.get("path_or_url", ""))
+    approval = entry.get("confirmation_ref")
+    if (entry["artifact_id"] not in state["current_artifacts"] or not path.is_relative_to(root)
+            or not path.is_file() or not _text(approval)):
+        return False
+    manifest_path = voice_reference_manifest_path(root).resolve()
+    if not manifest_path.is_relative_to(root):
+        return False
+    try:
+        character = entry["logical_id"].removeprefix("voice.character.")
+        matches = [row for row in read_json_fn(manifest_path)["assignments"]
+                   if row.get("character_id") == character and row.get("status") == "current"]
+        if len(matches) != 1:
+            return False
+        selected = matches[0]
+        return (selected.get("confirmed_by_user") is True and selected.get("approval_ref") == approval
+                and (selected.get("authorization") or {}).get("status") == "authorized"
+                and project_path(root, selected.get("snapshot_path", "")) == path
+                and selected.get("sha256") == file_digest(path))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 def artifact_is_confirmed(entry, state, root=None, *, file_digest=digest, read_json_fn=read_json):
     if entry.get("candidate_test") or state.get("candidate_test"):
         return False
     if entry.get("status") != "current" or entry.get("user_approved") is not True:
         return False
+    if entry.get("type") == "voice_reference" and str(entry.get("logical_id")).startswith("voice.character."):
+        return bool(root and _confirmed_voice_snapshot(entry, state, root,
+                                                      file_digest=file_digest, read_json_fn=read_json_fn))
     artifact_id = entry.get("artifact_id")
     for receipt in state.get("user_confirmations", []):
         if not _whole_artifact_receipt(receipt):
@@ -408,6 +436,13 @@ def artifact_is_confirmed(entry, state, root=None, *, file_digest=digest, read_j
             return True
         if (receipt.get("kind") == "revision-candidate"
                 and receipt.get("artifact_id") == artifact_id
+                and receipt.get("sha256") == entry.get("checksum")
+                and receipt.get("approval_ref")):
+            return True
+        if (entry.get("type") == "visual-supplement-image"
+                and receipt.get("kind") == "visual-supplement-confirmation"
+                and receipt.get("artifact_id") == artifact_id
+                and receipt.get("revision") == entry.get("revision")
                 and receipt.get("sha256") == entry.get("checksum")
                 and receipt.get("approval_ref")):
             return True
@@ -474,7 +509,17 @@ def validate_current_dependencies(
             except (OSError, ValueError) as exc:
                 raise ValueError("依赖来源 JSON 不可读：" + str(path)) from exc
         named = {"narrative.package": "source_narrative", "storyboard.package": "source_storyboard"}
-        required = set(deps) | {lid for lid, field in named.items() if field in payload}
+        refs = {lid: payload[field] for lid, field in named.items() if field in payload}
+        if "source_voice_references" in payload:
+            voice_refs = payload["source_voice_references"]
+            if (not isinstance(voice_refs, list) or any(not isinstance(ref, dict)
+                    or not str(ref.get("logical_id")).startswith("voice.character.") or not _text(ref.get("sha256"))
+                    for ref in voice_refs)):
+                raise ValueError("声音参考须绑定准确的角色和快照字节")
+            refs.update({ref["logical_id"]: ref for ref in voice_refs})
+            if len(voice_refs) != len({ref["logical_id"] for ref in voice_refs}):
+                raise ValueError("声音参考角色重复")
+        required = set(deps) | refs.keys()
         for logical_id in sorted(required):
             matches = [a for a in manifest.get("artifacts", [])
                        if a.get("logical_id") == logical_id and a.get("status") == "current"]
@@ -486,7 +531,7 @@ def validate_current_dependencies(
             source_path = project_path(root, source.get("path_or_url", ""))
             if not source_path.is_file() or (source.get("checksum") and file_digest(source_path) != source["checksum"]):
                 raise ValueError("上游文件缺失或已偏离登记字节：" + logical_id)
-            ref = payload.get(named.get(logical_id, ""))
+            ref = refs.get(logical_id)
             if ref is not None:
                 if not isinstance(ref, dict) or ref.get("revision") != source.get("revision"):
                     raise ValueError("来源修订与 current 上游不一致：" + logical_id)
@@ -494,6 +539,8 @@ def validate_current_dependencies(
                     raise ValueError("来源身份与 current 上游不一致：" + logical_id)
                 if ref.get("path") and project_path(root, ref["path"]) != source_path:
                     raise ValueError("来源路径与 current 上游不一致：" + logical_id)
+                if logical_id.startswith("voice.character.") and file_digest(source_path) != ref["sha256"]:
+                    raise ValueError("声音快照字节与登记引用不一致：" + logical_id)
             visit(source)
         visiting.remove(ident)
         checked.add(ident)

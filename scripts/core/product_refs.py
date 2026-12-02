@@ -6,8 +6,9 @@ import json
 import re
 from pathlib import Path
 
-from .asset_refs import current_narrative
+from .asset_refs import current_narrative, product_image_sources
 from .artifacts import project_path
+from .product_reference_pack import project_product_photo
 from .delivery_files import validate_required_files, discover_dependencies, check_package_files, DEFAULT_MAX_PACKAGE_BYTES
 from .asset_choice_rules import effective, read_choices
 
@@ -17,6 +18,11 @@ PRODUCT_MARKER = re.compile(r"PRODUCT_VISUAL_INPUT:\s*REAL_PRODUCT\b")
 PRODUCT_REFERENCE = re.compile(
     r"(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|assets[\\/])"
     r'[^`"|\r\n]*product-references[\\/][^`"|\r\n]+?\.(?:png|jpg|jpeg|webp)',
+    re.IGNORECASE,
+)
+ORIGINAL_PRODUCT_PHOTO = re.compile(
+    r'(?:(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|/)[^`"|\r\n]*?)?'
+    r'01_原始资料[\\/][^`"|\r\n]+?\.(?:png|jpg|jpeg|webp)',
     re.IGNORECASE,
 )
 
@@ -44,6 +50,8 @@ def validate_documents(project: Path, directory: Path) -> list[str]:
     """
     errors: list[str] = []
     categories: dict[str, str] | None = None
+    requirements: dict[str, dict] = {}
+    product_sources: dict[str, set[Path]] = {}
     source_error: str | None = None
     documents, coverage_errors = _documents(directory, {'.md', '.json'})
     if coverage_errors:
@@ -76,9 +84,9 @@ def validate_documents(project: Path, directory: Path) -> list[str]:
             try:
                 narrative = current_narrative(project)
                 # Excluding an image does not erase the story object's category.
-                categories = {a['asset_id']: a['category'] for a in narrative['asset_requirements']}
-                categories.update({a['asset_id']: a['category']
-                                   for a in effective(narrative, read_choices(project))})
+                requirements = {row['asset_id']: row for row in narrative['asset_requirements']}
+                requirements.update({row['asset_id']: row for row in effective(narrative, read_choices(project))})
+                categories = {asset_id: row['category'] for asset_id, row in requirements.items()}
             except (OSError, ValueError, KeyError) as exc:
                 source_error = str(exc)
         if ids and source_error:
@@ -87,18 +95,39 @@ def validate_documents(project: Path, directory: Path) -> list[str]:
             unknown = sorted(ids - categories.keys())
             if unknown:
                 errors.append(f'{path.name}: 未登记的资产编号：{", ".join(unknown)}')
-        product_used = structured_product or PRODUCT_MARKER.search(text) or any(
-            (categories or {}).get(asset_id) == 'REAL_PRODUCT' for asset_id in ids
-        )
+        product_ids = {asset_id for asset_id in ids if (categories or {}).get(asset_id) == 'REAL_PRODUCT'}
+        product_used = structured_product or PRODUCT_MARKER.search(text) or product_ids
         if not product_used:
             continue
-        refs = PRODUCT_REFERENCE.findall(text)
-        if not refs:
-            errors.append(f'{path.name}: REAL_PRODUCT 出镜但未引用 product-references 真实图片')
-        for raw in refs:
+        packed = PRODUCT_REFERENCE.findall(text)
+        originals = ORIGINAL_PRODUCT_PHOTO.findall(text)
+        if not (packed or originals):
+            errors.append(f'{path.name}: REAL_PRODUCT 出镜但未引用 product-references 或 01_原始资料真实图片')
+        existing = set()
+        for raw in packed:
             ref = project_path(project, raw)
             if not ref.is_file():
+                # Installed pack files use repository-relative paths.
+                ref = project_path(Path(__file__).resolve().parents[2], raw)
+            if ref.is_file():
+                existing.add(ref)
+            else:
                 errors.append(f'{path.name}: 产品参考图片不存在：{raw}')
+        for raw in originals:
+            if (ref := project_product_photo(project, raw)) is not None:
+                existing.add(ref)
+            else:
+                errors.append(f'{path.name}: 产品实拍图须存在于项目 01_原始资料：{raw}')
+        for asset_id in sorted(product_ids):
+            if asset_id not in product_sources:
+                try:
+                    product_sources[asset_id] = {Path(source['path'])
+                                                 for source in product_image_sources(project, requirements[asset_id])}
+                except (OSError, ValueError) as exc:
+                    errors.append(f'{path.name}: {asset_id} 产品来源无法核对：{exc}')
+                    product_sources[asset_id] = set()
+            if not existing & product_sources[asset_id]:
+                errors.append(f'{path.name}: {asset_id} 未引用该 AST 登记的真实产品图片')
     return errors
 
 
@@ -115,7 +144,7 @@ def _json_string_fields(value, pointer=()):
 
 def validate_image_documents(project: Path, directory: Path) -> list[str]:
     """Generic image path existence for JSON fields/body and legacy MD/TXT."""
-    prefixes = r'(?:05_分镜|04_资产|02_正式分镜图|06_参考帧与临时素材|assets[\\/]product-references)'
+    prefixes = r'(?:01_原始资料|05_分镜|04_资产|02_正式分镜图|06_参考帧与临时素材|assets[\\/]product-references)'
     pattern = re.compile(r'(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|' + prefixes
                          + r'[\\/])[^`"|()\s]+?\.(?:png|jpg|jpeg|webp)', re.I)
     extension = re.compile(r'\.(?:png|jpg|jpeg|webp)$', re.I)

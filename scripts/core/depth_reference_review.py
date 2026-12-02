@@ -1,5 +1,11 @@
 """Check source windows and prompt exclusions for depth-reference delivery."""
 
+import json
+import subprocess
+from fractions import Fraction
+
+from .media_types import media_tool
+
 DEPTH_REFERENCE_EXCLUSION = (
     "深度视频只参考构图、机位、运镜、站位和动作节拍。"
     "忽略其中的字幕、贴纸、界面文字、水印，不沿用参考原声。"
@@ -30,30 +36,46 @@ def require_product_free_window(start, end, windows, label):
 
 
 def check_depth_coverage(plan, windows):
-    """Keep normal shots out of the product-only portions of a generation group."""
-    ordered = sorted(windows)
+    """Exclude source-product frames from depth, whatever the target segment depicts."""
     for segment in plan["segments"]:
         mode = segment["mode"]
-        start, end = segment["frames"]
         label = segment["id"]
+        if mode == "depth":
+            require_product_free_window(*segment["frames"], windows, label)
         if mode == "text":
             reason = segment.get("depth_omission_reason")
             if not isinstance(reason, str) or not reason.strip():
                 raise ValueError(f"{label} 未保留剧情深度，须补深度或登记本窗缺少可用深度的具体原因")
-            if any(start < right and end > left for left, right in ordered):
-                raise ValueError(f"{label} 的纯剧情窗覆盖产品段排除窗，段内插镜沿同一产品段写词")
-        if mode not in {"product", "product-display"}:
-            continue
-        covered_until = start
-        for left, right in ordered:
-            if left > covered_until or covered_until >= end:
-                break
-            covered_until = max(covered_until, right)
-        if covered_until < end:
-            raise ValueError(
-                f"{label} 自第 {covered_until} 帧起超出已登记的产品段排除窗，"
-                "核对连续产品段起止，独立剧情才另用深度"
-            )
+
+
+def check_depth_subclip(project, plan, segment, *, ffprobe="ffprobe"):
+    """Probe the entire registered upload, not just the window used in the prompt."""
+    sid = segment["id"]
+    start, end = segment["frames"]
+    ref = plan["references"][segment["motion"]]
+    length = end - start
+    recovery = f"请运行 prepare_depth_clips.py --segment-id {sid}，并将输出按本段重新登记"
+    if (ref.get("source_start_frame") != start or ref.get("frame_count") != length
+            or segment["reference_frames"] != [0, length]):
+        raise ValueError(f"{sid} 登记参考覆盖母片或其他帧窗，须使用本段深度裁片。{recovery}")
+    path = project / ref["path"]
+    try:
+        output = subprocess.run(
+            [media_tool(ffprobe), "-v", "error", "-protocol_whitelist", "file", "-count_frames", "-select_streams",
+             "V:0", "-show_entries",
+             "stream=nb_read_frames,avg_frame_rate", "-of", "json", str(path)],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+        stream, = json.loads(output.stdout)["streams"]
+        frames = int(stream["nb_read_frames"])
+        fps = Fraction(stream["avg_frame_rate"])
+    except FileNotFoundError as exc:
+        raise ValueError(f"{sid} 需要 ffprobe 核实正式上传的深度裁片") from exc
+    except (subprocess.SubprocessError, KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError(f"{sid} 无法读取深度裁片的实际帧数或帧率。{recovery}") from exc
+    if frames != length or abs(float(fps) - plan["fps"]) > 0.01:
+        raise ValueError(f"{sid} 实际深度片为 {frames} 帧、{float(fps):g} fps，登记窗为 {length} 帧、"
+                         f"{plan['fps']:g} fps。{recovery}")
 
 
 def check_depth_group(plan, group, windows):

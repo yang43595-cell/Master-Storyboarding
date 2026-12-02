@@ -80,7 +80,7 @@ def invalidate_changed_source(root, record, output_id, checksum, gaps, receipt, 
 
 
 def _shown_finals(root, ast, output, cache):
-    """Read pre-existing chat receipts that assigned a wardrobe to a specific board."""
+    """Read chat receipts assigning an approved source to a specific board."""
     ref, _ = _receipt(root, output["confirmation_ref"], cache)
     target = ast + "@" + output["output_id"]
     result = set()
@@ -95,6 +95,11 @@ def _shown_finals(root, ast, output, cache):
     return result
 
 
+def _wardrobe_targets(root):
+    return {ast: record["outputs"] for ast, record in asset_refs.read_choices(root).get(
+        "additional_character_boards", {}).items()}
+
+
 def round_board_source_gaps(root, assets, candidates):
     """Check that every outstanding outfit can be assembled after this single human review."""
     new = {}
@@ -103,6 +108,7 @@ def round_board_source_gaps(root, assets, candidates):
         new.setdefault(ast, {})[output] = item
     gaps = []
     cache = {}
+    wardrobe_targets = _wardrobe_targets(root)
     for ast, asset in assets.items():
         required = set(asset.get("required_board_ids", []))
         if not required:
@@ -118,7 +124,8 @@ def round_board_source_gaps(root, assets, candidates):
             if o.get("output_kind") in CLOTHES:
                 clothes.update(_shown_finals(root, ast, o, cache))
         for final in sorted(remaining):
-            missing = ([] if head else ["同角色大头照"]) + ([] if final in clothes else ["绑定本造型的服装源图"])
+            base = wardrobe_targets.get(ast, {}).get(final, final)
+            missing = ([] if head else ["同角色大头照"]) + ([] if {final, base} & clothes else ["绑定本造型的服装源图"])
             if missing:
                 gaps.append(dict(target=ast + "@" + final, status="pending", issue="尚缺" + "、".join(missing)))
     return gaps
@@ -134,7 +141,9 @@ def plans(root, selection, specs):
         explicit[ast, final] = (head, outfit)
     scope = list(dict.fromkeys(ast for ast, _ in explicit)) if explicit else list(raw_assets)
     contract = asset_refs.character_output_contract(root, scope)
+    wardrobe_targets = _wardrobe_targets(root)
     requests = [ast + "@" + output for (ast, final), pair in explicit.items() for output in (*pair, final)]
+    requests.extend(ast for ast, final in explicit if final in wardrobe_targets.get(ast, {}))
     available = asset_refs.confirmed_images(root, requests=requests or list(contract),
                                             file_digest=artifacts.cache_file_digests(check_for_changes=True))
     decisions, issues = asset_refs._output_decisions(root)
@@ -155,6 +164,7 @@ def plans(root, selection, specs):
             if kind != BOARD or (explicit and (ast, final) not in explicit):
                 continue
             target = ast + "@" + final
+            base = wardrobe_targets.get(ast, {}).get(final, final)
             if decisions.get((ast, final), {}).get("status") == "rejected":
                 pending.append(target)
                 continue
@@ -171,14 +181,32 @@ def plans(root, selection, specs):
                 if head.get("output_kind") != HEAD or outfit.get("output_kind") not in CLOTHES:
                     raise ValueError("两张来源须为同一角色当前已确认的头照和服装：" + target)
             else:
-                pairs = [o for o in outfits if final in _shown_finals(root, ast, o, cache)]
-                if len(heads) != 1 or len(pairs) != 1:
+                pairs = [o for o in outfits if {final, base} & _shown_finals(root, ast, o, cache)]
+                assigned_heads = [o for o in heads if final in _shown_finals(root, ast, o, cache)]
+                if not assigned_heads and final == base:
+                    assigned_heads = [o for o in heads if not _shown_finals(root, ast, o, cache)]
+                if len(assigned_heads) != 1 or len(pairs) != 1:
                     pending.append(target)
                     continue
-                head, outfit = heads[0], pairs[0]
+                head, outfit = assigned_heads[0], pairs[0]
             linked = _shown_finals(root, ast, outfit, cache)
-            if linked and final not in linked:
+            if (linked or base != final) and not {final, base} & linked:
                 raise ValueError("服装确认时登记的最终人物板与目标不同：" + target)
+            if base != final:
+                base_sources = source_links(root, ast, raw_outputs[base], cache) if base in raw_outputs else []
+                base_head = base_sources[0] if base_sources else {}
+                if len(base_sources) == 2 and outfit["output_id"] != base_sources[1]["output_id"]:
+                    raise ValueError("追加人物板须复用原板的已确认服装源图：" + target)
+                if not base_head:
+                    original_heads = [o for o in heads if base in _shown_finals(root, ast, o, cache)]
+                    if not original_heads and explicit:
+                        original_heads = [o for o in heads if o["output_id"] != head["output_id"]]
+                    base_head = original_heads[0] if len(original_heads) == 1 else {}
+                if not base_head or base_head.get("sha256") == head["sha256"]:
+                    if explicit:
+                        raise ValueError("追加人物板须与原板同服装、不同已确认头照：" + target)
+                    pending.append(target)
+                    continue
             sources = [dict(output_id=o["output_id"], path=project_file(root, o["path"]).relative_to(root).as_posix(),
                             sha256=o["sha256"], confirmation_ref=o["confirmation_ref"]) for o in (head, outfit)]
             if existing:
@@ -190,7 +218,7 @@ def plans(root, selection, specs):
     return ready, reused, pending
 
 
-BOARD_LAYOUT = "full_left_head_v2"
+BOARD_LAYOUT = "full_left_head_v3"
 
 
 def _trim_headshot_border(image: Image.Image) -> Image.Image:
@@ -222,7 +250,9 @@ def _trim_headshot_border(image: Image.Image) -> Image.Image:
     right = w - 1
     while right > left and all(_is_border(right, y) for y in range(top, bottom + 1)):
         right -= 1
-    has_outer_mat = bottom < h - 1 or (left > 0 and right < w - 1)
+    # A white studio background or clothing can fill one edge. A mat must form
+    # a complete rectangle surrounding the photo before any edge is removed.
+    has_outer_mat = top > 0 and bottom < h - 1 and left > 0 and right < w - 1
     cw, ch = right + 1 - left, bottom + 1 - top
     if not has_outer_mat or cw < w * 0.4 or ch < h * 0.4:
         return image
@@ -270,7 +300,8 @@ def render(root, spec):
             if not (300 < min(width, canvas_height) <= max(width, canvas_height) < 6000 and width > canvas_height):
                 raise ValueError("源图比例不适合人物横向拼版")
             mode = "RGBA" if any(image.mode == "RGBA" for image in (head, outfit)) else "RGB"
-            board = Image.new(mode, (width, canvas_height), outfit.getpixel((0, 0)))
+            white = (255, 255, 255, 255) if mode == "RGBA" else (255, 255, 255)
+            board = Image.new(mode, (width, canvas_height), white)
             board.paste(head.resize((head_w, canvas_height), Image.Resampling.LANCZOS), (0, 0))
             board.paste(outfit.resize((outfit_w, outfit_h), Image.Resampling.LANCZOS),
                         (head_w, (canvas_height - outfit_h) // 2))

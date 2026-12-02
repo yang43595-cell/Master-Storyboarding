@@ -87,6 +87,18 @@ def test_approved_outfit_replacement_only_recomposes_its_board(tmp_path, monkeyp
     assert not read_json(Path(last["manifest"]))["scope_gaps"]
     confirm([("FACE", "大头照", None, "black")], "new identity photo")
     assert {r["target"].split("@")[1] for r in boards()["items"]} == {"DAY", "NIGHT"}
+    boards(boards()["shown"])
+    choices_path = root / "04_资产/资产需求调整.json"
+    write_json(choices_path, {**review.asset_refs.read_choices(root), "additional_character_boards": {ast: {
+        "source_revision": "R01", "evidence": "用户确认只替换头像", "outputs": {"DAY-BARE": "DAY"},
+    }}})
+    confirm([("FACE-BARE", "大头照", "DAY-BARE", "purple")], "variant identity photo")
+    variant = boards()
+    candidate, = variant["items"]
+    assert candidate["target"] == f"{ast}@DAY-BARE"
+    assert [source["output_id"] for source in candidate["sources"]] == ["FACE-BARE", "JACKET"]
+    with pytest.raises(ValueError, match="不同已确认头照"):
+        boards(specs=[(f"{ast}@DAY-BARE", "FACE", "JACKET")])
 
 
 def test_matted_headshot_and_wide_outfit_keep_headshot_full_bleed_left(tmp_path):
@@ -110,7 +122,7 @@ def test_matted_headshot_and_wide_outfit_keep_headshot_full_bleed_left(tmp_path)
     head_path = root / "head.png"
     head.save(head_path)
     outfit_path = root / "outfit.png"
-    Image.new("RGB", (1672, 941), (255, 255, 255)).save(outfit_path)
+    Image.new("RGB", (1672, 941), (248, 248, 248)).save(outfit_path)
 
     rows = [
         dict(target=f"{ast}@HEAD", path=head_path.name, sha256=artifacts.digest(head_path),
@@ -132,3 +144,10 @@ def test_matted_headshot_and_wide_outfit_keep_headshot_full_bleed_left(tmp_path)
         assert board.width / board.height < 2.5
         assert board.getpixel((0, 0)) == (180, 140, 130)
         assert board.getpixel((0, board.height - 1)) == (180, 140, 130)
+        assert board.getpixel((board.width - 1, 0)) == (255, 255, 255)
+
+
+def test_headshot_with_white_floor_keeps_original_scene():
+    head = Image.new("RGB", (120, 160), (250, 250, 250))
+    head.paste((130, 180, 160), (0, 0, 120, 140))
+    assert review.boards._trim_headshot_border(head).size == head.size

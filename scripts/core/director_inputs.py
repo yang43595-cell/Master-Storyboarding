@@ -66,6 +66,7 @@ def job_input(project, plan, index, entry):
     rows = plan["segments"]
     row = rows[index]
     keys = [row["motion"]] if row.get("motion") else []
+    keys.extend(row.get("technique_refs", []))
     keys.extend(row.get("appearance", []))
     neighbors = []
     for i in (index - 1, index + 1):
@@ -119,12 +120,22 @@ def return_binding(row, refs, job_hash):
     motion, appearance = row["motion"], row["appearance"]
     if not isinstance(appearance, list) or any(not isinstance(key, str) or not key for key in appearance):
         raise ValueError("局部回传的外观参考无效")
-    if row["mode"] == "product-display":
-        if motion is not None or row["reference_frames"] != [] or not appearance:
-            raise ValueError("商品展示回传须有外观参考且不带动作或参考帧")
+    technique = row.get("technique_refs", [])
+    if not isinstance(technique, list) or any(not isinstance(key, str) or not key for key in technique):
+        raise ValueError("局部回传的实操手法参考无效")
+    if row["mode"] in {"text", "product-display"}:
+        if (motion is not None or row["reference_frames"] != [] or technique
+                or (row["mode"] == "product-display" and not appearance)):
+            raise ValueError("文字或展示回传不带动作或参考帧，商品展示须带外观参考")
         keys = appearance
-    else:
+        if row["mode"] == "text":
+            selected.append(row.get("depth_omission_reason"))
+    elif row["mode"] in {"depth", "product"}:
         if not isinstance(motion, str) or not motion:
             raise ValueError("局部回传缺准确动作参考")
-        keys = [motion, *appearance]
+        keys = [motion, *technique, *appearance]
+        if technique:
+            selected.append(technique)
+    else:
+        raise ValueError("未知的局部回传模式")
     return sha256_json([job_hash, selected, [refs[key] for key in keys]])

@@ -44,14 +44,14 @@ def test_single_revision_preview_uses_approved_source_only(tmp_path, monkeypatch
         revision.main(args)
 
 
-def test_revision_grant_accepts_short_55_name_and_rejects_50(tmp_path, monkeypatch):
+def test_revision_grant_accepts_aliases_and_rejects_a_different_model(tmp_path, monkeypatch):
     args = inputs(tmp_path, monkeypatch, storyboard=True)
     kickoff = revision.load_kickoff(tmp_path)
     monkeypatch.setattr(revision, 'load_kickoff', lambda _: kickoff)
     kickoff['image_generation']['model'] = 'Seedream 5.5'
     assert revision.main(args)['submits'] == 0
     kickoff['image_generation']['model'] = 'Seedream 5.0 Pro'
-    with pytest.raises(ValueError, match='沿用已实测的 Seedream 5.5'):
+    with pytest.raises(ValueError, match='当前生图授权'):
         revision.main(args)
 
 
@@ -135,6 +135,25 @@ def test_prepare_request_patches_only_one_scene_and_keeps_original(tmp_path):
     assert read_json(p)==old
     with pytest.raises(ValueError, match='未唯一命中'):
         revision.main(args[:-2]+['不存在','换措辞'])
+
+
+def test_prepare_request_uses_singular_create_target_and_separate_output(tmp_path, monkeypatch):
+    args = inputs(tmp_path, monkeypatch, storyboard=True)
+    previous = tmp_path / "上一版.json"
+    source = tmp_path / "首次生成.json"
+    original = {"target": "SHOT-11", "prompt": "角色坐下。", "source_files": ["已确认.png"], "output_path": "旧图.png"}
+    write_json(source, original)
+    write_json(previous, {**read_json(previous), "request_sha256": sha256_file(source)})
+    destination = "独立修订.json"
+    prepared = revision.main(["prepare-request", "--project", str(tmp_path), "--previous", previous.name,
+                              "--from-request", source.name, "--request", destination,
+                              "--new-prompt", "角色站到左侧。"])
+    assert prepared["target"] == "SHOT-11"
+    result = read_json(tmp_path / destination)
+    assert result["target"] == "SHOT-11" and "output_path" not in result
+    args[args.index("修订请求.json")] = destination
+    assert revision.main(args)["submits"] == 0
+    assert read_json(source) == original
 
 
 def test_canvas_creation_only_is_serialized_across_requests(tmp_path, monkeypatch):
@@ -246,6 +265,9 @@ def test_configure_selects_seedream_variant_and_skips_matching_data(model_code, 
 
 
 def test_create_apply_fits_viewport_reuses_hashed_source_and_downloads_output(tmp_path, monkeypatch):
+    from scripts.core import redframe_image_ui
+
+    monkeypatch.setattr(redframe_image_ui, "_project_face_asset", lambda *_: False)
     reused_src, new_src = tmp_path / '旧参考.png', tmp_path / '新参考.png'
     reused_src.write_bytes(b'reused-bytes')
     new_src.write_bytes(b'new-bytes')
@@ -327,3 +349,37 @@ def test_create_apply_fits_viewport_reuses_hashed_source_and_downloads_output(tm
     assert ensured == [('AST-CH-01', '大头照', 'node-uploaded', sha256_file(new_src))]
     assert connects == [('node-reused', 'gen-new'), ('node-uploaded', 'gen-new')]
     assert read_json(tmp_path / '新回执.json')['file'] == res['file']
+    second = revision.main(['create', '--project', str(tmp_path), '--request', '制作请求.json',
+                            '--receipt', '另一本回执.json', '--output', '另一成图.png', '--apply'], host_browser=True)
+    assert second == res
+    assert not (tmp_path / '另一本回执.json').exists()
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("大头照", "3:4"), ("服装三视图", "4:3")])
+def test_create_uses_asset_ratios_and_checks_the_model_grant(tmp_path, monkeypatch, kind, expected):
+    inputs(tmp_path, monkeypatch)
+    kickoff = revision.load_kickoff(tmp_path)
+    kickoff["canvas"]["canvas_title"] = "进行中/测试开场/碳酸"
+    kickoff["canvas"]["aspect_ratio"] = "9:16"
+    monkeypatch.setattr(revision, "load_kickoff", lambda _: kickoff)
+    request = tmp_path / "first.json"
+    spec = {"target": "AST-HALL@FIRST", "output_kind": kind, "prompt": "具体画面", "output_path": "成图.png"}
+    write_json(request, spec)
+    assert revision.create_plan(tmp_path, request)["settings"]["ratio"] == expected
+    write_json(request, {**spec, "settings": {"model": "Seedream 5.0"}})
+    with pytest.raises(ValueError, match="授权"):
+        revision.create_plan(tmp_path, request)
+
+
+def test_creation_and_revision_share_production_isolation(tmp_path, monkeypatch):
+    from test_candidate_test_mode import setup
+
+    setup(tmp_path)
+    revise = inputs(tmp_path, monkeypatch, storyboard=True)
+    create = ['create', '--project', str(tmp_path), '--request', '修订请求.json',
+              '--receipt', 'first.json', '--output', 'candidate.png']
+    for args in (create, revise):
+        with pytest.raises(ValueError, match="候选测试"):
+            revision.main([*args, '--apply'], host_browser=True)
+    assert not (tmp_path / "first.json").exists()
+    assert not (tmp_path / "新候选.json").exists()

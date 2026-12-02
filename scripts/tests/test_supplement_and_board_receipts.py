@@ -3,10 +3,12 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from scripts import asset_stage_cli, visual_stage_cli
 from scripts.core.io import read_json, sha256_file, write_json
 from scripts.core.manifest_store import MANIFEST_PATH, load_manifest
+from scripts.core.project_state import new_project_state, write_project_state
 from scripts.core.quality_rules import IMAGE_ASPECTS
 from scripts.core.revision_store import CONTROL_RELATIVE, CONTROL_SCHEMA_VERSION
 
@@ -14,19 +16,27 @@ from scripts.core.revision_store import CONTROL_RELATIVE, CONTROL_SCHEMA_VERSION
 @pytest.fixture
 def visual_project(tmp_path):
     artifacts = []
+    storyboard = {"project_id": "synthetic", "scenes": [{"shots": [{"shot_id": "S01-001"}, {"shot_id": "S01-002"}]}]}
     for logical, path in (("storyboard.package", "director.json"), ("visual.asset.manifest", "assets.json")):
-        write_json(tmp_path / path, {})
+        write_json(tmp_path / path, storyboard if logical == "storyboard.package" else {})
         artifacts.append({"logical_id": logical, "artifact_id": logical + "-01", "revision": "R01",
                           "type": logical, "path_or_url": path, "status": "current",
-                          "checksum": sha256_file(tmp_path / path)})
+                          "checksum": sha256_file(tmp_path / path), "user_approved": True})
     write_json(tmp_path / MANIFEST_PATH, {"artifacts": artifacts})
-    (tmp_path / "old.png").write_bytes(b"old pixels")
-    (tmp_path / "new.png").write_bytes(b"new pixels")
+    state = new_project_state()
+    state.update(current_artifacts=[art["artifact_id"] for art in artifacts],
+                 user_confirmations=[{"artifact_ids": [art["artifact_id"]], "approval_ref": "test:user"}
+                                     for art in artifacts])
+    write_project_state(tmp_path, state)
+    Image.new("RGB", (5, 6), "red").save(tmp_path / "old.png")
+    Image.new("RGB", (5, 6), "blue").save(tmp_path / "new.png")
     item = {"artifact_id": "SUP-01", "logical_id": "visual.supplement.a", "revision": "R01",
             "request_path": "05_分镜/request.json", "source_shot_ids": ["S01-001"], "image_path": "old.png",
             "observation": "镜面左上角映出侧脸，手指未遮住镜面。"}
-    write_json(tmp_path / item["request_path"], {"existing_references": [{"path": "old.png"}]})
-    ctx = {"dir_entry": artifacts[0], "dir_sha256": artifacts[0]["checksum"], "kickoff": {}}
+    ctx = {"dir_entry": artifacts[0], "dir_sha256": artifacts[0]["checksum"], "kickoff": {}, "storyboard": storyboard}
+    visual_stage_cli._save_one_check(tmp_path, ctx, {
+        **item, "request_id": "VS-01", "decision": "request_supplement"
+    }, item["request_path"])
     return tmp_path, ctx, item
 
 
@@ -89,7 +99,8 @@ def test_registration_preserves_observed_checks_or_leaves_candidate_unchecked(vi
     with pytest.raises(SystemExit, match="observation"):
         register(project, ctx, {**rebind, "image_path": "new.png"})
     # Same image hash alone does not validate a stale upstream evidence receipt.
-    write_json(project / item["request_path"], {"changed": True})
+    request = project / item["request_path"]
+    write_json(request, {**read_json(request), "target_state": "另一个状态"})
     with pytest.raises(SystemExit, match="observation"):
         register(project, ctx, rebind)
 
@@ -150,3 +161,83 @@ def test_awaiting_candidate_change_is_reused_only_for_its_supplement(visual_proj
     rc.commit_change(project, change_id="CHG-SUP")
     assert read_json(downstream)["existing_references"] == [{"ref_id": "SUP-NEXT", "path": "new.png"}]
     assert read_json(downstream)["relationship_reference"]["sha256"] == sha256_file(project / "new.png")
+
+
+def test_save_check_preserves_pinned_relationship_and_requires_actual_observation(visual_project):
+    project, ctx, item = visual_project
+    base = {"request_id": "VS-02", "source_shot_ids": item["source_shot_ids"]}
+    save = visual_stage_cli._save_one_check
+    with pytest.raises(SystemExit, match="observation"):
+        save(project, ctx, {**base, "decision": "no_supplement", "observation": " "})
+    relationship = {"ref_id": "SUP-00", "sha256": sha256_file(project / "old.png")}
+    reuse = {**base, "decision": "reuse_existing", "relationship_reference": relationship,
+             "existing_references": [{"kind": "confirmed_supplement", "ref_id": "SUP-00",
+                                      "path": "old.png", "coverage": "镜面与人物站位"}]}
+    with pytest.raises(SystemExit, match="observation"):
+        save(project, ctx, reuse)
+    record = save(project, ctx, {**reuse, "observation": item["observation"]})
+    assert read_json(project / record["saved"])["relationship_reference"] == relationship
+    with pytest.raises(SystemExit, match="return_upstream.reason"):
+        save(project, ctx, {**base, "decision": "return_upstream", "return_upstream": {"reason": "  "}})
+    record = save(project, ctx, {**base, "decision": "return_upstream",
+                                "return_upstream": {"target": "storyboard-planner", "reason": "人物站位未定"}})
+    blocked = read_json(project / record["saved"])
+    assert blocked["status"] == "blocked" and blocked["max_images"] == 0
+    assert blocked["return_upstream"] == {"required": True, "target": "storyboard-planner", "reason": "人物站位未定"}
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("target", "SUP-01", "红帧生图请求"),
+    ("source_shot_ids", ["S01-002"], "镜号"),
+    ("project_id", "different", "当前导演包"),
+])
+def test_supplement_rejects_mismatched_request_sources(visual_project, field, value, error):
+    project, ctx, item = visual_project
+    request = project / item["request_path"]
+    write_json(request, {**read_json(request), field: value})
+    with pytest.raises(SystemExit, match=error):
+        visual_stage_cli._register_one_supplement(project, ctx, item)
+    assert len(load_manifest(project)["artifacts"]) == 2
+
+
+def test_manual_deviation_adopts_only_the_user_scoped_use_and_is_idempotent(visual_project, monkeypatch, capsys):
+    from scripts.core.asset_refs import require_references
+    from scripts.core.project_state import load_project_state
+    from scripts.core.quality_evidence import validate_image_evidence
+
+    project, ctx, item = visual_project
+    use = {"source_shot_ids": item["source_shot_ids"], "roles": ["layout"], "entity_ids": ["AST-001"], "state_id": None}
+    fail = {"result": "fail", "observation": "包型比参考宽", "locator": "画面右侧"}
+    checks = {key: {"result": "pass", "observation": "镜面和站位保持一致", "locator": "画面中央"}
+              for key in IMAGE_ASPECTS}
+    checks["product_geometry"] = fail
+    item.update(**use, checks=checks)
+    entry_file, user_file = project / "register.json", project / "decision.json"
+    write_json(entry_file, item)
+    decision = {"artifact_id": item["artifact_id"], "image_sha256": sha256_file(project / item["image_path"]),
+                "use": use, "checks": {"product_geometry": fail}, "at": "2026-12-02T14:04:00+08:00",
+                "decision_ref": "chat:1234", "quote": "包型偏差我接受，只用于第一镜的构图。"}
+    monkeypatch.setattr(visual_stage_cli, "_ctx", lambda _: ctx)
+    args = ["register-supplement", "--project", str(project), "--input", str(entry_file),
+            "--accepted-deviation-json", str(user_file)]
+    write_json(user_file, {**decision, "at": "2026-12-02T14:04:00"})
+    with pytest.raises(SystemExit, match="时区"):
+        visual_stage_cli.main(args)
+    assert len(load_manifest(project)["artifacts"]) == 2
+    write_json(user_file, decision)
+    assert visual_stage_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["user_accepted_deviations"] == ["product_geometry"]
+    entry = load_manifest(project)["artifacts"][-1]
+    assert entry["status"] == "current" and entry["user_approved"] and "agent_acceptance" not in entry
+    evidence = entry["quality_evidence"]
+    assert evidence["status"] == "fail" and evidence["checks"]["product_geometry"] == fail
+    assert require_references(project, [item["artifact_id"]], use["source_shot_ids"])[0]
+    with pytest.raises(ValueError, match="fail/unknown"):
+        validate_image_evidence(project, project / item["image_path"], evidence, use["source_shot_ids"],
+                                reference={**use, "roles": ["appearance"]}, artifact=entry)
+    state = load_project_state(project)
+    assert state["user_confirmations"][-1]["usage"]["accepted_deviations"] == [decision]
+    before = (project / MANIFEST_PATH).read_bytes()
+    assert visual_stage_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["already_current"]
+    assert (project / MANIFEST_PATH).read_bytes() == before

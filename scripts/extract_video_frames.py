@@ -15,8 +15,10 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from .core.io import file_lock, read_json, sha256_file, sha256_json, write_json
+    from .core.media_types import media_tool
 else:
     from core.io import file_lock, read_json, sha256_file, sha256_json, write_json
+    from core.media_types import media_tool
 
 
 MANIFEST = "manifest.json"
@@ -33,20 +35,6 @@ def _frame_name(index):
 def _file_stamp(path):
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
-def media_tool(tool):
-    """Prefer PATH. MeowLoad on macOS installs the two tools in separate versioned folders."""
-    if tool != "ffprobe" or shutil.which(tool) or sys.platform != "darwin":
-        return tool
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg:
-        version = Path(ffmpeg).resolve().parent
-        if version.parent.name == "ffmpeg" and version.parent.parent.parent.name == "com.meowload.desktop":
-            probe = version.parent.parent / "ffprobe" / version.name / "ffprobe"
-            if probe.is_file():
-                return str(probe)
-    return tool
 
 
 def _run(tool, args, *, cwd=None):

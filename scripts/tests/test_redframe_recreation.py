@@ -176,7 +176,7 @@ def test_depth_preflight_excludes_gaps_inside_one_product_sequence():
         check_depth_group(plan, group, windows)
 
 
-def test_product_group_must_keep_normal_shots_before_and_after_product(tmp_path, monkeypatch):
+def test_source_product_window_only_excludes_depth(tmp_path, monkeypatch):
     from scripts.core.io import write_json
     from scripts.core.recreation_segments import PLAN, PROMPTS
 
@@ -218,19 +218,18 @@ def test_product_group_must_keep_normal_shots_before_and_after_product(tmp_path,
     with pytest.raises(ValueError, match='登记连续产品段排除窗'):
         preflight()
     plan['product_visible_frames'] = [[100, 120], [60, 100]]
-    with pytest.raises(ValueError, match='第 0 帧.*核对连续产品段起止'):
-        preflight()
+    preflight()  # The target product placement may extend outside the source product window.
     plan['segments'] = [
         {'id': '产品前', 'mode': 'depth', 'frames': [0, 60]},
-        {'id': '玄关', 'mode': 'product-display', 'frames': [60, 180]},
+        {'id': '玄关', 'mode': 'depth', 'frames': [60, 120]},
+        {'id': '产品后', 'mode': 'text', 'frames': [120, 180], 'depth_omission_reason': '烧录文字'},
     ]
-    with pytest.raises(ValueError, match='第 120 帧.*核对连续产品段起止'):
+    with pytest.raises(ValueError, match='玄关.*覆盖产品段排除窗'):
         preflight()
-    plan['segments'][1]['frames'][1] = 120
-    plan['segments'].append({'id': '产品后', 'mode': 'text', 'frames': [120, 180]})
-    with pytest.raises(ValueError, match='产品后.*缺少可用深度的具体原因'):
+    plan['segments'][1]['mode'] = 'text'
+    with pytest.raises(ValueError, match='玄关.*缺少可用深度的具体原因'):
         preflight()
-    plan['segments'][2]['depth_omission_reason'] = '母片该镜已有大幅烧录文字，现有深度无法清理'
+    plan['segments'][1]['depth_omission_reason'] = '目标剧情移除了原产品动作'
     preflight()
     plan['segments'][2] = {'id': '产品后', 'mode': 'depth', 'frames': [120, 180]}
     preflight()
@@ -341,17 +340,15 @@ def test_face_card_requires_confirmed_actor_portrait_and_independent_certificati
                headshot_asset_id='ACTOR', headshot_output_id='head', headshot_sha256='portrait')
     plan = dict(segments=[dict(face_application=True, face_state_ref='上脸卡', appearance=['上脸卡'])],
                 references={'上脸卡': ref})
-    monkeypatch.setattr(redframe_recreation, 'resolve_final_images', lambda *_: {
-        'STATE@mask': dict(path=tmp_path / 'mask.png', sha256='mask', output_kind='物品')})
-    def portraits(_, *, requests):
-        assert requests == ['ACTOR@head']
-        return {'ACTOR': dict(status='confirmed', outputs=[
-            dict(output_id='head', output_kind='大头照', sha256='portrait')])}
-    monkeypatch.setattr(redframe_recreation, 'confirmed_images', portraits)
+    def confirmed(_, requests):
+        assert set(requests) == {'ACTOR@head', 'STATE@mask'}
+        return {'ACTOR@head': dict(output_id='head', output_kind='大头照', sha256='portrait'),
+                'STATE@mask': dict(output_id='mask', path=tmp_path / 'mask.png', sha256='mask', output_kind='物品')}
+    monkeypatch.setattr(redframe_recreation, 'resolve_confirmed_images', confirmed)
     # A state image registered separately from the character must still be certified.
     assert _require_appearance_outputs(tmp_path, plan, None) == {'上脸卡'}
     ref['headshot_sha256'] = 'substituted'
-    with pytest.raises(ValueError, match='大头照来源'):
+    with pytest.raises(ValueError, match='来源与字节一致'):
         _require_appearance_outputs(tmp_path, plan, None)
     ref.pop('asset_id')
     with pytest.raises(ValueError, match='正式资产输出绑定'):
