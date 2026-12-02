@@ -19,6 +19,7 @@ from .media_types import MEDIA_EXTENSIONS
 from .native_references import (reference_readback_status, valid_native_media, endpoint_readback_status,
                                      validate_redframe_reference_labels)
 from .project_kickoff import load_kickoff
+from .redframe_workspace import validated_canvas_file
 
 
 def target_url(value: str) -> str:
@@ -92,8 +93,8 @@ def validate_canvas_inputs(row: dict, *, redframe: bool = False, before_upload: 
                for key in ('source_port', 'target_port')):
             raise ValueError(f'canvas slot {slot}: exact source and target ports required')
         if before_upload:
-            if slot not in face_slots:
-                raise ValueError('红帧未上传计划的连线槽须列入 realistic_face_slots')
+            if slot not in face_slots and (ref['kind'], binding['source_port'], binding['target_port']) != ('image', 'image', 'in'):
+                raise ValueError('红帧未上传计划的普通源卡须使用 image → in')
             continue
         native = media[slot - 1]
         if native.get('reference_port', binding['source_port']) != binding['source_port']:
@@ -1117,6 +1118,42 @@ def _face_certification_status(row, got, slot):
     return 'passed'
 
 
+def compare_creative_readback(frozen, observed):
+    """Compare creative write intent with the independently refreshed canvas fields."""
+    if (frozen.get('mode') != 'creative_linked_v3' or observed.get('mode') != frozen['mode']
+            or observed.get('phase') != 'after_refresh'
+            or any(frozen.get(key) != observed.get(key) for key in ('target_url', 'target_project_id', 'revision'))
+            or validated_canvas_file(frozen.get('canvas_file')) != validated_canvas_file(observed.get('canvas_file'))
+            or observed.get('frozen_sha256') != digest(frozen)):
+        raise ValueError('原创草稿回读与写前计划的画布或版本不符')
+    expected = rows_by_id(frozen['drafts'])
+    actual = rows_by_id(observed['drafts'])
+    differences = []
+    if expected.keys() != actual.keys():
+        differences.append({'field': 'node_ids', 'missing': sorted(expected.keys() - actual.keys()),
+                            'extra': sorted(actual.keys() - expected.keys())})
+    for ident in expected.keys() & actual.keys():
+        wanted, got = expected[ident], actual[ident]
+        for field in ('source_segment_id', 'label', 'prompt', 'parameters', 'ordered_media', 'edges', 'native_mentions'):
+            if wanted[field] != got.get(field):
+                differences.append({'node_id': ident, 'field': field})
+        faces = wanted['realistic_face_slots']
+        certifications = got['face_certifications']
+        if certifications.keys() != {str(slot) for slot in faces}:
+            differences.append({'node_id': ident, 'field': 'face_certifications'})
+        for slot in faces:
+            media = wanted['ordered_media'][slot - 1]
+            record = certifications.get(str(slot), {})
+            cert = record.get('faceCertification') or {}
+            if (record.get('node_id') != media['node_id'] or record.get('source_url') != media['path']
+                    or cert.get('sourceUrl') != media['path'] or cert.get('imageDigest') != media['sha256']
+                    or not isinstance(cert.get('assetId'), str) or not cert['assetId'].strip()):
+                differences.append({'node_id': ident, 'field': 'face_certification', 'slot': slot})
+    return {'ok': not differences, 'mode': frozen['mode'], 'revision': frozen['revision'],
+            'native_refresh_binding': 'selected_fields_match' if not differences else 'different',
+            'frozen_sha256': digest(frozen), 'observed_sha256': digest(observed), 'differences': differences}
+
+
 def compare(frozen: dict, observed: dict, project: Path | None = None, *, private_preview: bool = False,
             formal_delivery: bool = False) -> dict:
     """Report only selected full-field readback; metadata is not remote proof."""
@@ -1138,6 +1175,8 @@ def compare(frozen: dict, observed: dict, project: Path | None = None, *, privat
         raise ValueError('versioned delivery requires --project to revalidate current reference authority')
     if target_url(frozen['target_url']) != target_url(observed['target_url']):
         raise ValueError('readback target differs from frozen target')
+    if validated_canvas_file(frozen.get('canvas_file')) != validated_canvas_file(observed.get('canvas_file')):
+        raise ValueError('readback canvas file differs from frozen target')
     if observed.get('phase') != 'after_refresh':
         raise ValueError('post-refresh editor readback required; graph/write receipt is insufficient')
     frozen_sha256 = submission['frozen_sha256'] if submission is not None else digest(frozen)

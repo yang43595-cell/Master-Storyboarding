@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .io import file_lock, read_json, sha256_json, write_json
 from .manifest_store import load_manifest
+from .redframe_workspace import DEFAULT_CANVAS_FILE, validated_canvas_file
 
 DELIVERY_RECEIPT = Path('06_视频/画布交付回执.json')
 _READBACK_FILES = ('frozen', 'observed', 'formal_readback')
@@ -55,13 +56,36 @@ def plan_bindings(project, plan):
 
 def _binding(canvas, source, segment):
     return {'target_url': urlunsplit(urlsplit(canvas['target_url'])), 'target_project_id': canvas.get('target_project_id'),
+            'canvas_file': validated_canvas_file(canvas.get('canvas_file')),
             'source': {'artifact_id': source['artifact_id'], 'revision': source['revision'],
                        'sha256': source.get('sha256', source.get('checksum'))},
             'segment_id': segment}
 
 
+def _legacy_binding_key(binding):
+    return sha256_json({key: value for key, value in binding.items() if key != 'canvas_file'})
+
+
 def draft_record(receipt, binding):
-    return receipt['draft_receipts'].get(sha256_json(binding))
+    records = receipt['draft_receipts']
+    current = records.get(sha256_json(binding))
+    if binding['canvas_file'] == DEFAULT_CANVAS_FILE:
+        legacy = records.get(_legacy_binding_key(binding))
+        if current is not None and legacy is not None and current != {**legacy, 'binding': binding}:
+            raise ValueError(f"{binding['segment_id']} 有冲突的历史和现行草稿记录")
+        if current is None:
+            return legacy
+    return current
+
+
+def _set_draft_record(receipt, binding, record):
+    records = receipt['draft_receipts']
+    if binding['canvas_file'] == DEFAULT_CANVAS_FILE:
+        records.pop(_legacy_binding_key(binding), None)
+    if record is not None:
+        records[sha256_json(binding)] = record
+    else:
+        records.pop(sha256_json(binding), None)
 
 
 def _check_node_binding(receipt, binding, node_id):
@@ -72,6 +96,7 @@ def _check_node_binding(receipt, binding, node_id):
     if any(item.get('node_id') == node_id and item['binding']['segment_id'] != binding['segment_id']
            and all(item['binding'][field] == binding[field] for field in
                    ('target_url', 'target_project_id', 'source'))
+           and validated_canvas_file(item['binding'].get('canvas_file')) == binding['canvas_file']
            for item in receipt['draft_receipts'].values()):
         raise ValueError(f'{node_id} 已绑定同版稿的另一生成段')
 
@@ -84,7 +109,7 @@ def update_draft_record(project, receipt, binding, **evidence):
         raise ValueError(f"{binding['segment_id']} 已绑定原草稿节点 {prior['node_id']}")
     _check_node_binding(receipt, binding, node_id)
     row = {**prior, **evidence, 'binding': binding}
-    receipt['draft_receipts'][sha256_json(binding)] = row
+    _set_draft_record(receipt, binding, row)
     write_json(_project_path(project, DELIVERY_RECEIPT), receipt)
     return row
 
@@ -94,7 +119,7 @@ def clear_unobserved_draft(project, receipt, binding):
     record = draft_record(receipt, binding)
     if not record or record['phase'] != 'creation_unknown':
         raise ValueError('只有未获节点 ID 的创建记录可以核对缺失后释放')
-    del receipt['draft_receipts'][sha256_json(binding)]
+    _set_draft_record(receipt, binding, None)
     write_json(_project_path(project, DELIVERY_RECEIPT), receipt)
 
 
@@ -111,22 +136,19 @@ def readback_bundle(project, directory):
 
 
 def _compare_readback(project, bundle):
-    from .canvas_readback import compare
+    from .canvas_readback import compare, compare_creative_readback
 
     frozen, observed, report = (bundle[name] for name in _READBACK_FILES)
     if (report.get('ok') is not True or report.get('native_refresh_binding') != 'selected_fields_match'
             or not frozen.get('revision') or report.get('revision') != frozen['revision']
             or report.get('frozen_sha256') != observed.get('frozen_sha256')):
         return False
-    if report.get('mode') == 'creative_linked_v2':
-        if __package__ == 'scripts.core':
-            from .io import sha256_json
-        else:
-            from core.io import sha256_json
-        return (observed.get('phase') == 'after_refresh'
-                and report.get('frozen_sha256') == sha256_json(frozen)
-                and report.get('observed_sha256') == sha256_json(observed)
-                and len(observed.get('drafts', [])) == len(frozen.get('drafts', [])) > 0)
+    if frozen.get('mode') == 'creative_linked_v2':
+        return False  # This version wrote the same observed rows to both documents.
+    if frozen.get('mode') == 'creative_linked_v3':
+        current = compare_creative_readback(frozen, observed)
+        return (current['ok'] and report.get('frozen_sha256') == current['frozen_sha256']
+                and report.get('observed_sha256') == current['observed_sha256'])
     try:
         current = compare(frozen, observed, project, formal_delivery=True)
     except OverflowError:
@@ -140,6 +162,7 @@ def _matches_bundle(frozen, binding):
     return ('preview_authorization' not in frozen
             and urlunsplit(urlsplit(frozen.get('target_url', ''))) == binding['target_url']
             and frozen.get('target_project_id') == binding['target_project_id']
+            and validated_canvas_file(frozen.get('canvas_file')) == binding['canvas_file']
             and any(ref.get('artifact_id') == expected['artifact_id']
                     and ref.get('revision') == expected['revision']
                     and ref.get('sha256', ref.get('checksum')) == expected['sha256']
@@ -149,6 +172,7 @@ def _matches_bundle(frozen, binding):
 def _observed_rows(frozen, observed, binding):
     if (not _matches_bundle(frozen, binding) or observed.get('phase') != 'after_refresh'
             or urlunsplit(urlsplit(observed.get('target_url', ''))) != binding['target_url']
+            or validated_canvas_file(observed.get('canvas_file')) != binding['canvas_file']
             or any(frozen.get(key) != observed.get(key) for key in ('target_project_id', 'revision'))):
         return {}
     observed_ids = {row.get('node_id') for row in observed['drafts']}
@@ -156,13 +180,14 @@ def _observed_rows(frozen, observed, binding):
             if row.get('node_id') in observed_ids and _native_node_id(row['node_id'])}
 
 
-def publish_draft_readback(project, plan, result):
+def publish_draft_readback(project, plan, result, *, directory=None, receipt=None):
     """Publish checked actual IDs and immutable evidence to the existing delivery receipt."""
-    receipt = load_draft_receipt(project)
+    if receipt is None:
+        receipt = load_draft_receipt(project)
     bindings = plan_bindings(project, plan)
     by_segment = {row['source_segment_id']: row['node_id'] for row in result['frozen']['drafts']}
-    directory = DELIVERY_RECEIPT.parent / '草稿回读' / sha256_json([result[name] for name in _READBACK_FILES])
-    records = receipt['draft_receipts']
+    if directory is None:
+        directory = DELIVERY_RECEIPT.parent / '草稿回读' / sha256_json([result[name] for name in _READBACK_FILES])
     for segment, binding in bindings.items():
         if prior := draft_record(receipt, binding):
             if prior.get('node_id') not in (None, by_segment[segment]):
@@ -174,9 +199,9 @@ def publish_draft_readback(project, plan, result):
         write_json(_project_path(project, directory / f'{name}.json'), result[name])
     plan_sha256 = sha256_json(plan)
     for segment, binding in bindings.items():
-        records[sha256_json(binding)] = {'binding': binding, 'node_id': by_segment[segment],
-                                         'phase': 'readback_complete', 'plan_sha256': plan_sha256,
-                                         'readback_path': directory.as_posix()}
+        _set_draft_record(receipt, binding, {'binding': binding, 'node_id': by_segment[segment],
+                                           'phase': 'readback_complete', 'plan_sha256': plan_sha256,
+                                           'readback_path': directory.as_posix()})
     write_json(_project_path(project, DELIVERY_RECEIPT), receipt)
     return directory.as_posix()
 
@@ -215,6 +240,7 @@ def read_draft_delivery(project, canvas, entry, segment_ids):
                     status.pop('reason', None)
         result[segment] = status
 
+    _read_legacy_creative_attempts(receipt, bindings, result)
     # Older executors saved named triples without registration. Use exact scope only.
     missing = set(bindings) - result.keys()
     if not missing:
@@ -259,3 +285,28 @@ def read_draft_delivery(project, canvas, entry, segment_ids):
             result[segment] = {'status': 'unknown', 'receipt_path': DELIVERY_RECEIPT.as_posix(),
                                'reason': '同一来源段存在多个原草稿节点，须核对原画布'}
     return result
+
+
+def _read_legacy_creative_attempts(receipt, bindings, result):
+    """Expose legacy native node attempts before retrying any creation."""
+    for segment, binding in bindings.items():
+        if segment in result or any(receipt.get(key) != binding[key] for key in ('target_url', 'target_project_id')):
+            continue
+        if validated_canvas_file(receipt.get('canvas_file')) != binding['canvas_file']:
+            continue
+        source = binding['source']
+        if not isinstance(source['sha256'], str):
+            continue
+        state = receipt.get(f"creative_{source['revision']}_{source['sha256'][:8]}", {})
+        if (not isinstance(state, dict) or any(state.get(key) != source[key] for key in ('artifact_id', 'revision'))
+                or state.get('prompt_sha256') != source['sha256']):
+            continue
+        marker = state.get('creating', {})
+        pending = (marker.get('field'), marker.get('key')) == ('nodes', segment)
+        node_id = marker.get('observed_id') if pending else state.get('nodes', {}).get(segment)
+        if pending and not _native_node_id(node_id):
+            reason = '旧原创草稿创建结果待核，使用 resolve-creation 核对原节点'
+            result[segment] = {'status': 'unknown', 'reason': reason, 'receipt_path': DELIVERY_RECEIPT.as_posix()}
+        elif _native_node_id(node_id):
+            result[segment] = {'status': 'resume', 'node_id': node_id, 'receipt_path': DELIVERY_RECEIPT.as_posix(),
+                               'reason': '沿用原原创草稿并补齐正式回读'}

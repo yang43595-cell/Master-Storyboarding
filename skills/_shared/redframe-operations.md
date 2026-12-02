@@ -4,14 +4,14 @@
 
 ## 连接与登录
 
-- 通过可达内网的本机连接。先读本机 `~/.local/share/codex-headless-browser/README.md`，本项目由主对话按[项目专用界面分工](../../docs/rules/execution.md#画布执行与交接的宿主边界)使用 `task_browser(redframe=True)`。登录态失效时走 `redframe_login_browser()`，由用户本人登录，再在新后台会话中验证。会话只保存在本机。
+- 通过可达内网的本机连接。先读本机 `~/.local/share/codex-headless-browser/README.md`，本项目由轻量终端子代理按[项目专用界面分工](../../docs/rules/execution.md#画布执行与交接的宿主边界)使用 `task_browser(redframe=True)`。登录态失效时走 `redframe_login_browser()`，由用户本人登录，再在新后台会话中验证。会话只保存在本机。
 - 页面打不开时先查内网连通性、域名解析及代理分流；权限、节点插件或原生控件缺失时，记录具体缺项并暂停受影响操作。页面卡住或报错时保留当前目标与待写内容；结果未知先只读查原节点，再按原要求刷新并核对已保存范围，避免重复提交。具体按[刷新与重试](../voiceover-to-video-script/references/redframe-canvas-layout.md#卡住或报错先刷新)执行。
 
 ## 生图
 
 1. **先上传、当场归位。** 打开已登记的项目画布。按[素材区上传](../voiceover-to-video-script/references/redframe-canvas-usage.md#素材区上传)先把本次的模板图片及已有的对标资产图片放成独立素材卡，同一份可用素材复用现有节点。每个素材卡一落画布就按真实用途命名、排到所属模块的空位，按卡片实际大小留缝，再继续下一项。剧情人物用 Doubao Seedream 5.5；其余按本轮已授权模型和规格。独立资产库、[视频参考直传](#视频画布)及[本地 1×4 拼版](../../PROJECT_RULES.md#人物-14-拼版)分别走各自入口。
 2. **建生成节点、接真实端口。** 为本次要出的图建立并命名图片生成节点，当场归位，优先让同模块的素材卡和生成节点按阅读方向可就近对照。从素材卡的实际图片输出端拉线到生成节点的参考输入端口，直到生成节点显示实际参考。共用图片可从同一个源节点接入多项目标；仅需文本或已有明确无对标设计时，按实际适用模板接入灰模等必要参考，无需另找对标图。同批由一个后台会话完成，不为同一目标反复建卡或直传同一参考。
-3. **对应提示词，再核输入。** 图片节点主编辑器写本次提示词，用平台原生引用标明每张已接图片的职责及实际对应顺序。人物大头照和服装从本批 `task_basis.json` 取有对标或无对标模板，实际外观参考排在灰模前，只有灰模时从参考图 1 起。灰模只提供主体位置和大小。提交前逐项核实际输入端口、源卡及图片原件、正文里的引用和职责，以及模型、画幅、尺寸与张数。接线后保持画布可读。用当前生成面板及实际持久节点核线、正文、输入、参数和位置，一致后单次提交，不为验前状态正常的图片节点刷新或重开。成图及本批收尾时再核结果与持久化；异常或状态未知先查原节点，不重复提交。视频草稿保存后的整批刷新回读按下文执行。
+3. **对应提示词，再核输入。** 图片节点主编辑器写本次提示词，用平台原生引用标明每张已接图片的职责及实际对应顺序。人物大头照和服装按本批实际请求选有对标或无对标模板，实际外观参考排在灰模前，只有灰模时从参考图 1 起。灰模只提供主体位置和大小。提交前逐项核实际输入端口、源卡及图片原件、正文里的引用和职责，以及模型、画幅、尺寸与张数。接线后保持画布可读。用当前生成面板及实际持久节点核线、正文、输入、参数和位置，一致后单次提交，不为验前状态正常的图片节点刷新或重开。成图及本批收尾时再核结果与持久化；异常或状态未知先查原节点，不重复提交。视频草稿保存后的整批刷新回读按下文执行。
 4. **提交并收口。** 输入、排版和本轮授权核对后，对准确节点提交一次；保存原节点 ID 及可取得的任务 ID。等待同一节点出图，出现超时或未知状态先查原任务，沿原节点处理。成图留在对应节点，检查原件和实际效果，按现有方式送审或交付。发现可见偏差时，在用户作出决定前保留成图，并向用户说明问题和受影响用途，由用户决定重生方向或是否接受现图。在全景及正常缩放下复看本批位置、标题和连线；发现重叠或遮挡当场修正。
 
 接线用实际画布读回源节点、端口、目标及生成面板参考，不凭截图或本地期望值补齐。若现场无法让原生连线成为有效参考，先保存已排好的素材和可核状态，报告准确缺口，不切换为直传代替。提交前记下该节点已有成图路径（如有），结果等待可复用同一节点的 `wait_for_image_result(node_id, previous_output)`。后台命令有界等待，只回节点 ID、阶段变化、结果路径或失败摘要。
@@ -33,13 +33,13 @@
 | 等出图 | 后台轮询同一节点 | `ui.query(receipt, timeout=180)` 或 `ui.workspace.wait_for_image_result(node_id, previous_output)` |
 | 下载成图原件 | 后台 | `raw = ui.read_output_bytes(output_path)`，再自行算 SHA-256 落盘 |
 | 视频草稿字段批量写入 | 后台 | `save_draft_changes`（见下文[成批写入](#成批写入和整节点回读)） |
-| 新建画布与命名 | 必须点 | 我的画布页悬停「创作」→ 点「画布创作」→ 弹窗点「确认」，等地址出现 `canvasId=`；`project_id` 形如 `newProject<32位hex>`：在画布页读 `page.get_by_label('项目名称', exact=True).get_attribute('title')`，取路径最后一段。取到后结合拆解视频开头定下的标题（格式 `完成状况（进行中/定稿）/内容概括/品类`，如 `进行中/都在看我/碳酸`）立刻运行 `stage_context_cli.py set-canvas --project <项目> --target-url <URL> --target-project-id <ID> --canvas-title "进行中/<内容概括>/<品类>"`，并通过 `ui.ensure_canvas_title(...)` 或 `python scripts/redframe_draft.py rename-canvas --project <项目>` 写入红帧顶部「项目名称」（定稿时传 `--completion-status 定稿` 切为 `定稿/<内容概括>/<品类>`） |
+| 新建画布与命名 | 必须点 | 我的画布页悬停「创作」→ 点「画布创作」→ 弹窗点「确认」，等地址出现 `canvasId=`；`project_id` 形如 `newProject<32位hex>`：在画布页读 `page.get_by_label('项目名称', exact=True).get_attribute('title')`，取路径最后一段。取到后结合拆解视频开头定下的标题（格式 `完成状况（进行中/定稿）/内容概括/品类`，如 `进行中/都在看我/碳酸`）先按开工单核项目，再运行 `stage_context_cli.py set-canvas --project <项目> --target-url <URL> --target-project-id <ID> --canvas-title "进行中/<内容概括>/<品类>"`完成本地登记。有同步需求时运行 `python scripts/redframe_draft.py rename-canvas --project <项目>` 写入红帧并刷新回读。定稿时用该命令加 `--completion-status 定稿` |
 | 上传参考图、建生成节点、拉线、写带原生引用的提示词 | 必须点 | `ui.upload_source` / `ui.resume_image_node` / `ui.connect` / `ui.write_prompt` |
 | 选模型、比例、尺寸 | 必须点，点完后台回读 | `scripts/redframe_image_revision.py` 的 `configure(ui, node, settings)`（先读画布，已相同就不点；同名按钮多时比 `ui.set_ratio` 稳） |
 | 点「生成图片」 | 必须点，只点一次 | `ui.submit_once(...)`（点前先把回执写盘，超时也不重点） |
 
 **新图一次跑完的顺序。** 打开会话 `image_browser_session(task_browser, project_id=..., canvas_url=...)` → `read_canvas()` 看有没有可复用的同图源卡（有就复用，没有才 `upload_source`）→ `resume_image_node` 建生成卡并 `rename` → `connect` 每张参考 → `write_prompt` → `configure` → `submit_once` → `query` → `read_output_bytes` 下载原件、核 SHA-256、写回本图回执 → 交执行者实看。整段放在同一个脚本、同一个后台会话里跑完，不拆成多次开浏览器。已有上一版回执的**返修**直接用上文 `python -m scripts.redframe_image_revision ... --apply` 一条命令。
-- **首次生新图统一 CLI**：直接运行 `python -m scripts.redframe_image_revision create --project "<项目>" --request <请求.json> --receipt <回执.json> --output <目标图> --apply`（返修传 `--previous`），严禁手写临时 Playwright 坐标脚本。
+- **首次生新图统一 CLI**：直接运行 `python -m scripts.redframe_image_revision create --project "<项目>" --request <请求.json> --receipt <回执.json> --output <目标图> --apply`。返修沿下方原单图回执命令使用原回执，严禁手写临时 Playwright 坐标脚本。
 
 **常见坑。** 不要传 `canvas_url` 给 `RedframeWorkspace`（它只收 `page` 和 `project_id`）；不要用 `/api/files/read` 或截取节点里 `<img>` 的地址下载（可能是缩略图），用 `read_output_bytes`；结果未知先 `query` 原节点，不重新点生成。
 
@@ -138,7 +138,7 @@ python -m scripts.reconcile_video_delivery --project "<业务项目>" \
 
 锁定产品图超过红帧 8 MB 上限时，可在项目内另存小于 8 MB 的无损 WebP，原件留在产品包。分段计划用 `lossless_product_source_sha256` 对应所选产品包的原图。写实膜态图需要人脸认证时，可用 `resized_product_source_sha256` 登记同一原图的等比缩小 PNG。复刻预检核对原图归属、像素、视向和 ICC。PNG 在画布原生上传后，按 Seedance 认证资产 ID 回读；仅有平台人物编号的卡仍待认证。画布局部换绑时保留原源卡和既有生成记录。
 
-红帧的上传、接线、调时长和刷新回读默认由主对话用 Playwright 完成。每批只开启一个独立后台 Edge。图片使用 `image_browser_session`，视频使用 `scripts.redframe_draft.open_workspace(task_browser, target_url, project_id)`。在同一个 `with` 块内复用 `workspace` 和页面，按目标节点、槽位、保存回执或控件的实际状态等待。整批保存并收口布局后，在同一会话刷新页面，回读持久化结果。已定稿草稿没有本轮修改授权时保持只读。正式写入消费同一份已采用源稿与冻结快照。先核[写前内容与快照](../voiceover-to-video-script/references/seedance-delivery-package.md#正式草稿写前检查)。新建采用 `scripts.redframe_draft.run_new_draft_batch` 串起本页的原生写入、布局采集和正式回读；它管理整批的同一会话、刷新和槽位下载。现有节点按[更新前核已有编辑](#更新前核已有编辑)处理。
+红帧的上传、接线、调时长和刷新回读由轻量终端子代理用仓库 CLI 完成。每批只开启一个独立后台 Edge。图片使用 `image_browser_session`，视频使用 `scripts.redframe_draft.open_workspace(task_browser, target_url, project_id)`。在同一个 `with` 块内复用 `workspace` 和页面，按目标节点、槽位、保存回执或控件的实际状态等待。整批保存并收口布局后，在同一会话刷新页面，回读持久化结果。已定稿草稿没有本轮修改授权时保持只读。正式写入消费同一份已采用源稿与冻结快照。先核[写前内容与快照](../voiceover-to-video-script/references/seedance-delivery-package.md#正式草稿写前检查)。新建采用 `scripts.redframe_draft.run_new_draft_batch` 串起本页的原生写入、布局采集和正式回读；它管理整批的同一会话、刷新和槽位下载。现有节点按[更新前核已有编辑](#更新前核已有编辑)处理。
 
 需要在原画布做一次已授权的源卡连线测试时，可在该 `with` 块内这样执行。`source_xy` 和 `draft_xy` 取本轮实看确认的两个空位。已有准确测试草稿或素材卡时，传原节点 ID 并从缺失步骤续作。
 
@@ -171,7 +171,7 @@ with open_workspace(task_browser, target_url, project_id) as workspace:
 
 批次中断后用原计划重进同一入口。已写完的段只回读，未完成的段用 `resume(ui, draft, node_id)` 补写原节点。若回执显示创建结果未知，先刷新核对原画布，再用 `python scripts/redframe_draft.py resolve-creation --project <项目> --plan <原计划> --segment-id <段号> --node-id <核实的原节点>` 绑定。核实未建卡时使用 `--confirm-absent`。
 
-`run_new_draft_batch` 的 `write` 和 `check_layout` 使用同一个工作区，认证源卡批次再传同次刷新取证的 `collect_linked`。入口核实际目标、准确编导和导演、已采用视频稿及各槽来源，最后返回 `frozen`、`observed` 和 `formal_readback`，按现有交付目录保存。尚未取得平台身份时，段内保留 `reference_checks` 的准确文件身份、用途和顺序，填写 `edges: []`、`source_nodes: []`，省略 `ordered_media`，`node_id` 暂用唯一的计划标识。含图片或视频参考的段在实看后列 `realistic_face_slots`（槽号从 1 开始，无写实人脸填 `[]`）。图片认证槽在对应 `canvas_binding` 填 `mode: edge`、`source_port: image`、`target_port: in`，普通槽按其计划走直传。`upload_mapping_pending_nodes` 标记仍待平台身份的节点，`face_source_card_slots` 标记按段计划走认证源卡的槽。合法无媒体段明确使用 `ordered_media: []`。
+`run_new_draft_batch` 的 `write` 和 `check_layout` 使用同一个工作区，认证源卡批次再传同次刷新取证的 `collect_linked`。入口核实际目标、准确编导和导演、已采用视频稿及各槽来源，最后返回 `frozen`、`observed` 和 `formal_readback`，按现有交付目录保存。尚未取得平台身份时，段内保留 `reference_checks` 的准确文件身份、用途和顺序，填写 `edges: []`、`source_nodes: []`，省略 `ordered_media`，`node_id` 暂用唯一的计划标识。含图片或视频参考的段在实看后列 `realistic_face_slots`（槽号从 1 开始，无写实人脸填 `[]`）。图片认证槽在对应 `canvas_binding` 填 `mode: edge`、`source_port: image`、`target_port: in`，普通图片素材卡同样可按计划用 `image -> in`，视频参考按计划直传。`upload_mapping_pending_nodes` 标记仍待平台身份的节点，`face_source_card_slots` 标记按段计划走认证源卡的槽。合法无媒体段明确使用 `ordered_media: []`。
 
 含认证源卡的段先核同字节源卡认证或按原授权补卡，经认证后接线，普通槽再按冻结顺序对应直传。保留 `realistic_face_slots`，绑定实际节点与槽身份，按[整节点回读](#既有连线草稿)校验实际连线、源卡认证、原件字节及原生 `@`。预检的槽号只表示计划路径。下述 `finalize-new` 用于纯直传段。
 

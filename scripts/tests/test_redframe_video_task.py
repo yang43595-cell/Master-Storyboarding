@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import redframe_video_task as cli
-from scripts.core.redframe_workspace import RedframeWorkspace
+from scripts.core.io import read_json, sha256_json, write_json
+from scripts.core.redframe_workspace import DEFAULT_CANVAS_FILE, REDFRAME_ORIGIN, RedframeWorkspace
 
 
 @pytest.mark.parametrize('source,output,phase', [('job', 'good', 'output_observed'),
@@ -25,8 +26,9 @@ def test_submit_persists_click_intent_and_recovers_without_reclick(tmp_path, mon
     graph = {'nodes': [{'id': 'node', 'type': 'remote-videoGenerationNode', 'data': data}], 'edges': []}
     ws = RedframeWorkspace(None, 'project')
     ws.read_canvas = lambda **_: graph
-    monkeypatch.setattr(cli, 'load_kickoff', lambda _: {'canvas': dict(platform='redframe', target_url='url',
-                                                                       target_project_id='project')})
+    url = f'{REDFRAME_ORIGIN}/#/workspace?canvasId=one'
+    canvas = dict(platform='redframe', target_url=url, target_project_id='project')
+    monkeypatch.setattr(cli, 'load_kickoff', lambda _: {'canvas': canvas})
     monkeypatch.setattr(cli, 'open_workspace', lambda *_: nullcontext(ws))
     monkeypatch.setattr(cli, 'require_production', lambda _: None)
     clicks = []
@@ -41,6 +43,7 @@ def test_submit_persists_click_intent_and_recovers_without_reclick(tmp_path, mon
     button = SimpleNamespace(click=lambda **kwargs: None)
     monkeypatch.setattr(cli, '_editor_node', lambda *_: SimpleNamespace(get_by_role=lambda *_, **__: button))
     inspected = cli.run(args, None)
+    assert inspected['canvas_file'] == DEFAULT_CANVAS_FILE
     args.action, args.review_sha256 = 'submit', 'wrong'
     with pytest.raises(ValueError, match='发生变化'):
         cli.run(args, None)
@@ -48,8 +51,27 @@ def test_submit_persists_click_intent_and_recovers_without_reclick(tmp_path, mon
     args.review_sha256 = inspected['review_sha256']
     with pytest.raises(RuntimeError, match='connection lost'):
         cli.run(args, None)
+    directory = tmp_path / '06_视频/单节点生成'
+    receipt, = directory.glob('*.json')
+    record = read_json(receipt)
+    target = dict(target_url=url, target_project_id='project', node_id='node')
+    assert receipt.stem == sha256_json({**target, 'canvas_file': DEFAULT_CANVAS_FILE})
     assert cli.run(args, None)['phase'] == 'submission_unknown'
     assert len(clicks) == 1
+
+    # A pre-migration default-canvas receipt must block another click as well.
+    receipt.unlink()
+    record.pop('canvas_file')
+    write_json(directory / (sha256_json(target) + '.json'), record)
+    assert cli.run(args, None)['phase'] == 'submission_unknown'
+    assert len(clicks) == 1
+
+    canvas['canvas_file'] = '画布2.json'
+    monkeypatch.setattr(cli, 'open_workspace', lambda *_, **__: nullcontext(ws))
+    with pytest.raises(RuntimeError, match='connection lost'):
+        cli.run(args, None)
+    assert len(clicks) == 2
+    assert (directory / (sha256_json({**target, 'canvas_file': '画布2.json'}) + '.json')).is_file()
 
 
 @pytest.mark.parametrize(('created', 'history', 'expected'), [

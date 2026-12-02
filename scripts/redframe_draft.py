@@ -29,7 +29,7 @@ from scripts.core.native_references import redframe_reference_labels
 from scripts.core.quality_evidence import draft_binding, fingerprint
 from scripts.core.redframe_image_ui import ImageUIError, RedframeImageUI, _ident
 from scripts.core.redframe_workspace import (
-    NativeTag, RedframeWorkspace, RedframeWorkspaceError, video_generation_records,
+    NativeTag, RedframeWorkspace, RedframeWorkspaceError, _image_output_path, video_generation_records,
 )
 
 from scripts.core.redframe_draft_ui import (
@@ -125,6 +125,11 @@ def native_draft(graph, node, slots, models):
             'edges': [], 'source_nodes': [], 'parameters': parameters}
 
 
+def _uses_source_cards(draft):
+    return any(ref.get('canvas_binding', {}).get('mode') == 'edge'
+               for ref in draft.get('reference_checks', []))
+
+
 def _check_new_plan(plan, *, allow_linked=False):
     drafts = rows_by_id(plan['drafts'])
     segments = {}
@@ -132,8 +137,8 @@ def _check_new_plan(plan, *, allow_linked=False):
         segment = draft['source_segment_id']
         if not isinstance(segment, str) or not segment or segment in segments:
             raise ValueError('写前计划须有不重复的来源段号')
-        if draft.get('realistic_face_slots') and not allow_linked:
-            raise ValueError(f'{segment} 含认证源卡槽，须走整节点连线回读')
+        if _uses_source_cards(draft) and not allow_linked:
+            raise ValueError(f'{segment} 含源卡槽，须走整节点连线回读')
         if (draft.get('edges') != [] or draft.get('source_nodes') != []
                 or draft.get('ordered_media', []) != []):
             raise ValueError(f'{segment} 须使用尚未绑定平台输入的首次写入计划')
@@ -164,7 +169,7 @@ def _bind_new_drafts(project, plan, segment_nodes, observed):
         media = row['ordered_media']
         if [item['sha256'] for item in media] != [ref['sha256'] for ref in draft['reference_checks']]:
             raise ValueError(f'{segment} 实际输入槽身份或文件顺序与写前计划不一致')
-        if draft.get('realistic_face_slots'):
+        if _uses_source_cards(draft):
             draft.update(edges=deepcopy(row['edges']), source_nodes=deepcopy(row['source_nodes']))
         elif any(item['node_id'] != node_id for item in media):
             raise ValueError(f'{segment} 实际输入槽身份或文件顺序与写前计划不一致')
@@ -196,7 +201,7 @@ def finalize_new_drafts(project, plan, preflight, segment_nodes, observed):
         return {**result, 'readback_path': readback_path, 'receipt_path': DELIVERY_RECEIPT.as_posix()}
 
 
-def _check_linked_observation(graph, nodes, row, draft, direct_slots, models):
+def _check_linked_observation(graph, nodes, row, draft, direct_slots, models, image_outputs):
     node_id = row['node_id']
     observed = Counter((edge['source_node_id'], edge['source_port'], edge['target_node_id'], edge['target_port'])
                        for edge in row['edges'])
@@ -204,6 +209,14 @@ def _check_linked_observation(graph, nodes, row, draft, direct_slots, models):
                      for edge in graph['edges'] if edge.get('target') == node_id)
     if observed != actual:
         raise ValueError(f'{node_id} 连线回读与刷新的持久画布不符')
+    for source in row['source_nodes']:
+        if source['port'] != 'image':
+            continue
+        ident = source['node_id']
+        output = image_outputs.get(ident, {})
+        path = _image_output_path(nodes[ident])
+        if not path or (output.get('path'), output.get('sha256'), output.get('status')) != (path, source['sha256'], 200):
+            raise ValueError(f'{node_id} 图片源卡与实际端口输出原件不符：{ident}')
     kinds = [ref['kind'] for ref in draft['reference_checks']]
     prompt, parameters, mentions = _native_content(
         node_id, nodes[node_id]['data'], row['ordered_media'], kinds, models, linked=True)
@@ -307,7 +320,7 @@ def _run_new_draft_batch(project, plan, write, *, host_browser, check_layout, co
     started = time.monotonic()
     canvas_file = plan_canvas_file(project, plan)
     drafts = _check_new_plan(plan, allow_linked=True)
-    linked = {segment: draft for segment, draft in drafts.items() if draft.get('realistic_face_slots')}
+    linked = {segment: draft for segment, draft in drafts.items() if _uses_source_cards(draft)}
     if linked and collect_linked is None:
         raise ValueError('认证源卡槽须提供本批真实连线、原件和认证回读')
     if any(draft.get('native_identity_mode', 'media_id') != 'media_id' for draft in drafts.values()):
@@ -368,16 +381,21 @@ def _run_new_draft_batch(project, plan, write, *, host_browser, check_layout, co
             linked_rows = rows_by_id(collect_linked(ui, graph, segment_nodes, linked, slots))
             if set(linked_rows) != {segment_nodes[segment] for segment in linked}:
                 raise ValueError('认证源卡回读须与本批实际连线草稿一一对应')
+            images = {edge['source'] for edge in graph['edges'] if edge['sourceHandle'] == 'image'
+                      and edge['target'] in linked_rows}
+            image_outputs = {item['node_id']: item for item in
+                             workspace.digest_image_outputs([actual[ident] for ident in sorted(images)])} if images else {}
             for segment, draft in linked.items():
                 node_id = segment_nodes[segment]
-                _check_linked_observation(graph, actual, linked_rows[node_id], draft, slots[node_id], models)
+                _check_linked_observation(graph, actual, linked_rows[node_id], draft, slots[node_id], models, image_outputs)
             rows.update(linked_rows)
         next_tick = time.monotonic()
         timings['attachments_seconds'] = round(next_tick - tick, 3)
     tick = time.monotonic()
     timings['close_seconds'] = round(tick - next_tick, 3)
     observed = dict(target_url=target, target_project_id=project_id, revision=plan['revision'],
-                    phase='after_refresh', drafts=[rows[node_id] for node_id in segment_nodes.values()])
+                    **canvas_file_kwargs(canvas_file), phase='after_refresh',
+                    drafts=[rows[node_id] for node_id in segment_nodes.values()])
     result = _bind_new_drafts(project, plan, segment_nodes, observed)
     readback_path = publish_draft_readback(project, plan, result)
     ended = time.monotonic()
@@ -393,6 +411,11 @@ def resolve_draft_creation(project, plan, segment_id, *, host_browser, node_id=N
     Pass the independently identified native node ID to resume it, or use the
     explicit absence path after investigating the original attempt.
     """
+    if plan is None or plan.get('mode') == 'creative_linked_v3':
+        from scripts.core.redframe_creative import resolve_creative_creation
+
+        return resolve_creative_creation(project, plan, segment_id, host_browser=host_browser,
+                                         node_id=node_id, confirm_absent=confirm_absent)
     if (node_id is not None) == confirm_absent:
         raise ValueError('须明确选择核对原节点 ID 或确证未创建')
     project = Path(project).resolve()
@@ -609,7 +632,7 @@ def finalize_new_cli(argv):
 def resolve_creation_cli(argv):
     parser = argparse.ArgumentParser(description='只读核对创建结果未知的视频草稿，更新原交付回执')
     parser.add_argument('--project', type=Path, required=True)
-    parser.add_argument('--plan', type=Path, required=True)
+    parser.add_argument('--plan', type=Path, help='原写前计划，已有原创写入标记时可省略')
     parser.add_argument('--segment-id', required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--node-id')
@@ -619,9 +642,9 @@ def resolve_creation_cli(argv):
         sys.path.insert(0, str(Path.home() / '.local/share/codex-headless-browser'))
         from headless_edge import task_browser
 
-        result = resolve_draft_creation(args.project, read_json(args.plan), args.segment_id,
-                                        host_browser=task_browser, node_id=args.node_id,
-                                        confirm_absent=args.confirm_absent)
+        plan = read_json(args.plan) if args.plan is not None else None
+        result = resolve_draft_creation(args.project, plan, args.segment_id, host_browser=task_browser,
+                                        node_id=args.node_id, confirm_absent=args.confirm_absent)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (ValueError, KeyError, OSError, TypeError, RuntimeError, ImportError) as exc:
@@ -726,15 +749,16 @@ def write_creative_cli(argv):
     parser.add_argument('--capture-dir', type=Path, help='可选：验收截图输出目录（默认写入草稿回读目录 screenshots/）')
     args = parser.parse_args(argv)
     try:
-        from scripts.core.redframe_creative import creative_packet, verify_creative_canvas, write_creative
+        from scripts.core.redframe_creative import creative_creation_plan, creative_packet, verify_creative_canvas, write_creative
 
         project = args.project.resolve()
         capture_dir = args.capture_dir.resolve() if args.capture_dir else None
         if args.preflight:
-            packet, canvas, _ = creative_packet(project)
+            packet, canvas, entry = creative_packet(project)
+            plan = creative_creation_plan(packet, canvas, entry)
             result = {
                 'ok': True,
-                'draft_count': len(packet['groups']),
+                'draft_count': len(plan['drafts']),
                 'target_url': canvas['target_url'],
                 'canvas_title': canvas['canvas_title'],
             }
@@ -759,12 +783,13 @@ def rename_canvas_cli(argv, *, host_browser=None):
     from scripts.core.io import project_lock
     from scripts.core.project_kickoff import (
         CANVAS_COMPLETION_STATUSES,
+        CANVAS_TITLE_METADATA_KEYS,
         REQUEST_PATH,
         default_product_category,
         format_canvas_title,
-        load_kickoff,
         parse_canvas_title,
         require_canvas_title,
+        validate_kickoff,
     )
     from scripts.core.redframe_image_ui import image_browser_session
 
@@ -774,14 +799,17 @@ def rename_canvas_cli(argv, *, host_browser=None):
     parser.add_argument('--completion-status', choices=CANVAS_COMPLETION_STATUSES, help='仅切换完成状况（进行中 或 定稿）')
     parser.add_argument('--content-summary', help='内容概括（根据视频内容开头提炼）')
     parser.add_argument('--category', help='产品品类简称，如 碳酸')
-    parser.add_argument('--preflight', action='store_true', help='仅更新/校验本地登记，不打开浏览器')
+    parser.add_argument('--preflight', action='store_true', help='仅校验拟用标题，不打开浏览器或更新登记')
     args = parser.parse_args(argv)
     try:
         project = args.project.resolve(strict=True)
-        kickoff = load_kickoff(project)
+        kickoff = load_project_request(project).get('kickoff')
         if not kickoff or not isinstance(kickoff.get('canvas'), dict):
             raise ValueError('缺少项目开工画布配置')
-        canvas = dict(kickoff['canvas'])
+        registered = kickoff['canvas']
+        canvas = {key: value for key, value in registered.items() if key not in
+                  (CANVAS_TITLE_METADATA_KEYS - {'canvas_title'})}
+        validate_kickoff({**kickoff, 'canvas': canvas})
         if canvas.get('platform') != 'redframe' or not canvas.get('target_url') or not canvas.get('target_project_id'):
             raise ValueError('缺少红帧目标画布 URL 或 target_project_id')
         canvas_file = resolve_canvas_file(canvas)
@@ -805,11 +833,6 @@ def rename_canvas_cli(argv, *, host_browser=None):
                 if not summary or not cat:
                     raise ValueError('请提供完整 --canvas-title 或补齐 --content-summary 与 --category')
                 next_title = format_canvas_title(completion_status=st, content_summary=summary, category=cat)
-            with project_lock(project):
-                req_path = project / REQUEST_PATH
-                req = read_json(req_path)
-                req.setdefault('kickoff', {}).setdefault('canvas', {})['canvas_title'] = next_title
-                write_json(req_path, req)
             canvas['canvas_title'] = next_title
         canvas_title = require_canvas_title(canvas)
         if args.preflight:
@@ -830,11 +853,21 @@ def rename_canvas_cli(argv, *, host_browser=None):
             canvas_url=canvas['target_url'], **canvas_file_kwargs(canvas_file),
         ) as ui:
             ui.close_dialog()
+            ui.workspace.read_canvas()
             ui.ensure_canvas_title(canvas_title)
             ui.page.reload(wait_until='domcontentloaded', timeout=30_000)
             observed = ui.read_canvas_title()
             if observed != canvas_title:
                 raise ValueError(f'刷新后红帧画布标题未持久化（期望 {canvas_title!r}，实测 {observed!r}）')
+            ui.workspace.read_canvas()
+        with project_lock(project):
+            request = load_project_request(project)
+            if request.get('kickoff', {}).get('canvas') != registered:
+                raise ValueError('红帧改名期间，本地画布登记已变化，请重新核对')
+            persisted = {**canvas, 'canvas_title': observed}
+            if persisted != registered:
+                request['kickoff']['canvas'] = persisted
+                write_json(project / REQUEST_PATH, request)
         print(json.dumps({
             'ok': True,
             'canvas_title': observed,

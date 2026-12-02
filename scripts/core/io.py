@@ -187,49 +187,124 @@ def recover_transactions(project: Path, *, read_json_fn=None) -> list[dict[str, 
     load_json = read_json if read_json_fn is None else read_json_fn
     project = project.resolve()
     root = project / TRANSACTION_ROOT
+    if root != root.resolve() or (root.exists() and not root.is_dir()):
+        raise RevisionControlError(f"事务根目录无效：{root}")
     if not root.is_dir():
         return []
+    lock_path = project / PROJECT_LOCK_RELATIVE
+    if lock_path != lock_path.resolve():
+        raise RevisionControlError(f"事务锁路径无效：{lock_path}")
     outcomes: list[dict[str, Any]] = []
-    with file_lock(project / PROJECT_LOCK_RELATIVE):
+    with file_lock(lock_path):
         for tx_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+            if tx_dir.is_symlink():
+                raise RevisionControlError(f"事务目录不得使用符号链接：{tx_dir}")
             transaction_path = tx_dir / "transaction.json"
-            if not transaction_path.is_file():
-                continue
-            result_path = tx_dir / "result.json"
-            # Completed journals are history: do not reparse their full payload
-            # or repeatedly rewrite an already-aborted preparation. Missing,
-            # unknown or invalid results still take the normal recovery path.
-            if result_path.is_file() and load_json(result_path).get("state") in {"committed", "aborted"}:
-                continue
-            transaction = load_json(transaction_path)
             intent_path = tx_dir / "commit_intent.json"
-            if not intent_path.is_file():
+            result_path = tx_dir / "result.json"
+            result = read_transaction_record(result_path, load_json)
+            # Completed journals are history: do not reparse their full payload
+            # or repeatedly rewrite an already-aborted preparation.
+            if result and result.get("state") in ("committed", "aborted"):
+                if (result["state"] == "committed" and transaction_path.is_file() and intent_path.is_file()
+                        and not (transaction_path.is_symlink() or intent_path.is_symlink())):
+                    continue
+                if result["state"] == "aborted" and not (intent_path.exists() or intent_path.is_symlink()):
+                    continue
+                raise RevisionControlError(f"事务结果与提交意图不一致：{result_path}")
+
+            intent = read_transaction_record(intent_path, load_json)
+            transaction = read_transaction_record(transaction_path, load_json)
+            if transaction is not None and transaction.get("transaction_id") != tx_dir.name:
+                raise RevisionControlError(f"事务编号与目录不一致：{transaction_path}")
+            if intent is None:
                 write_json(result_path, {"state": "aborted", "recovered_at": utc_now()})
-                outcomes.append({"transaction_id": transaction.get("transaction_id"), "state": "aborted"})
+                outcomes.append({"transaction_id": tx_dir.name, "state": "aborted"})
                 continue
+            if transaction is None:
+                raise RevisionControlError(f"已有提交意图但缺少事务记录：{transaction_path}")
+            records = validate_transaction_intent(intent_path, transaction, intent)
             # Check every target before replacing any: older code could accept
             # a later write while this intent was pending. Preserve that work.
             recovery_files = []
-            for record in transaction.get("files") or []:
-                relative = Path(str(record["path"]))
+            targets = set()
+            for record in records:
+                raw_path = record.get("path")
+                before_exists = record.get("before_exists")
+                before_hash = record.get("before_sha256")
+                after_hash = record.get("after_sha256")
+                if (not isinstance(raw_path, str) or not raw_path or "\0" in raw_path
+                        or (os.name == "nt" and ":" in raw_path)
+                        or type(before_exists) is not bool or not _is_sha256(after_hash)
+                        or (not _is_sha256(before_hash) if before_exists else before_hash is not None)):
+                    raise RevisionControlError(f"事务目标文件记录无效：{transaction_path}")
+                relative = Path(raw_path)
+                if relative.is_absolute() or relative.as_posix() != raw_path or ".." in relative.parts:
+                    raise RevisionControlError(f"事务恢复路径无效：{raw_path}")
                 target = project / relative
                 after_path = tx_dir / "after" / relative
-                if (relative.is_absolute() or not target.resolve().is_relative_to(project)
-                        or not after_path.resolve().is_relative_to((tx_dir / "after").resolve())):
-                    raise RevisionControlError(f"事务恢复路径越出项目：{relative}")
-                if not after_path.is_file() or sha256_file(after_path) != record.get("after_sha256"):
-                    raise RevisionControlError(f"事务恢复失败，暂存内容损坏：{relative}")
+                resolved = target.resolve()
+                if (target != resolved or not resolved.is_relative_to(project) or resolved == project
+                        or resolved.is_relative_to(root) or resolved == lock_path
+                        or after_path != after_path.resolve()):
+                    raise RevisionControlError(f"事务恢复路径无效：{target}")
+                if resolved in targets:
+                    raise RevisionControlError(f"事务恢复目标重复：{target}")
+                targets.add(resolved)
+                for parent in target.parents:
+                    if parent == project:
+                        break
+                    if parent.exists() and not parent.is_dir():
+                        raise RevisionControlError(f"事务目标的上级目录已变化：{parent}")
+                content = after_path.read_bytes() if after_path.is_file() else None
+                if content is None or hashlib.sha256(content).hexdigest() != after_hash:
+                    raise RevisionControlError(f"事务恢复失败，暂存内容损坏：{after_path}")
                 current_digest = sha256_file(target) if target.is_file() else None
-                allowed = {record.get("after_sha256")}
-                allowed.add(record.get("before_sha256") if record.get("before_exists") else None)
-                if (target.exists() and not target.is_file()) or current_digest not in allowed:
-                    raise RevisionControlError(f"事务目标已被其他任务更新，拒绝覆盖；请保留现场核对：{relative}")
-                recovery_files.append((target, after_path.read_bytes()))
+                if (target.exists() and not target.is_file()) or current_digest not in {before_hash, after_hash}:
+                    raise RevisionControlError(f"事务目标已被其他任务更新，拒绝覆盖；请保留现场核对：{target}")
+                if current_digest != after_hash:
+                    recovery_files.append((target, content))
             for target, content in recovery_files:
                 write_bytes(target, content)
             write_json(result_path, {"state": "committed", "recovered_at": utc_now()})
-            outcomes.append({"transaction_id": transaction.get("transaction_id"), "state": "committed"})
+            outcomes.append({"transaction_id": tx_dir.name, "state": "committed"})
     return outcomes
+
+
+def read_transaction_record(path: Path, load_json=read_json) -> dict[str, Any] | None:
+    """Read a journal record with an exact-path error for unusable payloads."""
+    from .errors import RevisionControlError
+
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RevisionControlError(f"事务记录不是普通文件：{path}")
+    if not path.is_file():
+        return None
+    try:
+        value = load_json(path)
+    except (OSError, ValueError) as exc:
+        raise RevisionControlError(f"事务记录不可读：{path}：{exc}") from exc
+    if not isinstance(value, dict):
+        raise RevisionControlError(f"事务记录须为 JSON 对象：{path}")
+    return value
+
+
+def validate_transaction_intent(path: Path, transaction: dict, intent: dict) -> list[dict]:
+    """Match the durable intent to the prepared journal before replay."""
+    from .errors import RevisionControlError
+
+    records = transaction.get("files")
+    if (intent.get("transaction_id") != path.parent.name or not isinstance(records, list) or not records
+            or any(not isinstance(record, dict) for record in records)
+            or intent.get("files") != [
+                {"path": record.get("path"), "after_sha256": record.get("after_sha256")}
+                for record in records
+            ]):
+        raise RevisionControlError(f"提交意图与事务编号或目标文件不一致：{path}")
+    return records
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
 
 @contextmanager

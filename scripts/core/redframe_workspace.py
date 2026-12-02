@@ -5,9 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from html.parser import HTMLParser
 import json
+from pathlib import Path
 import re
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
+
+from .io import file_lock, sha256_json
 
 
 REDFRAME_ORIGIN = "https://redframe-ai.xmpaohong.com:28888"
@@ -28,10 +31,27 @@ def validated_canvas_file(value: str | None) -> str:
 _RETRY_STATUSES = {408, 502, 503, 504}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _VIDEO_HISTORY_FIELDS = ('videoTask', 'draft', 'draftHistory', 'outputs')
+_CANVAS_LIST_FIELDS = ('canvasFiles', 'canvases', 'canvasList', 'canvasFileMap', 'files')
+_CANVAS_MAPPING_FIELDS = (*_CANVAS_LIST_FIELDS, 'activeFile', 'activeCanvasFile', 'activeCanvasId',
+                          'canvasId', 'id', 'canvasFile', 'fileName', 'filename', 'path', 'file')
 
 _WORKSPACE_REQUESTS = """async ({origin, directory, operation, payload, timeout, budget}) => {
   if (location.origin !== origin) return {error: 'wrong_origin'};
   const deadline = performance.now() + budget;
+  function canvasMapping(doc) {
+    const pick = (value) => Object.fromEntries((payload.mappingFields || [])
+      .filter(key => Object.hasOwn(value || {}, key)).map(key => [key, value[key]]));
+    const mapping = pick(doc);
+    const nested = pick(doc.workspace);
+    if (Object.keys(nested).length) mapping.workspace = nested;
+    return Object.keys(mapping).length ? mapping : null;
+  }
+  function onCanvas() {
+    if (!payload.pageCanvasId) return true;
+    const [route, query] = location.hash.split('?');
+    const ids = new URLSearchParams(query).getAll('canvasId');
+    return route === '#/workspace' && ids.length === 1 && ids[0] === payload.pageCanvasId;
+  }
   async function request(path, mode, family = '') {
     if (performance.now() >= deadline) return {status: null, error: 'budget'};
     const abort = new AbortController();
@@ -63,7 +83,11 @@ _WORKSPACE_REQUESTS = """async ({origin, directory, operation, payload, timeout,
       if (write) return {...result, error: response.ok ? null : 'http'};
       if (status !== 200) return {...result, error: 'http'};
       if (mode === 'canvas') {
-        try { return {...result, graph: await response.json()}; }
+        try {
+          const document = await response.json();
+          if (!document?.graph?.toonflowCanvas) return {...result, graph: document};
+          return {...result, graph: document.graph, workspace: canvasMapping(document)};
+        }
         catch (error) {
           if (abort.signal.aborted) throw error;
           return {...result, error: 'invalid_json'};
@@ -121,11 +145,16 @@ _WORKSPACE_REQUESTS = """async ({origin, directory, operation, payload, timeout,
     return keys.length === Object.keys(right).length
       && keys.every(key => Object.hasOwn(right, key) && equal(left[key], right[key]));
   }
+  if (!onCanvas()) {
+    const count = operation === 'attachments' ? payload.slots.length : 1;
+    return {results: Array.from({length: count}, () => ({status: null, error: 'wrong_canvas'}))};
+  }
   if (operation === 'write') {
-    const {graph, ...previous} = await measured(payload.path, 'canvas');
+    const {graph, workspace, ...previous} = await measured(payload.path, 'canvas');
     previous.phase = 'before_write';
     if (previous.error) return {results: [previous]};
-    if (!equal(graph, payload.expected)) {
+    if (!equal(graph, payload.expected) || !onCanvas() ||
+        (payload.pageCanvasId && !equal(workspace ?? null, payload.expectedWorkspace))) {
       return {results: [{...previous, error: 'canvas_changed'}]};
     }
     const result = await measured(payload.path, 'write');
@@ -160,6 +189,55 @@ def _canvas_id(url):
     if origin != REDFRAME_ORIGIN or route.path != '/workspace' or len(values) != 1:
         raise ValueError('expected the exact registered Redframe workspace URL')
     return _ident(values[0])
+
+
+def _check_canvas_file(metadata, canvas_id, filename, *, active_canvas_id=None):
+    """Cross-check explicit IDs and filenames without guessing from tab order."""
+    if not isinstance(metadata, dict):
+        return
+
+    def entry(row, native=None):
+        return (row.get('canvasId', row.get('id', native)),
+                next((row[key] for key in ('canvasFile', 'fileName', 'filename', 'path', 'file') if key in row), None))
+
+    def valid(pair):
+        native, file = pair
+        return isinstance(native, str) and _ID.fullmatch(native) and isinstance(file, str) and file.endswith('.json')
+
+    pairs = []
+    for key in _CANVAS_LIST_FIELDS:
+        listing = metadata.get(key)
+        if isinstance(listing, dict):
+            for native, file in listing.items():
+                if isinstance(file, str):
+                    pairs.append((file, native) if native.endswith('.json') else (native, file))
+                elif isinstance(file, dict):
+                    pairs.append(entry(file, native))
+        elif isinstance(listing, list):
+            pairs.extend(entry(item) for item in listing if isinstance(item, dict))
+    has_list = any(map(valid, pairs)) or any(
+        metadata.get(key) in ([], {}) for key in _CANVAS_LIST_FIELDS if key != 'files')
+    active = metadata.get('activeFile', metadata.get('activeCanvasFile'))
+    if isinstance(active, dict):
+        native, file = entry(active, active_canvas_id)
+        if file is not None:
+            pairs.append((native, file))
+        else:
+            pairs.extend((file, native) if native.endswith('.json') else (native, file)
+                         for native, file in active.items())
+    elif isinstance(active, str):
+        pairs.append((metadata.get('activeCanvasId', active_canvas_id), active))
+    pairs.append(entry(metadata))
+    pairs = [pair for pair in pairs if valid(pair)]
+    if ((has_list and (canvas_id, filename) not in pairs) or any(
+            (native == canvas_id) != (file == filename) for native, file in pairs)):
+        raise ValueError(f'红帧子画布映射不符：canvasId={canvas_id}，canvas_file={filename}')
+
+
+def _canvas_write_lock(project_id, canvas_file):
+    # Keep the same inode across tasks even when their working dirs and TMPDIR differ.
+    lock_key = sha256_json([project_id, canvas_file])
+    return file_lock(Path.home() / '.cache/msb/redframe-canvas-locks' / f'{lock_key}.lock', timeout_seconds=30)
 
 
 def block_media_preloads(page):
@@ -204,7 +282,9 @@ class NativeTag(HTMLParser):
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         if 'data-reference-id' in values:
-            if tag != 'span' or 'imageReference' not in values.get('class', '').split():
+            if (tag != 'span' or 'imageReference' not in (values.get('class') or '').split()
+                    or len(values) != len(attrs) or not values.get('data-value')
+                    or ('contenteditable' in values and (values['contenteditable'] or '').lower() != 'false')):
                 raise ValueError('原生提示词引用格式已改变')
             self.refs.append((json.loads(unquote(values['data-reference-id'])), values['data-value']))
 
@@ -244,18 +324,26 @@ def _canvas_video_records(graph):
 class RedframeWorkspace:
     """Use the existing page session, with bounded reads and single-attempt saves."""
 
-    def __init__(self, page, project_id, *, canvas_file: str | None = None, request_timeout_ms=8_000, read_budget_ms=30_000):
+    def __init__(self, page, project_id, *, canvas_file: str | None = None, target_url=None,
+                 allow_other_canvas=False, request_timeout_ms=8_000, read_budget_ms=30_000):
         if not isinstance(project_id, str) or not _ID.fullmatch(project_id):
             raise ValueError('expected an exact Redframe project ID')
         if not 0 < request_timeout_ms <= read_budget_ms <= 60_000:
             raise ValueError('invalid Redframe request or read budget: require 0 < request_timeout_ms <= read_budget_ms <= 60000')
         self.page = page
+        self.project_id = project_id
         self.canvas_file = validated_canvas_file(canvas_file)
+        self.canvas_id = _canvas_id(target_url) if target_url is not None else None
+        self.allow_other_canvas = allow_other_canvas
         self.directory = f'/app/data/workspaces/{project_id}'
         self.timeout = request_timeout_ms
         self.read_budget = read_budget_ms
 
     def _request(self, operation, payload, count, budget):
+        if self.canvas_id and not self.allow_other_canvas:
+            payload = {**payload, 'pageCanvasId': self.canvas_id}
+        if self.canvas_id and operation in ('canvas', 'write'):
+            payload = {**payload, 'mappingFields': _CANVAS_MAPPING_FIELDS}
         try:
             value = self.page.evaluate(_WORKSPACE_REQUESTS, {
                 'origin': REDFRAME_ORIGIN, 'directory': self.directory, 'operation': operation,
@@ -291,7 +379,7 @@ class RedframeWorkspace:
                     attempts[i].append(_attempt(value))
         return [{**item, 'attempts': history} for item, history in zip(first, attempts)]
 
-    def read_canvas(self, *, budget_ms=None):
+    def _read_canvas_result(self, *, budget_ms=None):
         result, = self._read('canvas', {'path': self.canvas_file}, budget_ms=budget_ms)
         graph = result.get('graph')
         if result.get('error') is not None or result.get('status') != 200 or not _is_canvas(graph):
@@ -299,12 +387,26 @@ class RedframeWorkspace:
             if attempts[-1]['error'] is None:
                 attempts[-1]['error'] = 'invalid_canvas'
             raise RedframeWorkspaceError('canvas read', attempts)
-        return graph
+        if self.canvas_id:
+            active_id = None if self.allow_other_canvas else self.canvas_id
+            workspace = result.get('workspace')
+            if not isinstance(workspace, dict):
+                workspace = {}
+            for metadata in (result, workspace, workspace.get('workspace'), graph, graph.get('workspace')):
+                _check_canvas_file(metadata, self.canvas_id, self.canvas_file, active_canvas_id=active_id)
+        return result
+
+    def read_canvas(self, *, budget_ms=None):
+        return self._read_canvas_result(budget_ms=budget_ms)['graph']
 
     def read_video_submission(self, submission, *, budget_ms=None, include_result=False):
         """Find the task on the original video node in the existing page session."""
         if not isinstance(submission, dict):
             raise ValueError('须提供原提交记录')
+        if (submission.get('target_project_id', self.project_id) != self.project_id
+                or ('canvas_file' in submission and validated_canvas_file(submission['canvas_file']) != self.canvas_file)
+                or (self.canvas_id and 'target_url' in submission and _canvas_id(submission['target_url']) != self.canvas_id)):
+            raise ValueError('原提交记录的项目或子画布身份不符')
         node_id = submission.get('node_id')
         task_id = submission.get('task_id')
         previous_task_id = submission.get('previous_task_id')
@@ -434,9 +536,13 @@ class RedframeWorkspace:
                          if previous_records.get(node_id) != next_records.get(node_id))
         if changed:
             raise ValueError('批量保存会改变视频生成记录：' + ', '.join(changed))
-        result, = self._request('write', {
-            'path': self.canvas_file, 'expected': expected_graph, 'graph': next_graph,
-        }, 1, min(self.read_budget, self.timeout * 2))
+        if self.allow_other_canvas:
+            raise ValueError('跨画布工作区仅支持读取')
+        with _canvas_write_lock(self.project_id, self.canvas_file):
+            payload = {'path': self.canvas_file, 'expected': expected_graph, 'graph': next_graph}
+            if self.canvas_id:
+                payload['expectedWorkspace'] = self._read_canvas_result().get('workspace')
+            result, = self._request('write', payload, 1, min(self.read_budget, self.timeout * 2))
         status = result.get('status')
         if result.get('error') is not None or not isinstance(status, int) or not 200 <= status < 300:
             attempts = [_attempt(item) for item in (result.get('before_write'), result) if item is not None]

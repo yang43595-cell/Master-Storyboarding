@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import date
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -12,7 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from .core import project_variant, stage_context as context
-    from .core.io import project_lock, write_json
+    from .core.acceptance_rules import _valid_skills
+    from .core.io import TRANSACTION_ROOT, project_lock, recover_transactions, write_json
     from .core.project_kickoff import (
         CANVAS_COMPLETION_STATUSES,
         check_supplement_generation_readiness,
@@ -20,11 +22,13 @@ if __package__:
         format_canvas_title,
         parse_canvas_title, validate_canvas_target,
     )
+    from .core.project_state import validate_project_state
     from .core.production_handoff import _asset_readiness
     from .core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 else:
     from core import project_variant, stage_context as context
-    from core.io import project_lock, write_json
+    from core.acceptance_rules import _valid_skills
+    from core.io import TRANSACTION_ROOT, project_lock, recover_transactions, write_json
     from core.project_kickoff import (
         CANVAS_COMPLETION_STATUSES,
         check_supplement_generation_readiness,
@@ -32,6 +36,7 @@ else:
         format_canvas_title,
         parse_canvas_title, validate_canvas_target,
     )
+    from core.project_state import validate_project_state
     from core.production_handoff import _asset_readiness
     from core.stage_handoff import _confirmed_handoff_inputs, handoff, status
 
@@ -49,6 +54,9 @@ def parser() -> argparse.ArgumentParser:
 
     doc_cmd = commands.add_parser("doctor", help="一键全链路体检：账实差异、Schema兼容、资产就绪、画布配置与可执行修复命令")
     doc_cmd.add_argument("--project", required=True)
+
+    recover = commands.add_parser("recover-tx", help="在项目锁内恢复已决定的修订事务并关闭未决定的事务")
+    recover.add_argument("--project", required=True, type=Path)
 
     fork = commands.add_parser("fork-variant", help="预览或派生定稿变体")
     fork.add_argument("--source", type=Path, required=True)
@@ -229,8 +237,15 @@ def cmd_set_canvas(args: argparse.Namespace) -> dict:
     context.require_production(project)
     req_path = project / "00_项目管理/project_request.json"
     with project_lock(project):
-        req = context._read_json(req_path, default={}) or {}
-        kickoff = dict(req.get("kickoff") or {})
+        try:
+            req = context.load_project_request(project)
+            kickoff = req.get("kickoff")
+            if not isinstance(kickoff, dict):
+                raise ValueError("缺有效开工决定")
+            context.validate_kickoff({key: value for key, value in kickoff.items() if key != "canvas"})
+        except ValueError as exc:
+            raise context.StageContextError(f"{exc}；请先运行 kickoff --project {shlex.quote(str(project))} --answers-json <开工决定JSON>") from exc
+        kickoff = dict(kickoff)
         old_canvas = dict(kickoff.get("canvas") or {})
         url = args.target_url.strip() if args.target_url is not None else (old_canvas.get("target_url") or "")
         if not url and old_canvas.get("create_new") is not True:
@@ -268,14 +283,60 @@ def cmd_set_canvas(args: argparse.Namespace) -> dict:
         except ValueError as exc:
             raise context.StageContextError(str(exc)) from exc
         kickoff["canvas"] = next_canvas
-        if kickoff.get("decision_ref") and kickoff.get("product"):
-            try:
-                kickoff = context.validate_kickoff(kickoff)
-            except ValueError as exc:
-                raise context.StageContextError(str(exc)) from exc
+        try:
+            kickoff = context.validate_kickoff(kickoff)
+        except ValueError as exc:
+            raise context.StageContextError(str(exc)) from exc
         req["kickoff"] = kickoff
         write_json(req_path, req)
     return {"ok": True, "path": str(req_path), "canvas": kickoff["canvas"]}
+
+
+def cmd_kickoff(args: argparse.Namespace) -> dict:
+    try:
+        answers = context._json_input(args.answers_json) if args.answers_json else None
+        if args.authorization_id is None and not args.authorize_skill and args.authorization_ref is None:
+            return context.kickoff_project(args.project, answers)
+        if not (args.authorization_id and args.authorization_id.strip() and args.authorize_skill):
+            raise ValueError("同一步登记流程授权须同时提供 --authorization-id 和 --authorize-skill")
+        if not _valid_skills(args.authorize_skill):
+            raise ValueError("流程授权需要准确 ID、用户依据与允许的下游阶段")
+        project = args.project.expanduser().resolve(strict=True)
+        if not project.is_dir():
+            raise ValueError(f"项目目录不存在：{project}")
+        with project_lock(project):
+            context.require_production(project)
+            pending = answers if answers is not None else context.load_kickoff(project)
+            auth_ref = args.authorization_ref
+            if auth_ref is None and isinstance(pending, dict):
+                auth_ref = pending.get("decision_ref")
+            if not isinstance(auth_ref, str) or not auth_ref.strip():
+                raise ValueError("登记流程授权须提供 --authorization-ref 或已登记的 kickoff.decision_ref")
+            state = context._state(project)
+            validate_project_state(state)
+            if any(item.get("id") == args.authorization_id for item in state["workflow_authorizations"]):
+                raise ValueError("流程授权 ID 已存在；不得覆盖旧授权")
+            result = context.kickoff_project(project, answers)
+            result["authorization"] = context.register_workflow_authorization(
+                project,
+                authorization_id=args.authorization_id,
+                authorization_ref=auth_ref,
+                skills=args.authorize_skill,
+            )
+            return result
+    except (OSError, ValueError) as exc:
+        raise context.StageContextError(str(exc)) from exc
+
+
+def cmd_recover_tx(args: argparse.Namespace) -> dict:
+    try:
+        project = args.project.expanduser().resolve(strict=True)
+        if not project.is_dir():
+            raise ValueError(f"项目目录不存在：{project}")
+        outcomes = recover_transactions(project)
+    except (OSError, ValueError) as exc:
+        raise context.StageContextError(str(exc)) from exc
+    return {"ok": True, "project": str(project), "transactions": outcomes}
 
 
 def cmd_doctor(args: argparse.Namespace) -> dict:
@@ -300,8 +361,13 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
             canvas_title_ok = False
 
     fixes: list[str] = []
-    if kickoff_err:
-        fixes.append(f"修复开工配置错误（{kickoff_err}）：检查 00_项目管理/project_request.json")
+    if not kickoff:
+        if kickoff_err:
+            fixes.append(f"修复开工配置错误（{kickoff_err}）：检查 00_项目管理/project_request.json")
+        fixes.append(
+            f".venv/bin/python scripts/stage_context_cli.py kickoff --project {shlex.quote(str(project))} "
+            "--answers-json '<开工决定JSON>'"
+        )
     elif not canvas_ok:
         fixes.append(
             f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' "
@@ -313,6 +379,9 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
             f".venv/bin/python scripts/stage_context_cli.py set-canvas --project '{project}' "
             f"--canvas-title '进行中/<视频开头内容概括>/{cat_hint}'"
         )
+    if (any(row["state"] not in ("committed", "aborted") for row in st.get("transactions") or [])
+            or any(str(project / TRANSACTION_ROOT) in blocker for blocker in st.get("blockers") or [])):
+        fixes.append(f".venv/bin/python scripts/stage_context_cli.py recover-tx --project {shlex.quote(str(project))}")
 
     cur_by_lid = {a["logical_id"]: a for a in (st.get("artifacts") or []) if a.get("status") == "current" and a.get("exists")}
     asset_diag: dict = {"ready_count": 0, "waiting_assets": {}, "working_set_overrides": []}
@@ -404,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "status": status,
         "doctor": cmd_doctor,
+        "recover-tx": cmd_recover_tx,
+        "kickoff": cmd_kickoff,
         "fork-variant": cmd_fork_variant,
         "set-canvas": cmd_set_canvas,
         "authorize-workflow": context.authorize_workflow,
@@ -444,22 +515,6 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.project), args.run_id, args.authorization_ref,
             args.input_artifact, current_stage=args.skill, usage_contract=usage_contract,
         )
-    elif args.command == "kickoff":
-        answers = context._json_input(args.answers_json) if args.answers_json else None
-        result = context.kickoff_project(args.project, answers)
-        if args.authorization_id or args.authorize_skill or args.authorization_ref:
-            if not args.authorization_id or not args.authorize_skill:
-                raise context.StageContextError("同一步登记流程授权须同时提供 --authorization-id 和 --authorize-skill")
-            kickoff_data = result.get("kickoff") or {}
-            auth_ref = args.authorization_ref or kickoff_data.get("decision_ref")
-            if not auth_ref:
-                raise context.StageContextError("登记流程授权须提供 --authorization-ref 或已登记的 kickoff.decision_ref")
-            result["authorization"] = context.register_workflow_authorization(
-                args.project.expanduser().resolve(),
-                authorization_id=args.authorization_id,
-                authorization_ref=auth_ref,
-                skills=list(args.authorize_skill),
-            )
     elif args.command == "recreation-prompt-input":
         try:
             result = context.recreation_prompt_context(args.project.resolve(strict=True), args.segment_id)

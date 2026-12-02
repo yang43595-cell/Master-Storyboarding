@@ -29,16 +29,16 @@
 | 成片范围和画布 | 开写前明确影响故事的取材范围或已锁成片时长。平台、目标画布和技术参数在首次开展依赖这些选择的工作前登记。红帧默认 Seedance 2.5、9:16、480p，小云雀沿用 480p。 |
 | 资产怎么做 | 开写时沿用影响故事的已定参考。需要生图时，登记工具、模型和额度方式。已定红帧现有额度的必要图片按项目总规则直接制作。分镜按需，声音参考默认关闭。 |
 
-协调方先查本轮指令和项目现有记录，集中确认影响当前工作的缺项。将已确认决定通过 `python scripts/stage_context_cli.py kickoff --project <业务项目> --answers-json -` 从标准输入登记到 `00_项目管理/project_request.json` 的 `kickoff`。命令使用仓库虚拟环境中的 Python。已有答案文件可直接传路径，省略 `--answers-json` 只读。编导来源可在同一项目需求的顶层用 `source_files` 登记，`prepare --request-json` 指向这份项目需求。
+协调方先查本轮指令和项目现有记录，集中确认影响当前工作的缺项。将已确认决定通过 `python scripts/stage_context_cli.py kickoff --project <业务项目> --answers-json -` 从标准输入登记到 `00_项目管理/project_request.json` 的 `kickoff`。命令使用仓库虚拟环境中的 Python。已有答案文件可直接传路径，省略 `--answers-json` 只读。编导来源可在同一项目需求的顶层用 `source_files` 登记。
 
 - `decision_ref` 记录准确用户依据。创作范围、来源、时长和参考选择随本轮决定记录。对标改编把原片在 `creation.reference_scope` 中记为剧情、字幕和镜头的核对依据。把对标裁片或截帧用于生成节点须有本轮明确依据，并按对应资产用途核验。速推沿用现有审核和采用依据，在已授权范围内并行。确有新事实、冲突或授权范围变化时，只补问受影响事项。
 - 对标项目先在 `creation.workflow` 登记 `pending`，正常推进编导和审核。编导整稿采用后资产 Skill 直接接手。导演开始前，协调方发现路线仍为 `pending` 时，主动向用户列出两条可选路线和各自对拍法的影响，收到明确选择后按所选路线交接。已有明确路线沿用原决定。收到选择后，在已有开工记录更新为 `creative`（导演重新拍）或 `depth-guided-recreation`（[按原片结构复刻](../../skills/depth-guided-recreation/SKILL.md)）。原有缺字段项目按创作线续作。导演重拍按导演稿逐镜写词。深度复刻按已采用编导稿分段并按[原片产品核对与制作分流](../../skills/depth-guided-recreation/modules/recreation-method.md#原片产品核对与制作分流)登记本轮决定，已就绪的段直接交视频提示词 Skill。仅改变戏剧动作或人物互动的段落交导演。`kickoff` 和程序 `handoff` 返回路线，依赖拍法的交接卡附本轮适用入口。补记时带回已有开工决定，`kickoff --answers-json` 提交完整的 `kickoff` 对象。
 - 开工时先问用户本项目用哪款产品。按 `kickoff --project` 或 `handoff --project` 返回的 `product_choices` 列出当前可选商品，也允许用户提供其他准确商品或明确无产品。即使目录只有一款，也须等用户明确选择；用户已明确指定的商品和用途直接登记，`decision_ref` 引用该决定。原片出现的商品是来源事实，保留还是替换由用户决定。同一品牌有不同款式时核准确商品和参考包。
-- `product.mode` 选择 `none`、`retain`、`replace` 或 `insert`。准确商品填 `product_id`，展示填 `product_usage: "display"`，真实使用填 `"real_use"`。商品确认后锁定参考包版本及清单 SHA-256，目录有多个版本时明确选版。目录外商品按本项目登记同款实物包装和实际操作参考的来源与字节依据。编导和导演的 `prepare` 直接带入产品和用途。并行改编分别登记各业务项目的决定。
+- `product.mode` 选择 `none`、`retain`、`replace` 或 `insert`。准确商品填 `product_id`，展示填 `product_usage: "display"`，真实使用填 `"real_use"`。商品确认后锁定参考包版本及清单 SHA-256，目录有多个版本时明确选版。目录外商品按本项目登记同款实物包装和实际操作参考的来源与字节依据。编导和导演沿阶段 CLI 返回的简报核产品和用途。并行改编分别登记各业务项目的决定。
 - 真实使用受固定时长约束时，编导定稿前做[产品演示窗粗查](#核对真实使用的固定演示窗)。
 - 有活动时，将用户确认的原句存入 `product.promotion_copy`，用 `product.promotion_decision_ref` 记录确认依据。口播如经用户确认改写，另存完整的 `product.promotion_dialogue`，确认依据一并注明。编导送审和新稿采用时会检查实际对白中同一说话人连续说出的活动口播，只忽略标点和空白。其他对白里的优惠机制、赠品和数量仍由编导逐句核对。
 - 新任务只说「用造物者温泉酸面膜」即可选用项目里当前的参考包。开工登记将品名解析为 `creator-polishing-mask-2`，自动写入实际包版本及清单 SHA-256。展示或实际使用仍按本轮内容确定。需要指定某版时填 `product.reference_pack_revision`。
-- `canvas` 填 `platform`、`model`、`aspect_ratio`、`resolution`、`target_url`、平台提供的 `target_project_id` 及三段式画布标题 `canvas_title`。画布标题统一按`完成状况（进行中/定稿）/内容概括/品类`命名（案例：`进行中/都在看我/碳酸` → 定稿后 `定稿/都在看我/碳酸`）：拆解对标视频后根据视频内容开头（0–15s 核心台词或开场钩子情境，原创取剧本开场钩子）提炼简短「内容概括」，造物者温泉酸抛光面膜品类默认填`碳酸`；制作期用`进行中`，结案定稿后用 `stage_context_cli.py set-canvas --completion-status 定稿`（或 `redframe_draft.py rename-canvas --completion-status 定稿`）切换为`定稿`并同步红帧项目名称。登记红帧开工决定时写入 Seedance 2.5，并为未指定的画幅和分辨率填入 9:16、480p。只有用户明确选用其他规格或实际控件与模板不符时，才处理该项差异。明确新建时先填 `create_new: true`，新建及拆解视频定题后登记实际地址、项目 ID 与 `canvas_title`。生图与视频草稿写入前强制校验 `canvas_title` 并自动同步至红帧画布顶部「项目名称」。
+- `canvas` 填 `platform`、`model`、`aspect_ratio`、`resolution`、`target_url`、平台提供的 `target_project_id` 及三段式画布标题 `canvas_title`。画布标题统一按`完成状况（进行中/定稿）/内容概括/品类`命名（案例：`进行中/都在看我/碳酸` → 定稿后 `定稿/都在看我/碳酸`）：拆解对标视频后根据视频内容开头（0–15s 核心台词或开场钩子情境，原创取剧本开场钩子）提炼简短「内容概括」，造物者温泉酸抛光面膜品类默认填`碳酸`；制作期用`进行中`，结案定稿由轻量终端子代理用 `redframe_draft.py rename-canvas --project <项目> --completion-status 定稿` 同步红帧名称，刷新回读成功后写本地标题。`stage_context_cli.py set-canvas` 只更新项目本地登记。登记红帧开工决定时写入 Seedance 2.5，并为未指定的画幅和分辨率填入 9:16、480p。只有用户明确选用其他规格或实际控件与模板不符时，才处理该项差异。明确新建时先填 `create_new: true`，新建及拆解视频定题后登记实际地址、项目 ID 与 `canvas_title`。生图与视频草稿写入前强制校验 `canvas_title` 并自动同步至红帧画布顶部「项目名称」。
 - `image_generation` 留空表示尚无可复用生图授权。要沿用既有额度时，填 `provider`、`model`、`fee_scope: "existing_quota"`、`reference_upload_authorized: true` 和 `authorization_ref`。范围可选 `outputs`（准确 AST 到获准输出 ID 数组的映射），或按用户明确给出的持续授权填 `scope: "required_asset_outputs"`（本轮有效需求的必要资产输出）或 `"required_assets_and_supplements"`（同时涵盖必要分镜补图）。红帧已定模型及现有额度时，按项目总规则登记实际制作范围及依据，提交时核对具体制作项，无须再向用户询问。平台托管模型按实际披露记录，资产制作网页的 ImageGen 使用内部路由值 `5.0`。资产网页检查工具、模型、输出和当版提示词自查，排队后再次核对授权。超出范围、切换工具或额度方式时，核对新的授权依据。
 
 用户已明确选定的造型、包位、复用或取消补图，当轮将原话、消息引用和受影响 AST／请求／镜号写入现有 `brief`、资产调整或对应请求，后续直接消费同一决定，不再要求同义确认或另问“豁免”。制作决定不替代准确编导整稿或图片人审；真正改变故事事实、对白或动作链时，先合并已有意见并自查成一个准确新版本，再集中确认整稿。
@@ -51,7 +51,7 @@
 
 续做时先读本项目需求的 `source_files`、`kickoff.creation` 和已有素材登记，优先用其中仍可读的准确路径。另一个项目的素材按用户给定的项目与版本、资产编号或原片 ID 回原登记取文件。同名候选有多个时用登记路径、原片 ID 或已有字节指纹区分，证据不足就说明缺哪项。已登记的本地原片可用时直接复用，避免重搜网盘。
 
-首次收到旧盘符或共享路径时，先核该盘符对应的共享服务和实际挂载点，再用已有本机路径工具或 `MSB_PROJECT_PATH_MAP` 解析完整路径。后者在本次命令环境内提供「绝对 Windows 原目录 → 已核实本地目录」的 JSON 映射，保留旧记录原文。按给定目录和文件名直达原件；只有文件名线索时，查询已有索引或明确指定的目录。挂载缺失或登记路径不可读时，记录准确路径和缺口，继续不依赖该文件的部分。找到可用原件后沿现有 `source_files` 登记本轮实际文件，`prepare` 核对声明的路径。
+首次收到旧盘符或共享路径时，先核该盘符对应的共享服务和实际挂载点，再用已有本机路径工具或 `MSB_PROJECT_PATH_MAP` 解析完整路径。后者在本次命令环境内提供「绝对 Windows 原目录 → 已核实本地目录」的 JSON 映射，保留旧记录原文。按给定目录和文件名直达原件；只有文件名线索时，查询已有索引或明确指定的目录。挂载缺失或登记路径不可读时，记录准确路径和缺口，继续不依赖该文件的部分。找到可用原件后沿现有 `source_files` 登记本轮实际文件，运行本阶段入口核声明的路径。
 
 ## 使用已选产品参考包
 

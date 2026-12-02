@@ -2,7 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.core.io import sha256_file, write_json
+from scripts.core.draft_delivery import DELIVERY_RECEIPT
+from scripts.core.io import sha256_file, sha256_json, write_json
 from scripts.reconcile_video_delivery import main, reconcile
 
 
@@ -74,6 +75,29 @@ def test_no_result_receipts_means_unknown_for_all_selected_segments(project):
     result = reconcile(project, DELIVERY)
     assert result["segments_without_receipts"] == ["V01", "V02"]
     assert result["historical_outputs"] == []
+
+
+def test_default_delivery_resolves_creative_binding_and_cloud_output(project):
+    canvas = {"platform": "redframe", "target_url": CANVAS, "target_project_id": PROJECT_ID,
+              "canvas_file": "画布2.json"}
+    write_json(project / "00_项目管理/project_request.json", {"kickoff": {"canvas": canvas}})
+    binding = {**{key: value for key, value in canvas.items() if key != "platform"},
+               "segment_id": "V02", "source": {"artifact_id": "VID-R01", "revision": "R01"}}
+    revised = {**binding, "source": {"artifact_id": "VID-R02", "revision": "R02"}}
+    other = {**binding, "canvas_file": "画布1.json", "segment_id": "V01"}
+    write_json(project / DELIVERY_RECEIPT, {"draft_receipts": {
+        sha256_json(binding): {"binding": binding, "phase": "node_observed", "node_id": "node-2"},
+        sha256_json(revised): {"binding": revised, "phase": "readback_complete", "node_id": "node-3"},
+        sha256_json(other): {"binding": other, "phase": "readback_complete", "node_id": "other-node"},
+    }})
+    write_json(project / RECEIPT, {**canvas, "node_id": "node-2", "task_id": "task-2",
+                                   "phase": "output_observed",
+                                   "video_output": {"url": "assets/node-2/movie.mp4"}})
+    output, = reconcile(project, receipts=[RECEIPT])["historical_outputs"]
+    assert output["segment_id"] == "V02"
+    assert output["completion_evidence"] == "output_observed"
+    assert output["local_file"] == {"status": "path_missing"}
+    assert main(["--project", str(project), "--receipt", str(RECEIPT)]) == 0
 
 
 @pytest.mark.parametrize("row_change,reason", [

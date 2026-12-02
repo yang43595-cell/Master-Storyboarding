@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -17,7 +19,7 @@ def test_stage_context_cli_help_excludes_retired_prepare_ceremony() -> None:
         text=True,
         check=True,
     )
-    for kept in ("status", "kickoff", "authorize-workflow", "open-change", "accept-artifact", "adopt-package", "confirm-script-in-chat", "handoff"):
+    for kept in ("status", "recover-tx", "kickoff", "authorize-workflow", "open-change", "accept-artifact", "adopt-package", "confirm-script-in-chat", "handoff"):
         assert kept in res.stdout
     for retired in ("ensure-prepared", "record-method-reading", "review-pack"):
         assert retired not in res.stdout
@@ -71,6 +73,39 @@ def test_kickoff_can_register_workflow_authorization_and_status_exits_cleanly(tm
     st_json = json.loads(st.stdout)
     assert st_json["read_only"] is True
     assert "steps" in st_json
+    handoff = subprocess.run(
+        [sys.executable, str(REPO / "scripts/stage_context_cli.py"), "handoff", "--project", str(proj)],
+        cwd=REPO, capture_output=True, text=True, check=True,
+    )
+    path = json.loads(handoff.stdout)["next_actions"][0]["handoff_path"]
+    card = Path(path).read_text(encoding="utf-8")
+    assert "narrative_package.py init" in card and "--objective" in card
+    assert "--title" not in card and "stage_startup.md" not in card
+
+
+@pytest.mark.parametrize("authorization_flags", (
+    ["--authorization-id", "NEW"],
+    ["--authorization-id", "NEW", "--authorize-skill", "invalid-skill"],
+    ["--authorization-id", "NEW", "--authorize-skill", "storyboard-planner", "--authorization-ref", " "],
+    ["--authorization-id", "EXISTS", "--authorize-skill", "storyboard-planner"],
+))
+def test_kickoff_rejects_invalid_combined_authorization_before_writing(tmp_path, authorization_flags):
+    from scripts import stage_context_cli as cli
+    from scripts.core.errors import StageContextError
+    from scripts.core.io import write_json
+    from scripts.init_desktop_project import initialize
+
+    project = initialize(tmp_path / "fixture")
+    cli.main(["authorize-workflow", "--project", str(project), "--authorization-id", "EXISTS",
+              "--authorization-ref", "synthetic authorization", "--skill", "storyboard-planner"])
+    request = project / "00_项目管理/project_request.json"
+    state = project / "00_项目管理/project_state.json"
+    before = request.read_bytes(), state.read_bytes()
+    answers = tmp_path / "answers.json"
+    write_json(answers, {"decision_ref": "synthetic kickoff", "product": {"mode": "none"}})
+    with pytest.raises(StageContextError, match="授权"):
+        cli.main(["kickoff", "--project", str(project), "--answers-json", str(answers), *authorization_flags])
+    assert (request.read_bytes(), state.read_bytes()) == before
 
 
 def test_status_returns_ok_true_when_all_stages_including_delivery_complete(tmp_path: Path, monkeypatch) -> None:
@@ -110,6 +145,7 @@ def test_status_returns_ok_true_when_all_stages_including_delivery_complete(tmp_
         lambda *a, **kw: {
             "steps": [
                 {"action": "narrative", "status": "complete", "reason": "done"},
+                {"action": "assets", "status": "not_applicable", "reason": "当前无需资产"},
                 {"action": "delivery", "status": "complete", "reason": "done"},
             ]
         },
@@ -144,19 +180,28 @@ def test_doctor_and_set_canvas_surface_unindexed_files_and_fix_commands(tmp_path
     doc = json.loads(doc_proc.stdout)
     assert "02_编导/R04_叙事包.json" in doc["unindexed_candidate_files"]
     assert doc["canvas_configured"] is False
-    assert any("set-canvas" in cmd for cmd in doc["actionable_fixes"])
+    assert any("kickoff --project" in cmd for cmd in doc["actionable_fixes"])
+    assert not any("set-canvas" in cmd for cmd in doc["actionable_fixes"])
 
-    set_proc = subprocess.run(
-        [
+    set_cmd = [
             sys.executable, str(REPO / "scripts/stage_context_cli.py"),
             "set-canvas", "--project", str(proj),
             "--target-url", "https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=abc-123", "--target-project-id", "workspace-abc",
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    ]
+    request = proj / "00_项目管理/project_request.json"
+    before = request.read_bytes()
+    refused = subprocess.run(set_cmd, cwd=REPO, capture_output=True, text=True)
+    assert refused.returncode == 2 and "kickoff" in json.loads(refused.stderr)["error"]
+    assert request.read_bytes() == before
+    answers = tmp_path / "answers.json"
+    answers.write_text(json.dumps({"decision_ref": "synthetic kickoff", "product": {"mode": "none"}}), encoding="utf-8")
+    subprocess.run(
+        [sys.executable, str(REPO / "scripts/stage_context_cli.py"), "kickoff", "--project", str(proj),
+         "--answers-json", str(answers)], cwd=REPO, check=True, capture_output=True)
+    doc = subprocess.run(doc_proc.args, cwd=REPO, capture_output=True, text=True)
+    assert any("set-canvas --project" in cmd for cmd in json.loads(doc.stdout)["actionable_fixes"])
+
+    set_proc = subprocess.run(set_cmd, cwd=REPO, capture_output=True, text=True, check=True)
     set_out = json.loads(set_proc.stdout)
     assert set_out["canvas"]["target_project_id"] == "workspace-abc"
     assert [set_out["canvas"][k] for k in ("platform", "model", "aspect_ratio", "resolution")] == [
@@ -194,3 +239,48 @@ def test_set_canvas_preserves_registered_specs_and_applies_explicit_flags(tmp_pa
               "--target-project-id", "newProject123"])
     cli.main(["set-canvas", "--project", str(tmp_path), "--target-url", url])
     assert read_json(path)["kickoff"]["canvas"]["target_project_id"] == "newProject123"
+
+
+def test_doctor_and_recover_tx_handle_interrupted_and_corrupt_journals(tmp_path, capsys):
+    import shlex
+
+    from scripts import stage_context_cli as cli
+    from scripts.core.errors import StageContextError
+    from scripts.core.io import TRANSACTION_ROOT, read_json
+    from scripts.core.revision_control import _commit_json_transaction_unlocked
+    from scripts.init_desktop_project import initialize
+
+    project = initialize(tmp_path / "fixture's recoverable project")
+    source = project / "02_编导/candidate.json"
+    source.write_text('{"candidate":true}', encoding="utf-8")
+    root = project / TRANSACTION_ROOT
+    (root / "00-empty").mkdir(parents=True)
+    targets = {project / "a.json": {"updated": True}, project / "b.json": {"updated": True}}
+    with pytest.raises(RuntimeError, match="fault injection"):
+        _commit_json_transaction_unlocked(project, targets, reason="fixture", transaction_id="01-pending", fail_after=1)
+
+    cli.main(["doctor", "--project", str(project)])
+    report = json.loads(capsys.readouterr().out)
+    fix = next(command for command in report["actionable_fixes"] if "recover-tx" in command)
+    assert shlex.split(fix)[2:] == ["recover-tx", "--project", str(project)]
+    assert not (root / "00-empty/result.json").exists() and not (project / "b.json").exists()
+
+    result = root / "01-pending/result.json"
+    result.write_text("{", encoding="utf-8")
+    cli.main(["doctor", "--project", str(project)])
+    report = json.loads(capsys.readouterr().out)
+    assert "02_编导/candidate.json" in report["unindexed_candidate_files"]
+    assert str(result) in report["transactions"][1]["anomalies"][0]
+    assert fix in report["actionable_fixes"]
+    with pytest.raises(StageContextError) as exc:
+        cli.main(shlex.split(fix)[2:])
+    assert str(result) in str(exc.value) and not (project / "b.json").exists()
+
+    result.unlink()
+    assert cli.main(shlex.split(fix)[2:]) == 0
+    recovery = json.loads(capsys.readouterr().out)
+    assert recovery["transactions"] == [{"transaction_id": "01-pending", "state": "committed"}]
+    assert read_json(root / "00-empty/result.json")["state"] == "aborted"
+    assert read_json(project / "b.json") == targets[project / "b.json"]
+    assert cli.main(shlex.split(fix)[2:]) == 0
+    assert json.loads(capsys.readouterr().out)["transactions"] == []

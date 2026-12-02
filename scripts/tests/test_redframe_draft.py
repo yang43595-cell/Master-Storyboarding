@@ -108,7 +108,7 @@ def test_text_only_upload_plan_checks_explicit_empty_media(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('case', [
-    'direct', 'wrong-bytes', 'linked', 'stale-face', 'stale-authority',
+    'direct', 'wrong-bytes', 'linked', 'stale-face', 'stale-authority', 'linked-ordinary', 'linked-wrong-image',
     'three-drafts', 'late-wrong-bytes', 'interrupted-write', 'interrupted-after-click',
     'interrupted-after-id', 'independent-batches',
 ])
@@ -118,7 +118,7 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
         third = deepcopy(plan['drafts'][1])
         third.update(node_id='three', continuity={'event_id': 'separate-event'})
         plan['drafts'].append(third)
-    linked = case in {'linked', 'stale-face'}
+    linked = case in {'linked', 'stale-face', 'linked-ordinary', 'linked-wrong-image'}
     for draft in plan['drafts']:
         draft.update(edges=[], source_nodes=[], realistic_face_slots=[], native_entity_type='reference')
         draft['prompt'] += ' @图片1'
@@ -126,7 +126,8 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
             'mode': 'direct', 'purpose': 'synthetic boundary', 'prompt_reference': True}
     first = plan['drafts'][0]
     if linked:
-        first['realistic_face_slots'] = [1]
+        if case not in {'linked-ordinary', 'linked-wrong-image'}:
+            first['realistic_face_slots'] = [1]
         first['reference_checks'][0]['canvas_binding'].update(mode='edge', source_port='image', target_port='in')
     bind_redframe_production_sources(tmp_path, plan, observed)
     for draft in plan['drafts']:
@@ -166,6 +167,11 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
             calls.append('download')
             return {node['id']: slots[node['id']] for node in actual}
 
+        def digest_image_outputs(self, actual):
+            assert actual == [source_node]
+            return [dict(node_id='frame-node', path=source_url, status=200,
+                         sha256='0' * 64 if case == 'linked-wrong-image' else checksum)]
+
     @contextmanager
     def open_once(factory, target, project_id):
         calls.append('open')
@@ -186,15 +192,23 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
         if halt == 'interrupted-write':
             raise RuntimeError('synthetic write interruption')
         path = f'assets/{ident}/frame.png'
-        face_slot = bool(draft['realistic_face_slots'])
-        handle = quote(json.dumps(['frame-node', 'frame-media'] if face_slot else [ident, 'slot']))
+        edge_slot = draft['reference_checks'][0]['canvas_binding']['mode'] == 'edge'
+        handle = quote(json.dumps(['frame-node', 'frame-media'] if edge_slot else [ident, 'slot']))
         chip = f'<span class="imageReference" data-reference-id="{handle}" data-value="{{{{ref 1}}}}"></span>'
         ref = {'source': ident, 'sourceHandle': 'slot', 'dataType': 'IMAGE', 'value': {'url': path}}
+        prompt = draft['prompt'].replace('@图片1', '{{ref 1}}')
+        rich = []
+        for line in prompt.split('\n'):
+            before, mark, after = line.partition('{{ref 1}}')
+            tokens = [{'type': 'Write', 'text': before}]
+            if mark:
+                tokens.extend([{'type': 'Custom', 'html': chip}, {'type': 'Write', 'text': after}])
+            rich.append(tokens)
         node = {'id': ident, 'type': 'remote-videoGenerationNode', 'data': {
             'outputs': {}, 'videoMode': 'fixture-reference', 'model': '["fixture","fixture"]',
-            'mode': '"fixture-reference"', 'localReferences': {'in': [] if face_slot else [ref]},
-            'promptModel': [[{'type': 'Custom', 'html': chip}]],
-            'prompt': draft['prompt'].replace('@图片1', '{{ref 1}}'),
+            'mode': '"fixture-reference"', 'localReferences': {'in': [] if edge_slot else [ref]},
+            'promptModel': rich,
+            'prompt': prompt,
             'ratio': '9:16', 'resolution': '480P', 'duration': draft['parameters']['duration'],
         }}
         nodes.append(node)
@@ -202,7 +216,7 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
         if ((case == 'wrong-bytes' and ident == 'created-two')
                 or (case == 'late-wrong-bytes' and ident == 'created-three')):
             checksum = '0' * 64
-        if face_slot:
+        if edge_slot:
             edges.append(dict(source='frame-node', sourceHandle='image', target=ident, targetHandle='in'))
             slots[ident] = []
         else:
@@ -319,6 +333,7 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
     node_ids = ['created-' + draft['source_segment_id'] for draft in plan['drafts']]
     errors = {'wrong-bytes': 'two 实际输入槽身份或文件顺序',
               'late-wrong-bytes': 'three 实际输入槽身份或文件顺序',
+              'linked-wrong-image': '实际端口输出原件不符',
               'stale-face': '源卡认证与刷新的持久画布不符'}
     if case in errors:
         with pytest.raises(ValueError, match=errors[case]):
@@ -327,7 +342,7 @@ def test_new_draft_batch_uses_one_refresh_and_one_ordered_download(tmp_path, mon
         result = redframe_draft.run_new_draft_batch(tmp_path, plan, write, **kwargs)
         assert result['preflight']['ok']
         assert result['formal_readback']['ok']
-        if linked:
+        if case == 'linked':
             assert result['formal_readback']['face_certification_checks'] == {'created-one': {'1': 'passed'}}
         assert result['frozen']['drafts'][1]['continuity']['previous_node_id'] == 'created-one'
         if len(node_ids) == 3:
@@ -416,6 +431,64 @@ def test_legacy_readback_with_two_possible_nodes_stays_unknown(tmp_path):
     status = read_draft_delivery(tmp_path, frozen, bindings['one']['source'], bindings)
     assert status['one']['status'] == 'unknown' and 'node_id' not in status['one']
     assert (status['two']['status'], status['two']['node_id']) == ('complete', 'two')
+
+
+@pytest.mark.parametrize('landed', [False, True])
+def test_resolve_creation_recovers_original_creative_attempt(tmp_path, monkeypatch, capsys, landed):
+    from scripts.core import redframe_creative as creative
+    from scripts.core.io import sha256_json
+
+    canvas = dict(target_url='https://example.test/canvas', target_project_id='project', canvas_file='variant.json',
+                  model='Seedance 2.5', aspect_ratio='9:16', resolution='480p')
+    entry = dict(artifact_id='VIDEO-R01', logical_id='video.prompt', revision='R01',
+                 checksum='f' * 64, path_or_url='source.json')
+    group = dict(id='S', node_name='Segment', prompt='She turns.', reference_keys=[], materials=[],
+                 parameters=creative._creative_parameters(dict(segment_id='S', duration_seconds=6), {}, canvas))
+    packet = dict(revision='R01', prompt_sha256=entry['checksum'], groups=[group])
+    monkeypatch.setattr(creative, 'creative_packet', lambda _: (packet, canvas, entry))
+    monkeypatch.setattr(draft_delivery, 'load_manifest', lambda _: {'artifacts': [entry]})
+    key = creative._creative_state_key(packet)
+    receipt_path = tmp_path / draft_delivery.DELIVERY_RECEIPT
+    original = dict(field='nodes', key='S', name='Segment', before_ids=['earlier-node'])
+    write_json(receipt_path, {**canvas, key: {'nodes': {}, 'creating': original, 'artifact_id': entry['artifact_id'],
+                                            'revision': entry['revision'], 'prompt_sha256': entry['checksum']}})
+    assert read_draft_delivery(tmp_path, canvas, entry, ['S'])['S']['status'] == 'unknown'
+    plan = creative.creative_creation_plan(packet, canvas, entry)
+    plan_path = tmp_path / 'plan.json'
+    write_json(plan_path, plan)
+
+    graph = {'nodes': [{'id': 'earlier-node', 'type': 'remote-imageNode', 'data': {}}]}
+    if landed:
+        graph['nodes'].append({'id': 'actual-node', 'type': 'remote-videoGenerationNode', 'data': {'outputs': {}}})
+    browser = object()
+    refreshed = []
+    monkeypatch.setitem(sys.modules, 'headless_edge', SimpleNamespace(task_browser=browser))
+    monkeypatch.setattr(creative, '_reload', lambda _: refreshed.append(True))
+    monkeypatch.setattr(creative, 'RedframeVideoDraftUI', lambda *args, **kwargs: object())
+
+    @contextmanager
+    def open_original(factory, target, project_id, *, canvas_file):
+        assert factory is browser
+        assert (target, project_id, canvas_file) == (canvas['target_url'], canvas['target_project_id'], 'variant.json')
+        yield SimpleNamespace(page=None, read_canvas=lambda: graph)
+
+    monkeypatch.setattr(creative, 'open_workspace', open_original)
+    base = ['--project', str(tmp_path), '--segment-id', 'S']
+    if landed:
+        assert redframe_draft.resolve_creation_cli([*base, '--confirm-absent']) == 2
+        assert '不能按缺失' in capsys.readouterr().out
+        recovery = read_draft_delivery(tmp_path, canvas, entry, ['S'])['S']
+        assert recovery['status'] == 'unknown'
+        assert read_json(tmp_path / recovery['plan_path']) == plan
+        assert redframe_draft.resolve_creation_cli([*base, '--plan', str(plan_path), '--node-id', 'actual-node']) == 0
+        assert read_draft_delivery(tmp_path, canvas, entry, ['S'])['S']['node_id'] == 'actual-node'
+        assert read_json(receipt_path)[key]['creating']['observed_id'] == 'actual-node'
+        assert read_json(receipt_path)['draft_receipts'][sha256_json(plan_bindings(tmp_path, plan)['S'])]['phase'] == 'node_observed'
+    else:
+        assert redframe_draft.resolve_creation_cli([*base, '--confirm-absent']) == 0
+        assert read_draft_delivery(tmp_path, canvas, entry, ['S']) == {}
+        assert 'creating' not in read_json(receipt_path)[key]
+    assert refreshed == ([True, True] if landed else [True])
 
 
 def test_native_creation_records_id_before_first_draft_edit():

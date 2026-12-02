@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-import re
 import struct
 from contextlib import ExitStack
 from copy import deepcopy
@@ -10,20 +9,25 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import artifact_is_adopted, digest, load_manifest, project_path
-from .draft_delivery import DELIVERY_RECEIPT, _binding, draft_delivery_lock, load_draft_receipt
+from .asset_refs import resolve_final_images
+from .canvas_readback import compare_creative_readback
+from .draft_delivery import (DELIVERY_RECEIPT, clear_unobserved_draft, draft_delivery_lock, draft_record,
+                             load_draft_receipt, plan_bindings, publish_draft_readback, read_draft_delivery,
+                             store_creation_plan, update_draft_record)
 from .io import read_json, sha256_json, write_json
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .project_kickoff import load_kickoff, require_canvas_title, canvas_file_kwargs, resolve_canvas_file
+from .prompt_body import reference_aliases as _aliases
 from .quality_rules import is_featureless_layout_material
 from .project_state import load_project_state
-from .redframe_image_ui import _valid_face_certificate
+from .redframe_image_ui import _ident
 from .redframe_draft_ui import (
     _SEEDANCE_MODEL,
     _SEEDANCE_REFERENCE_MODES,
     RedframeVideoDraftUI,
-    _check_layout,
     _collect,
+    _draft_data,
     _fit,
     _insert_references,
     _label,
@@ -43,12 +47,7 @@ from .redframe_draft_ui import (
     open_workspace,
     verify_and_capture_layout,
 )
-from .redframe_workspace import _image_output_path, _video_output_path
-
-
-def _aliases(names):
-    ordered = sorted(names, key=len, reverse=True)
-    return re.compile(r'@(?:' + '|'.join(re.escape(n) for n in ordered) + r')(?![A-Za-z0-9_])')
+from .redframe_workspace import _image_output_path, _video_output_path, validated_canvas_file
 
 
 def _material_key(material: dict[str, Any]) -> str:
@@ -131,6 +130,29 @@ def _resolve_file(project: Path, raw_path: str) -> Path:
     return p.resolve() if p.is_absolute() else (project / p).resolve()
 
 
+def _creative_parameters(seg, selected, canvas):
+    authored = seg.get("parameters") or {}
+    expected = {"model": canvas["model"], "reference_mode": "reference",
+                "aspect_ratio": canvas["aspect_ratio"], "resolution": canvas["resolution"].lower(),
+                "duration": seg["duration_seconds"]}
+    planned = {
+        "model": authored.get("model", selected.get("id", expected["model"])),
+        "reference_mode": authored.get("reference_mode", selected.get("reference_mode", expected["reference_mode"])),
+        "aspect_ratio": authored.get("aspect_ratio", expected["aspect_ratio"]),
+        "resolution": authored.get("resolution", expected["resolution"]).lower(),
+        "duration": authored.get("duration_seconds", expected["duration"]),
+    }
+    if (planned != expected
+            or any(key in authored and authored[key] != planned[canonical] for key, canonical in
+                   (("mode", "reference_mode"), ("ratio", "aspect_ratio"), ("aspect", "aspect_ratio"),
+                    ("duration", "duration")))
+            or planned["model"] != selected.get("id", planned["model"])
+            or planned["reference_mode"] != selected.get("reference_mode", planned["reference_mode"])
+            or selected.get("platform", "redframe") != "redframe"):
+        raise ValueError(f"{seg['segment_id']} 已采用参数与红帧画布不一致")
+    return planned
+
+
 def creative_packet(project: Path, *, require_title: bool = True) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     project = project.resolve()
     kickoff = load_kickoff(project)
@@ -158,8 +180,14 @@ def creative_packet(project: Path, *, require_title: bool = True) -> tuple[dict[
     payload = read_json(prompt_path)
     if payload.get("generation_authorized") is True:
         raise ValueError("默认草稿写入禁止开启 generation_authorized")
+    segments = payload.get("generation_segments", [])
+    fixed_assets = {
+        _material_key(m) for seg in segments for m in seg.get("materials", [])
+        if m.get("asset_id") and m.get("output_id") and not m.get("artifact_id") and not m.get("product_reference_id")
+    }
+    certified_assets = resolve_final_images(project, sorted(fixed_assets)) if fixed_assets else {}
     groups: list[dict[str, Any]] = []
-    for seg in payload.get("generation_segments", []):
+    for seg in segments:
         seg_id = str(seg["segment_id"])
         raw_mats = list(seg.get("materials") or [])
         norm_mats: list[dict[str, Any]] = []
@@ -173,20 +201,31 @@ def creative_packet(project: Path, *, require_title: bool = True) -> tuple[dict[
             fpath = _resolve_file(project, str(m["path"]))
             if not fpath.is_file() or digest(fpath) != m["sha256"]:
                 raise ValueError(f"{seg_id} 素材文件缺失或字节不符：{m['path']}")
+            fixed_output = certified_assets.get(key, {})
+            if fixed_output and fixed_output["sha256"] != m["sha256"]:
+                raise ValueError(f"{seg_id} 正式资产图字节已变化：{key}")
+            fixed_face = fixed_output.get("requires_face_certification", bool(
+                fixed_output and key.startswith("AST-CH-") and "无头" not in fpath.name
+            ))
             norm_mats.append({
                 **m,
                 "orig_reference": orig_ref,
                 "reference": "@" + key,
                 "abs_path": str(fpath),
+                "requires_face_certification": not is_featureless_layout_material(fixed_output or m) and bool(
+                    m.get("requires_face_certification") or fixed_face
+                    or (m.get("product_reference_id") and "上脸膜态" in fpath.parts)
+                ),
             })
         prompt_text = str(seg["prompt"])
         if ref_map:
-            pat = re.compile("|".join(re.escape(k) for k in sorted(ref_map, key=len, reverse=True)))
+            pat = _aliases([ref[1:] for ref in ref_map])
             prompt_text = pat.sub(lambda match: ref_map[match[0]], prompt_text)
         groups.append({
             "id": seg_id,
             "node_name": f"{entry['revision']}｜{seg_id}｜{seg.get('title', seg_id)}",
             "generate_duration_seconds": int(seg["duration_seconds"]),
+            "parameters": _creative_parameters(seg, payload.get("selected_video_model") or {}, canvas),
             "materials": norm_mats,
             "reference_keys": ref_keys,
             "prompt": prompt_text,
@@ -201,6 +240,119 @@ def creative_packet(project: Path, *, require_title: bool = True) -> tuple[dict[
         "groups": groups,
     }
     return packet, canvas, entry
+
+
+def _creative_state_key(packet):
+    return f"creative_{packet['revision']}_{packet['prompt_sha256'][:8]}"
+
+
+def creative_creation_plan(packet, canvas, entry):
+    drafts = []
+    for group in packet["groups"]:
+        materials = group["materials"]
+        labels = redframe_reference_labels(map(_media_kind, materials))
+        names = dict(zip(group["reference_keys"], labels, strict=True))
+        mentions = [m[0][1:] for m in _aliases(names).finditer(group["prompt"])]
+        if set(mentions) != names.keys():
+            raise ValueError(f"{group['id']} 提示词未引用全部素材")
+        drafts.append({
+            "source_segment_id": group["id"],
+            "label": group["node_name"],
+            "prompt": _aliases(names).sub(lambda m: names[m[0][1:]], group["prompt"]),
+            "parameters": group["parameters"],
+            "references": [
+                {"key": key, "kind": _media_kind(material), "sha256": material["sha256"],
+                 "requires_face_certification": _media_kind(material) == "image" and material["requires_face_certification"]}
+                for key, material in zip(group["reference_keys"], materials, strict=True)
+            ],
+            "mentions": mentions,
+        })
+    if len({d["source_segment_id"] for d in drafts}) != len(drafts):
+        raise ValueError("已采用视频提示词含重复段号")
+    return {
+        "mode": "creative_linked_v3",
+        "target_url": canvas["target_url"],
+        "target_project_id": canvas["target_project_id"],
+        "canvas_file": resolve_canvas_file(canvas),
+        "revision": entry["revision"],
+        "source_artifacts": [{
+            "artifact_id": entry["artifact_id"], "logical_id": "video.prompt", "revision": entry["revision"],
+            "path_or_url": entry["path_or_url"], "sha256": entry["checksum"], "checksum": entry["checksum"],
+        }],
+        "drafts": drafts,
+    }
+
+
+def _creative_target_matches(receipt, canvas):
+    fields = ("target_url", "target_project_id")
+    return (all(receipt.get(field, canvas[field]) == canvas[field] for field in fields)
+            and (not any(field in receipt for field in (*fields, "canvas_file"))
+                 or validated_canvas_file(receipt.get("canvas_file")) == resolve_canvas_file(canvas)))
+
+
+def _record_creative_attempt(project, receipt, plan, binding, marker):
+    prior = draft_record(receipt, binding)
+    plan_sha = sha256_json(plan)
+    if prior and (prior.get("plan_sha256") != plan_sha
+                  or prior.get("node_id") not in (None, marker.get("observed_id"))):
+        raise ValueError(f"{binding['segment_id']} 创建记录与原写入目标不符")
+    if not prior:
+        update_draft_record(project, receipt, binding, phase="creation_unknown",
+                            plan_sha256=plan_sha, plan_path=store_creation_plan(project, plan, plan_sha),
+                            previous_node_ids=marker["before_ids"])
+    elif prior["phase"] == "creation_unknown" and prior["previous_node_ids"] != marker["before_ids"]:
+        raise ValueError(f"{binding['segment_id']} 创建前节点范围与原记录不符")
+    if (node_id := marker.get("observed_id")) and (not prior or prior["phase"] == "creation_unknown"):
+        update_draft_record(project, receipt, binding, phase="node_observed", node_id=node_id)
+
+
+def resolve_creative_creation(project, plan, segment_id, *, host_browser, node_id, confirm_absent):
+    """Confirm absence or bind the single newly persisted draft to the original attempt."""
+    if (node_id is not None) == confirm_absent:
+        raise ValueError("须明确选择核对原节点 ID 或确证未创建")
+    project = Path(project).resolve()
+    if node_id is not None:
+        _ident(node_id)
+    with draft_delivery_lock(project):
+        packet, canvas, entry = creative_packet(project)
+        current = creative_creation_plan(packet, canvas, entry)
+        if plan is not None and current != plan:
+            raise ValueError("原创草稿须使用已采用版本的原写入计划")
+        receipt = load_draft_receipt(project)
+        state = receipt.get(_creative_state_key(packet), {})
+        marker = state.get("creating", {})
+        if (not _creative_target_matches(receipt, canvas)
+                or (marker.get("field"), marker.get("key")) != ("nodes", segment_id)
+                or marker.get("observed_id")):
+            raise ValueError(f"{segment_id} 缺原画布待核对的原创草稿创建记录")
+        binding = plan_bindings(project, current)[segment_id]
+        _record_creative_attempt(project, receipt, current, binding, marker)
+        record = draft_record(receipt, binding)
+        ids = record.get("previous_node_ids")
+        if not isinstance(ids, list) or len(ids) != len(set(ids)):
+            raise ValueError(f"{segment_id} 缺准确创建前节点范围")
+        before = {_ident(ident) for ident in ids}
+        with open_workspace(host_browser, current["target_url"], current["target_project_id"],
+                            **canvas_file_kwargs(current["canvas_file"])) as workspace:
+            ui = RedframeVideoDraftUI(workspace.page, current["target_project_id"], current["target_url"],
+                                      workspace=workspace)
+            _reload(ui)
+            live = _nodes(workspace.read_canvas())
+        if before - live.keys():
+            raise ValueError(f"{segment_id} 创建前节点已变化，保留未知并核对原画布")
+        new_drafts = {ident for ident in live.keys() - before if live[ident]["type"] == "remote-videoGenerationNode"}
+        if node_id is None:
+            if new_drafts:
+                raise ValueError(f"{segment_id} 仍有新增视频节点，不能按缺失释放")
+            state.pop("creating")
+            clear_unobserved_draft(project, receipt, binding)
+            return {"ok": True, "segment_id": segment_id, "status": "confirmed_absent"}
+        if new_drafts != {node_id}:
+            raise ValueError(f"{segment_id} 实采新节点不唯一或不对应指定 ID，保留未知")
+        _draft_data(live[node_id], node_id)
+        marker["observed_id"] = node_id
+        update_draft_record(project, receipt, binding, phase="node_observed", node_id=node_id)
+        return {"ok": True, "segment_id": segment_id, "status": "resume", "node_id": node_id}
 
 
 def _serialize_creative(group: dict[str, Any], identities: list[tuple[str, str]], tokens: dict[tuple[str, str], tuple[str, dict[str, Any]]]) -> tuple[str, list[list[dict[str, Any]]]]:
@@ -255,6 +407,85 @@ def _configure_creative(ui, group: dict[str, Any], ident: str, image_ids: dict[s
         lambda g: len(_native_tokens(_video_data(_nodes(g)[ident]))) == len(labels) or None,
         "保存原生引用", timeout=35,
     )
+
+
+def _creative_edges(graph, node_id, ordered, references):
+    incoming = [edge for edge in graph["edges"] if edge["target"] == node_id]
+    edges = []
+    for slot, (media, ref) in enumerate(zip(ordered, references, strict=True), 1):
+        if ref["kind"] != "image":
+            continue
+        edge, = [edge for edge in incoming if edge["source"] == media["node_id"]
+                 and edge["sourceHandle"] == "image" and edge["targetHandle"] == "in"]
+        edges.append({"source_node_id": edge["source"], "source_port": edge["sourceHandle"],
+                      "target_node_id": edge["target"], "target_port": edge["targetHandle"], "slot": slot})
+    if len(incoming) != len(edges):
+        raise ValueError(f"{node_id} 含写前计划以外的原生连线")
+    return edges
+
+
+def _freeze_creative_row(intent, graph, node_id, identities, slots):
+    nodes = _nodes(graph)
+    slots_by_handle = {slot["media_id"]: slot for slot in slots}
+    ordered, by_key, face_slots, edges = [], {}, [], []
+    for number, (ref, (source_id, media_id)) in enumerate(zip(intent["references"], identities, strict=True), 1):
+        if ref["kind"] == "image":
+            path = _image_output_path(nodes[source_id])
+            if media_id != "image" or not path:
+                raise ValueError(f"{node_id} 的图片引用未对应实际 image 端口输出")
+            edges.append({"source_node_id": source_id, "source_port": "image",
+                          "target_node_id": node_id, "target_port": "in", "slot": number})
+        else:
+            path = slots_by_handle[media_id]["path"]
+        row = {"node_id": source_id, "media_id": media_id, "sha256": ref["sha256"], "path": path}
+        ordered.append(row)
+        by_key[ref["key"]] = row
+        if ref["requires_face_certification"]:
+            face_slots.append(number)
+    return {
+        **{key: intent[key] for key in ("source_segment_id", "label", "prompt", "parameters")},
+        "node_id": node_id,
+        "ordered_media": ordered,
+        "edges": edges,
+        "native_mentions": [
+            {"node_id": by_key[key]["node_id"], "media_id": by_key[key]["media_id"],
+             "entity_type": "reference", "native_noneditable_entity": True}
+            for key in intent["mentions"]
+        ],
+        "realistic_face_slots": face_slots,
+    }
+
+
+def _observed_creative_row(intent, expected, graph, slots, image_outputs, state, group, models):
+    node_id = expected["node_id"]
+    nodes = _nodes(graph)
+    data, identities, _, _ = _collect(group, node_id, graph, state["assets"], slots)
+    slots_by_handle = {slot["media_id"]: slot for slot in slots}
+    ordered, face_certifications = [], {}
+    for slot, (ref, (source_id, media_id)) in enumerate(zip(intent["references"], identities, strict=True), 1):
+        if ref["kind"] == "image":
+            output = image_outputs[source_id]
+            if (media_id != "image" or output["status"] != 200
+                    or output["path"] != _image_output_path(nodes[source_id])):
+                raise ValueError(f"{node_id} 未读到准确图片端口原件：{source_id}")
+            if ref["requires_face_certification"]:
+                face_certifications[str(slot)] = {
+                    "node_id": source_id, "source_url": output["path"],
+                    "faceCertification": nodes[source_id]["data"].get("faceCertification"),
+                }
+        else:
+            output = slots_by_handle[media_id]
+        ordered.append({"node_id": source_id, "media_id": media_id,
+                        "sha256": output["sha256"], "path": output["path"]})
+    prompt, parameters, mentions = _native_content(
+        node_id, data, ordered, [ref["kind"] for ref in intent["references"]], models, linked=True)
+    return {
+        "source_segment_id": group["id"], "node_id": node_id, "label": data.get("label"),
+        "prompt": prompt, "parameters": parameters, "ordered_media": ordered, "native_mentions": mentions,
+        "edges": _creative_edges(graph, node_id, ordered, intent["references"]),
+        "face_certifications": face_certifications,
+        "position": nodes[node_id]["position"],
+    }
 
 
 def _image_card_sizes(images: dict[str, dict[str, Any]], asset_id_map: dict[str, str]) -> dict[str, tuple[float, float]]:
@@ -586,21 +817,39 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             "prompt_sha256": packet["prompt_sha256"],
         }
         receipt = load_draft_receipt(project)
-        receipt.update(target_url=url, target_project_id=project_id)
-        state_key = f"creative_{packet['revision']}_{packet['prompt_sha256'][:8]}"
+        if not _creative_target_matches(receipt, canvas):
+            raise ValueError("画布回执指向其他目标")
+        plan = creative_creation_plan(packet, canvas, entry)
+        bindings = plan_bindings(project, plan)
+        receipt.update(target_url=url, target_project_id=project_id, canvas_file=plan["canvas_file"])
+        state_key = _creative_state_key(packet)
         state = receipt.setdefault(state_key, {**source, "nodes": {}, "assets": {}, "action_videos": {}})
         state.setdefault("action_videos", {})
 
         def save():
-            write_json(project / DELIVERY_RECEIPT, receipt)
+            marker = state.get("creating", {})
+            if marker.get("field") == "nodes":
+                _record_creative_attempt(project, receipt, plan, bindings[marker["key"]], marker)
+            else:
+                write_json(project / DELIVERY_RECEIPT, receipt)
+
+        if state.get("creating", {}).get("field") == "nodes":
+            save()
+        existing = read_draft_delivery(project, plan, entry, bindings)
+        for segment_id, record in existing.items():
+            if record["status"] == "unknown":
+                raise ValueError(f"{segment_id} 创建结果未知，先运行 resolve-creation 核原画布")
+            marker = state.get("creating", {})
+            if (marker.get("field"), marker.get("key")) != ("nodes", segment_id):
+                original = state["nodes"].setdefault(segment_id, record["node_id"])
+                if original != record["node_id"]:
+                    raise ValueError(f"{segment_id} 已绑定原草稿节点 {record['node_id']}")
 
         materials = {m["reference"][1:]: m for g in groups for m in g["materials"]}
         images = {k: m for k, m in materials.items() if _media_kind(m) == "image"}
         action_videos = {k: m for k, m in materials.items() if _media_kind(m) == "video"}
-        required_faces = {
-            k for k, m in images.items()
-            if m.get("requires_face_certification") and not is_featureless_layout_material(m)
-        }
+        required_faces = {ref["key"] for draft in plan["drafts"] for ref in draft["references"]
+                          if ref["requires_face_certification"]}
 
         workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
         page = workspace.page
@@ -764,9 +1013,15 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         created_node_labels: dict[str, str] = {}
         for group in groups:
             was_known = group["id"] in state["nodes"]
+
+            def save_baseline(before_ids):
+                state["creating"]["before_ids"] = before_ids
+                update_draft_record(project, receipt, bindings[group["id"]], previous_node_ids=before_ids)
+
             ident = _reuse_or_create(
                 ui, state, "nodes", group["id"], group["node_name"],
-                lambda x, y: ui._new_node(x, y, menu_name="视频", generation_kind="remote-videoGenerationNode"),
+                lambda x, y: ui._new_node(x, y, menu_name="视频", generation_kind="remote-videoGenerationNode",
+                                          save_baseline=save_baseline),
                 save, reload_after_rename=False,
             )
             if not was_known:
@@ -803,12 +1058,16 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         staged = deepcopy(graph)
         obs_nodes = _nodes(graph)
         next_nodes = _nodes(staged)
-        slots = _digest_slots_batched(workspace, [obs_nodes[i] for i in state["nodes"].values()])
-        for group in groups:
+        slots = _digest_slots_batched(workspace, [obs_nodes[i] for i in draft_id_list])
+        expected_rows = []
+        for group, intent in zip(groups, plan["drafts"], strict=True):
             ident = state["nodes"][group["id"]]
             _, identities, tokens, _ = _collect(group, ident, graph, state["assets"], slots[ident])
+            expected_rows.append(_freeze_creative_row(intent, graph, ident, identities, slots[ident]))
             prompt, rich = _serialize_creative(group, identities, tokens)
             next_nodes[ident]["data"].update(label=group["node_name"], prompt=prompt, promptModel=rich)
+        frozen = {**plan, "drafts": expected_rows}
+        frozen_sha = sha256_json(frozen)
         if graph != staged:
             workspace.write_canvas(graph, staged)
         _reload(ui)
@@ -829,70 +1088,35 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
 
         graph = workspace.read_canvas()
         obs_nodes = _nodes(graph)
-        slots = _digest_slots_batched(workspace, [obs_nodes[i] for i in state["nodes"].values()])
-        if images:
-            checked = _read_images_batched(ui, [obs_nodes[state["assets"][k]] for k in images])
-            if any(checked.get(state["assets"][k]) != m["sha256"] for k, m in images.items()):
-                raise ValueError("刷新后图片源卡字节变化")
+        slots = _digest_slots_batched(workspace, [obs_nodes[i] for i in draft_id_list])
+        source_ids = sorted({state["assets"][key] for key in images})
+        image_outputs = {}
+        for i in range(0, len(source_ids), 12):
+            image_outputs.update({output["node_id"]: output for output in workspace.digest_image_outputs(
+                [obs_nodes[ident] for ident in source_ids[i:i + 12]])})
         if action_videos:
             checked_v = _read_videos_batched(ui, [obs_nodes[state["action_videos"][k]] for k in action_videos])
             if any(checked_v.get(state["action_videos"][k]) != m["sha256"] for k, m in action_videos.items()):
                 raise ValueError("刷新后动作视频卡字节变化")
-        for key in sorted(required_faces):
-            node = obs_nodes[state["assets"][key]]
-            if not _valid_face_certificate(node["data"].get("faceCertification"), _image_output_path(node), images[key]["sha256"]):
-                raise ValueError(f"刷新后人物源卡缺本图认证：{key}")
-
         models = {"reference": ("Seedance 2.5", {"providerId": _SEEDANCE_MODEL[0], "modelId": _SEEDANCE_MODEL[1], "mode": _SEEDANCE_REFERENCE_MODES})}
-        rows = []
-        for group in groups:
-            ident = state["nodes"][group["id"]]
-            data, _, _, ordered = _collect(group, ident, graph, state["assets"], slots[ident])
-            _verify_parameters(data, group["generate_duration_seconds"], canvas, populated=True)
-            if (data["prompt"], data["promptModel"]) != (next_nodes[ident]["data"]["prompt"], next_nodes[ident]["data"]["promptModel"]):
-                raise ValueError(f"刷新后正文或引用结构发生变化：{ident}")
-            prompt, parameters, mentions = _native_content(ident, data, ordered, list(map(_media_kind, group["materials"])), models, linked=True)
-            labels = redframe_reference_labels(map(_media_kind, group["materials"]))
-            label_by_key = dict(zip(group["reference_keys"], labels, strict=True))
-            expected = _aliases(label_by_key).sub(lambda m: label_by_key[m[0][1:]], group["prompt"])
-            if prompt != expected or len(mentions) < len(ordered):
-                raise ValueError(f"刷新后的原生正文、引用或素材身份核对失败：{ident}")
-            rows.append({
-                "source_segment_id": group["id"],
-                "node_id": ident,
-                "parameters": parameters,
-                "ordered_media": ordered,
-                "native_mentions": mentions,
-                "prompt": prompt,
-                "position": obs_nodes[ident]["position"],
-            })
-        frozen = {
-            "mode": "creative_linked_v2",
-            **canvas_file_kwargs(resolve_canvas_file(canvas)),
-            "revision": entry["revision"],
-            "target_url": url,
-            "target_project_id": project_id,
-            "source_artifacts": [{
-                "artifact_id": entry["artifact_id"],
-                "logical_id": "video.prompt",
-                "revision": entry["revision"],
-                "path_or_url": entry["path_or_url"],
-                "checksum": entry["checksum"],
-                "sha256": entry["checksum"],
-            }],
-            "drafts": rows,
-        }
-        frozen_sha = sha256_json(frozen)
+        rows = [
+            _observed_creative_row(intent, expected, graph, slots[expected["node_id"]], image_outputs,
+                                   state, group, models)
+            for group, intent, expected in zip(groups, plan["drafts"], expected_rows, strict=True)
+        ]
         observed_doc = {
-            "mode": "creative_linked_v2",
+            "mode": plan["mode"],
             "phase": "after_refresh",
             "revision": entry["revision"],
             "target_url": url,
             "target_project_id": project_id,
+            "canvas_file": plan["canvas_file"],
             "frozen_sha256": frozen_sha,
             "drafts": rows,
         }
-        observed_sha = sha256_json(observed_doc)
+        formal_report = compare_creative_readback(frozen, observed_doc)
+        if not formal_report["ok"]:
+            raise ValueError(f"刷新后红帧草稿与写前计划不符：{formal_report['differences']}")
         rb_dir = DELIVERY_RECEIPT.parent / "草稿回读" / f"creative-{frozen_sha[:16]}"
         shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_dir / "screenshots")
         managed_asset_set = set(managed_assets) | set(state["assets"].values()) | set(state["action_videos"].values())
@@ -915,30 +1139,11 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             label_map=label_map,
             capture_dir=shot_dir,
         )
-        formal_report = {
-            "ok": True,
-            "mode": "creative_linked_v2",
-            "native_refresh_binding": "selected_fields_match",
-            "revision": entry["revision"],
-            "canvas_title": observed_canvas_title,
-            "draft_count": len(rows),
-            "frozen_sha256": frozen_sha,
-            "observed_sha256": observed_sha,
-            "layout_verification": layout_report,
-        }
-        for fname, doc in (("frozen", frozen), ("observed", observed_doc), ("formal_readback", formal_report)):
-            write_json(project / rb_dir / f"{fname}.json", doc)
-
-        records = receipt.setdefault("draft_receipts", {})
-        for row in rows:
-            binding = _binding(canvas, entry, row["source_segment_id"])
-            records[sha256_json(binding)] = {
-                "binding": binding,
-                "node_id": row["node_id"],
-                "phase": "readback_complete",
-                "plan_sha256": frozen_sha,
-                "readback_path": rb_dir.as_posix(),
-            }
+        if (digest(project_path(project, entry["path_or_url"])) != entry["checksum"]
+                or entry not in load_manifest(project)["artifacts"]
+                or not artifact_is_adopted(entry, load_project_state(project), project)):
+            raise ValueError("草稿写入期间，已采用视频提示词发生变化，保留原节点待核")
+        formal_report.update(canvas_title=observed_canvas_title, draft_count=len(rows), layout_verification=layout_report)
         receipt["canvas_title"] = observed_canvas_title
         state.update(
             phase="after_refresh",
@@ -948,7 +1153,8 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             readback_path=rb_dir.as_posix(),
             screenshots=layout_report["screenshots"],
         )
-        save()
+        publish_draft_readback(project, plan, {"frozen": frozen, "observed": observed_doc,
+                                              "formal_readback": formal_report}, directory=rb_dir, receipt=receipt)
         return {
             "ok": True,
             "canvas_title": observed_canvas_title,
@@ -965,14 +1171,10 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
     packet, canvas, _ = creative_packet(project, require_title=False)
     url, project_id = canvas["target_url"], canvas["target_project_id"]
     receipt = load_draft_receipt(project)
-    state_key = f"creative_{packet['revision']}_{packet['prompt_sha256'][:8]}"
+    if not _creative_target_matches(receipt, canvas):
+        raise ValueError("画布回执指向其他目标")
+    state_key = _creative_state_key(packet)
     state = receipt.get(state_key)
-    if not isinstance(state, dict) or not state.get("nodes"):
-        candidates = [
-            v for k, v in receipt.items()
-            if k.startswith(f"creative_{packet['revision']}_") and isinstance(v, dict) and v.get("nodes")
-        ]
-        state = candidates[-1] if candidates else None
     if not isinstance(state, dict) or not state.get("nodes"):
         raise ValueError(f"未找到修订 {packet['revision']} 已写入画布的草稿回执，请先运行 write-creative")
     rb_rel = state.get("readback_path") or (DELIVERY_RECEIPT.parent / "草稿回读" / f"verify-{packet['revision']}").as_posix()

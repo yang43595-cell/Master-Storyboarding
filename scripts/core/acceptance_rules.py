@@ -14,6 +14,7 @@ from .quality_evidence import validate_image_evidence
 from .revision_store import formal_adoption as _store_formal_adoption, require_production
 
 ROOT = Path(__file__).resolve().parents[2]
+VARIANT = Path("00_项目管理/variant.json")
 WORKFLOW = "review-to-canvas"
 SKILLS = {"creative-director", "storyboard-planner", "storyboard-director", "voiceover-to-video-script"}
 # Assets use a dedicated per-output review path and authorization.
@@ -46,6 +47,72 @@ def _file(project, raw):
     return path
 
 
+def _variant_record(project, read_json_fn=read_json):
+    path = Path(project) / VARIANT
+    if not path.is_file():
+        return {}
+    record = read_json_fn(path)
+    if not isinstance(record, dict) or record.get("schema_version") != "1.0":
+        raise ValueError("变体来源记录无法验证")
+    return record
+
+
+def variant_baseline_is_pending(project, entry, *, read_json_fn=read_json):
+    if entry.get("variant_pending"):
+        return True
+    pending = _variant_record(project, read_json_fn).get("pending_artifacts", {})
+    return entry.get("artifact_id") in pending
+
+
+def _variant_source_binding(project, entry, variant, *, file_digest=None):
+    source = variant.get("source_project")
+    if (not _text(source) or not Path(source).is_absolute() or Path(source) == project
+            or not _text(variant.get("source_manifest_sha256"))):
+        raise ValueError("变体缺少源项目清单依据")
+    record = next((item for item in variant.get("current_artifacts", [])
+                   if item.get("id") == entry.get("artifact_id")), None)
+    bound = {k: v for k, v in entry.items() if k != "variant_pending"}
+    bound["status"] = "current"
+    if not record or record.get("entry_sha256") != sha256_json(bound):
+        raise ValueError("变体产物与派生时的来源登记不一致")
+    _binding(project, entry, file_digest=file_digest)
+    return Path(source)
+
+
+def is_variant_revision_baseline(project, entry):
+    """Allow a pending fork baseline to be revised without making it consumable."""
+    project = Path(project).resolve()
+    if entry.get("status") != "stale" or not (entry.get("user_approved") or entry.get("agent_acceptance")):
+        return False
+    try:
+        variant = _variant_record(project)
+        pending = variant.get("pending_artifacts", {}).get(entry.get("artifact_id"))
+        if not pending or pending.get("source_adopted") is not True:
+            return False
+        _variant_source_binding(project, entry, variant)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return True
+
+
+def _inherited_authorization(project, entry, pointer, *, file_digest=None, read_json_fn=read_json):
+    if entry.get("status") != "current":
+        return None
+    variant = _variant_record(project, read_json_fn)
+    proof = variant.get("inherited_agent_authorizations", {}).get(entry.get("artifact_id"))
+    if proof is None:
+        return None
+    source = _variant_source_binding(project, entry, variant, file_digest=file_digest)
+    authorization = proof.get("authorization")
+    if not isinstance(authorization, dict) or (authorization.get("id"), sha256_json(authorization)) != (
+        pointer.get("authorization_id"), pointer.get("authorization_sha256")
+    ):
+        raise ValueError("变体自主验收的原项目授权依据不一致")
+    _validate_authorization(source, authorization, skill_for_artifact(entry), SKILLS,
+                            "变体自主验收的原项目授权无效")
+    return authorization
+
+
 def skill_for_artifact(entry):
     logical, kind = entry.get("logical_id"), entry.get("type")
     if logical == kind == "narrative.package":
@@ -71,6 +138,11 @@ def _require_authorization(project, authorization_id, skill, allowed, state, inv
     if len(matches) != 1:
         raise ValueError("流程授权不存在或不唯一")
     authorization = matches[0]
+    _validate_authorization(project, authorization, skill, allowed, invalid_scope)
+    return authorization
+
+
+def _validate_authorization(project, authorization, skill, allowed, invalid_scope):
     skills = authorization.get("skills")
     reasons = []
     if authorization.get("workflow") != WORKFLOW:
@@ -85,7 +157,6 @@ def _require_authorization(project, authorization_id, skill, allowed, state, inv
         reasons.append(f"授权阶段 {skills} 不含 {skill}")
     if reasons:
         raise ValueError(invalid_scope + "：" + "；".join(reasons))
-    return authorization
 
 
 def require_workflow_authorization(project, authorization_id, skill, *, state=None):
@@ -212,13 +283,22 @@ def _validate_report(project, entry, report, state, pointer=None, *, file_digest
     require_production(project)
     if entry.get("candidate_test") or entry.get("production_blocked") or entry.get("user_approved") is True:
         raise ValueError("agent 验收不得借测试候选、阻塞项或人工批准字段生效")
+    if variant_baseline_is_pending(project, entry, read_json_fn=read_json_fn):
+        raise ValueError("变体待返修或复核的旧版不能沿用采用")
     if (not isinstance(report, dict) or report.get("schema_version") != "1.0"
             or report.get("kind") != "agent-self-check" or report.get("scope") != "artifact"
             or report.get("verdict") != "pass" or not _text(report.get("agent_id"))
             or not _text(report.get("checked_at"))
             or any(report.get(key) not in (None, [], {}) for key in SCOPE_ID_FIELDS)):
         raise ValueError("自主验收必须有准确执行者、时间和整稿通过依据，不能用局部或未知结论")
-    authorization = require_workflow_authorization(project, report.get("authorization_id"), skill, state=state)
+    authorization = (
+        _inherited_authorization(project, entry, pointer, file_digest=file_digest, read_json_fn=read_json_fn)
+        if pointer else None
+    )
+    if authorization is None:
+        authorization = require_workflow_authorization(project, report.get("authorization_id"), skill, state=state)
+    elif report.get("authorization_id") != authorization["id"]:
+        raise ValueError("变体自主验收报告与原项目授权不一致")
     if pointer and (pointer.get("authorization_id") != authorization["id"]
                     or pointer.get("authorization_sha256") != sha256_json(authorization)):
         raise ValueError("自主验收所依据的流程授权已改变")
@@ -424,6 +504,8 @@ def artifact_is_confirmed(entry, state, root=None, *, file_digest=digest, read_j
     if entry.get("candidate_test") or state.get("candidate_test"):
         return False
     if entry.get("status") != "current" or entry.get("user_approved") is not True:
+        return False
+    if root is not None and variant_baseline_is_pending(root, entry, read_json_fn=read_json_fn):
         return False
     if entry.get("type") == "voice_reference" and str(entry.get("logical_id")).startswith("voice.character."):
         return bool(root and _confirmed_voice_snapshot(entry, state, root,

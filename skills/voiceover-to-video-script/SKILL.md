@@ -25,7 +25,7 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
    - 取本段源镜与对白：`PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py segment-source --project "<项目>" --shots S01-001,S01-002`。按 `visual_readiness` 查各镜就绪情况；查看 `available_supplements`，核对职责、状态与 `covers_all_requested_shots` 后，把同一张已采用的跨段锚定图以 `{"ref":"SUP-01"}` 挂入上下两段的 `materials`。
    - 同一房间的多人连续戏即使跨 S02→S03→S04，只要未换景、无时间省略，各段也要共用一张写实「多人全局空间站位锚定图（Master Blocking SUP-*）」。单人敷膜特写、空景和各段独立的 2×2 粗线稿板（SUP-SB*）都不足以锁住跨段站位。中间段挂齐仍在场的熟睡同事、隔断后人物等背景角色资产。
    - **正文结构与四条底线**（`put-segment` 自动校验并输出 `craft_warnings`）：① 采用**无时间戳版 Seedance 2.5 原生五段式模板**直出：`[格式与风格]` → `[素材分工]` → `[分镜正文]` → `[声音]` → `[约束]`（**不写秒级时间戳**，也不写 `[镜头1]` 等分镜编号标签；**按步骤 1 的段长和切镜节奏，正文每镜句首写明景别变化如 `中景：...` → `切手部微距特写：...` → `切后排同事近景：...`**，避免长难句、机械拆解微动作或把 6 个产品步骤硬塞单段；**禁用 `"青筋暴起/暴怒咆哮/疯狂咆哮/歇斯底里咆哮/嘶吼/龇牙咧嘴/O型嘴"` 等诱发五官扭曲的夸张词**，改用生活化克制微动作支点；**绑定粗线稿故事板时，`[素材分工]` 须写明各格是独立切镜还是同属单一机位连续不切的动作时刻，声明“仅取构图与动作顺序，不借用黑白粗线画风、分格黑框与底部文字”，且同镜多格在 `[分镜正文]` 合并为单镜连续动作句严禁拆切**）；② **单次前端 `@` 防脏铁律**：每个 `@图片k` / `@视频k` **只在 `[素材分工]` 出现唯一一次**定死核心职责（人物 1×4 拼板合并加半句“仅取五官与衣着，不借用纯白底与分格构图”），**`[分镜正文]` 纯用角色名/场景名/物件名写戏，严禁在动作句反复粘贴 `@图片k` 造成白底色温污染**；导演包 `required_visuals[].prompt_clause` 直接作为对应镜头的动作主句（以 `。` 或 `；` 独立成句，严禁先写概括句再重抄一遍必保句），单段精选核心参考素材（不乱塞常规白底小道具）；③ 出现定性焦段词（广角/标准焦段/中长焦）在同句写明画面效果/目的，**严禁写 `35mm` 等精确毫米数**；**产品与跨段实拍防穿帮**：造物者温泉酸真人上脸写“半透明乳白色胶体乳膜（湿润贴肤、保留柔和乳白刷痕）”，**禁写“泡沫薄膜/透明贴膜”**防果冻贴片感；湿巾擦除验效镜切镜首句必先锁死“起幅脸颊/手背仍覆有明显半透明乳白水润胶膜，湿巾贴合擦过之处露出透亮裸肌”且跨段锁死同一只手同一部位；每段最后 `0.8s` 写明与下段首帧对齐的回正落幅，收尾反应镜写明具体五官表情；④ `[声音]` 用 `<音效>` 明确标出动作拟音与环境声并声明无 BGM（**无对白默剧段须显式加写“严禁任何拨弦、钢琴等器乐旋律配乐”；内心独白禁写“轻声自语”，统一写“双唇轻抿不开口（闭唇无口型），画外内心独白音：‘……’”**），100% 覆盖本段原词对白及指定赠品口播。
-   - 将下面的完整 JSON 保存为 `/tmp/seg01.json`。示例对应无参考素材、人物说“早上好呀。”的一镜六秒段；按本次 `segment-source` 输出，把 `shot_ids` 填入 `source_shots`，参考 `suggested_duration_seconds` 与 `recommended_min_duration_seconds`（已计入段内每次切镜约 `0.5s` 过渡损耗；有对标时比对标对应区间略长，严禁压缩时长塞入高密台词导致烫嘴）填入充裕的 `duration_seconds`，并替换素材、动作与应发声的原句。
+   - 将下面的完整 JSON 保存到该执行者独占的段号文件，例如 `<本轮临时目录>/V01.json`。并行执行者分别使用自己的段号文件（如 `V07.json`），每回合写 1–2 段并立即落盘，单文件 ≤90 行。示例对应无参考素材、人物说“早上好呀。”的一镜六秒段；按本次 `segment-source` 输出，把 `shot_ids` 填入 `source_shots`，参考 `suggested_duration_seconds` 与 `recommended_min_duration_seconds`（已计入段内每次切镜约 `0.5s` 过渡损耗；有对标时比对标对应区间略长，严禁压缩时长塞入高密台词导致烫嘴）填入充裕的 `duration_seconds`，并替换素材、动作与应发声的原句。
      ```json
      {
        "segment_id": "SEG-01",
@@ -37,7 +37,7 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
      }
      ```
    - 写入单段（`materials` 传 `[{"ref": "AST-CH-01", "role": "character"}, {"ref": "SUP-S03-MASK-R01"}, {"ref": "PROD:ACTION-01"}]` 自动解析路径、哈希和动作键）。连续动作确需拆段时，按实际依据填写 `same_scene_split`、`continuity`、`physical_continuity` 及素材的 `physical_scope`。
-     `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py put-segment --project "<项目>" --package 06_视频/R07_视频提示词.json --input /tmp/seg01.json`
+     `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py put-segment --project "<项目>" --package 06_视频/R07_视频提示词.json --input "<本轮临时目录>/V01.json"`
 4. **校验范围、登记候选并一键自查采用**：
    - `PYTHONPATH=scripts .venv/bin/python scripts/video_prompt_package.py register --project "<项目>" --package 06_视频/R07_视频提示词.json --artifact-id VID-R07`
    - 分批制作时，在登记命令加 `--selected-shots S01-001,S02-001`，准确列出本稿全部已写镜号。登记和采用均逐镜核该范围，其他镜头可以继续准备。
@@ -52,7 +52,7 @@ description: 根据导演包或采用的复刻分段、原文对白和真实素�
 | 本轮任务 | 执行范围与读取 |
 | --- | --- |
 | 全片写稿 | 标准快速路径执行上文步骤 1–4；旧版 v1.0 手工稿排障才按[全片写稿](modules/video-method.md#全片写稿)与[自查与修改](modules/video-method.md#自查与修改)核完整来源。 |
-| 局部返修 | 标准快速路径只对受影响段重跑 `put-segment`；旧版局部门禁排障才按[局部返修](modules/video-method.md#局部返修)核源段与直接依赖。 |
+| 局部返修 | 已采用稿先用 `stage_context_cli.py open-change` 针对 `video.prompt` 开案，再用 `video_prompt_package.py init --from-package <旧包>` 指定新修订及新输出，随后在新包对受影响段执行 `put-segment`，复核直接接缝。旧版局部门禁排障才按[局部返修](modules/video-method.md#局部返修)核源段与直接依赖。 |
 | 保存／更新画布草稿 | 标准快速路径直接跑 `write-creative`；跨平台或底层回读排障才查[草稿参考与交付](references/seedance-delivery-package.md#草稿参考与交付)、[正式草稿写前检查](references/seedance-delivery-package.md#正式草稿写前检查)、[画布紧凑排版](references/seedance-delivery-package.md#画布紧凑排版)及[红帧成批写入和整节点回读](../_shared/redframe-operations.md#成批写入和整节点回读)。 |
 
 1. 1:1 深度复刻线按 `../depth-guided-recreation/modules/recreation-method.md#分段交接` 读取局部写词输入并运行 `redframe_draft.py write-recreation`。

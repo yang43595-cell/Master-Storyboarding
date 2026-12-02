@@ -2,25 +2,7 @@
 
 ## 本 Skill 产出须命中的规范（缺即停）
 
-本 Skill 按“准备 → 阅读 → 登记 → 校验 → 产出”执行。先按 [普通准备与选知](../../_shared/knowledge-access.md#普通阶段准备与选知) 整理准确输入；广告任务在准备前按[广告中的产品展示与使用](../../_shared/product-usage-contract.md#广告中的产品展示与使用)确定当前商品及条件方法；需要按本轮条件选读时，在 prepare 命令追加 `--request-json <本轮请求文件>`。已有有效准备包和阅读证据按共享规则复用。
-
-以下命令从仓库根目录执行；`<执行者ID>` 与 `<任务ID>` 由当前执行者确定，并在同一任务的三条命令中保持一致，不需要用户填写。
-
-```powershell
-python scripts/stage_context_cli.py prepare --project <项目> --skill storyboard-planner --objective "本轮目标" --actor-id <执行者ID> --task-id <任务ID>
-```
-
-首次准备或已有阅读不再适用时，实际读取本轮 `stage_startup.md`、`method_reading_packet.md` 完整正文及本文件；已有有效阅读按共享规则复用，不因再次校验而重读全文。读完后一次完成登记与产前门禁（无需打印整份 task_basis，无需预读 `references/` 下教材）：
-
-```sh
-.venv/bin/python scripts/stage_context_cli.py ensure-prepared --project <项目> --skill storyboard-planner --actor-id <执行者ID> --task-id <任务ID> --mark-read --method STORYBOARD-PLANNING-METHOD
-```
-
-如本轮准备包还选中产品专项方法（已按导演职责精简），实读后在同一命令追加 `--method <专项方法ID>`。缺少输入、确认冲突或阅读证据失效时，按具体缺口处理。
-
-- **项目根规则**：`PROJECT_RULES.md`（唯一正文）与当前知识包（stage_startup 选中的规则块）。
-- **已确认专业方法**：本 Skill profile 绑定的 `STORYBOARD-PLANNING-METHOD` 快照与按职责精简的产品方法。
-- **本地合同**：本文件的[导演包 5.0 字段写法](#导演包-50-字段写法)（场次/镜头字段、来源引用、资产缺口格式与技术精度边界）和 `../creative-director/references/dialogue-lineage-contract.md`（对白来源不可改写）。
+从当前 Skill 的 `director_package.py outline` 或 `init` 获取已采用叙事包、`must_read` 和适用方法。广告任务只读返回的 `PRODUCT_BRIEF.md`，核对当前商品和用途。缺少已采用输入或方法时，按工具定位的实际缺口处理。镜头字段写法与技术精度见[导演包 5.0 字段写法](#导演包-50-字段写法)，对白沿已确认来源。
 
 ## 从整场意图想出画面
 
@@ -36,7 +18,7 @@ python scripts/stage_context_cli.py prepare --project <项目> --skill storyboar
 
 按[现行模板](../templates/专业影视分镜输出模板.md)组织结果；旧案例、旧构稿脚本不是当前模板，不从旧输出倒推本轮拍法。
 
-1. **全片统筹。** 准备校验通过后，按[逐场创作与确认](../../../docs/rules/execution.md#逐场创作与全片复核)通读完整已确认故事，写出全片导演规则（`director_rules`，画幅规则在 `aspect_and_exhibition` 写一次）和各场作用、情绪走向、衔接。按用户硬上限、目标或暂估时长粗算各场预算，写在 `director_rules.editing_rhythm`；无依据的标未知，不算零。对既有稿换景或改编，先对照采用源版本的估时说明必要增减。
+1. **全片统筹。** 核对已采用输入后，按[逐场创作与确认](../../../docs/rules/execution.md#逐场创作与全片复核)通读完整已确认故事，写出全片导演规则（`director_rules`，画幅规则在 `aspect_and_exhibition` 写一次）和各场作用、情绪走向、衔接。按用户硬上限、目标或暂估时长粗算各场预算，写在 `director_rules.editing_rhythm`；无依据的标未知，不算零。对既有稿换景或改编，先对照采用源版本的估时说明必要增减。
 2. **按整场构思，再落镜头。** 每次处理完整的一场：先想清整场观众体验与关键变化（方法快照的“人物态度与表演承载”“旁观者反应与叙事铺垫”“拍法选择与整段表现”），在实际剪辑边界分出连续摄影，再逐镜写下决定。`audiovisual_flow` 只写整场走向、情绪与关键转折；画面、动作、对白、切点都在逐镜字段里写一次，不在场次正文复述。
 3. **逐场更新预算。** 每场写完更新已用估时与剩余预算；硬上限装不下时先在授权内调整拍法，涉及事实或目标改变再提出具体问题。后续场次沿用全片理解，不丢远处铺垫与回应。
 4. **两层自查。** 先核整场观众体验与关键变化是否有具体视听承载，表达不足回到构思而不是加镜头术语；再核可见范围、动作状态、轴线、声音与时长是否可执行。读工具生成的阅读版连读整场，指出具体遗漏或冲突，不以字段齐全代替判断。

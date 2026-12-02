@@ -65,7 +65,7 @@ _ROUTED_SKILLS = {
     "storyboard-planner": ("director",),
     "asset-image-assistant": ("assets",),
     "storyboard-director": ("visual",),
-    "voiceover-to-video-script": ("video", "canvas"),
+    "voiceover-to-video-script": ("video", "canvas", "product-canvas"),
 }
 
 

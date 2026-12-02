@@ -15,7 +15,7 @@ from .prompt_body import reference_aliases as _aliases
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .redframe_image_ui import ImageUIError, RedframeImageUI, _ident
-from .redframe_workspace import NativeTag, RedframeWorkspace, block_media_preloads, video_generation_records
+from .redframe_workspace import NativeTag, RedframeWorkspace, _canvas_id, block_media_preloads, video_generation_records
 
 _SEEDANCE_MODEL = ['volcengineArkVideo', 'doubao-seedance-2-5-260628']
 _SEEDANCE_REFERENCE_MODE = ['imageReference:30', 'videoReference:10', 'audioReference:10']
@@ -82,25 +82,36 @@ def _native_content(ident, data, media, kinds, models, *, linked=False, read_sou
     if len(slots_by_identity) != len(media):
         raise ValueError(f'{ident} 的实际参考身份重复')
     native_to_source = {}
-    prompt_indices = []
+    rich_lines = []
+    native_marks = []
     for line in data['promptModel']:
+        parts = []
         for token in line:
-            if token['type'] != 'Custom':
+            if token.get('type') == 'Write' and isinstance(token.get('text'), str):
+                parts.append(token['text'])
                 continue
+            if token.get('type') != 'Custom':
+                raise ValueError(f'{ident} 的富文本包含未知内容')
             ((node_id, media_id), value), = NativeTag(token['html']).refs
-            index = int(re.fullmatch(token_pattern, value)[1])
+            match = re.fullmatch(token_pattern, value)
+            if match is None:
+                raise ValueError(f'{ident} 的原生提示词引用编号无效')
+            index = int(match[1])
             slot = slots_by_identity.get((node_id, media_id))
             if (not 1 <= index <= len(media) or slot is None
                     or (not linked and slot != index)
                     or native_to_source.get(index, slot) != slot):
                 raise ValueError(f'{ident} 的原生提示词引用和实际槽不符')
             native_to_source[index] = slot
-            prompt_indices.append(str(index))
+            parts.append(value)
+            native_marks.append(match[1])
             mentions.append({'node_id': node_id, 'media_id': media_id, 'entity_type': 'reference',
                              'native_noneditable_entity': True})
+        rich_lines.append(''.join(parts))
     if (len(set(native_to_source.values())) != len(native_to_source)
-            or re.findall(token_pattern, data['prompt']) != prompt_indices):
-        raise ValueError(f'{ident} 的正文原生编号与实际引用实体不一致')
+            or '\n'.join(rich_lines).replace('\ufeff', '') != data['prompt'].replace('\ufeff', '')
+            or re.findall(token_pattern, data['prompt']) != native_marks):
+        raise ValueError(f'{ident} 的正文与富文本或实际引用实体不一致')
     prompt = re.sub(token_pattern, lambda m: names[native_to_source[int(m[1])]],
                     data['prompt']).replace('\ufeff', '')
     parameters = {'model': model_name, 'aspect_ratio': data['ratio'],
@@ -111,12 +122,14 @@ def _native_content(ident, data, media, kinds, models, *, linked=False, read_sou
 
 @contextmanager
 def open_workspace(host_browser, target_url, project_id, *, canvas_file=None, block_media_preload: bool = True):
+    _canvas_id(target_url)
     with host_browser(redframe=True) as context:
         page = context.new_page()
+        workspace = RedframeWorkspace(page, project_id, canvas_file=canvas_file, target_url=target_url)
         if block_media_preload:
             block_media_preloads(page)
         page.goto(target_url, wait_until='domcontentloaded', timeout=15000)
-        yield RedframeWorkspace(page, project_id, canvas_file=canvas_file)
+        yield workspace
 
 
 class RedframeVideoDraftUI(RedframeImageUI):

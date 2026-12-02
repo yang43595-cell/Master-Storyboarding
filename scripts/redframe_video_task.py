@@ -13,11 +13,11 @@ if not __package__:
 
 from scripts.core.draft_delivery import draft_delivery_lock
 from scripts.core.io import read_json, sha256_json, write_json
-from scripts.core.project_kickoff import canvas_file_kwargs, load_kickoff, resolve_canvas_file
+from scripts.core.project_kickoff import canvas_file_kwargs, canvas_target_identity, load_kickoff
 from scripts.core.redframe_draft_ui import RedframeVideoDraftUI, _draft_data, _editor_node, canvas_nodes, open_workspace
 from scripts.core.redframe_image_ui import _ident
 from scripts.core.revision_store import require_production
-from scripts.core.redframe_workspace import RedframeWorkspaceError, _retryable
+from scripts.core.redframe_workspace import DEFAULT_CANVAS_FILE, RedframeWorkspaceError, _retryable, validated_canvas_file
 
 
 def reviewed_node(graph, node_id):
@@ -60,22 +60,29 @@ def run(args, task_browser):
     if canvas.get('platform') != 'redframe':
         raise ValueError('项目尚未登记红帧画布')
     node_id = _ident(args.node_id)
-    target = dict(target_url=canvas['target_url'], target_project_id=canvas['target_project_id'], node_id=node_id)
-    relative = Path('06_视频/单节点生成') / (sha256_json(target) + '.json')
-    path = (project / relative).resolve()
-    if not path.is_relative_to(project):
+    target = {**canvas_target_identity(canvas), 'node_id': node_id}
+    directory = project / '06_视频/单节点生成'
+    path = (directory / (sha256_json(target) + '.json')).resolve()
+    legacy_target = {key: value for key, value in target.items() if key != 'canvas_file'}
+    legacy_path = (directory / (sha256_json(legacy_target) + '.json')).resolve()
+    if not all(item.is_relative_to(project) for item in (path, legacy_path)):
         raise ValueError('生成回执须在本项目内')
-    with open_workspace(task_browser, target['target_url'], target['target_project_id'], **canvas_file_kwargs(resolve_canvas_file(canvas))) as ws:
+    with open_workspace(task_browser, target['target_url'], target['target_project_id'],
+                        **canvas_file_kwargs(target['canvas_file'])) as ws:
         ui = RedframeVideoDraftUI(ws.page, target['target_project_id'], target['target_url'], workspace=ws)
         ui.assert_target()
         if args.action == 'inspect':
             return {**target, **reviewed_node(ws.read_canvas(), node_id)}
         # Keep polling outside the draft writer lock.
         with draft_delivery_lock(project):
+            if target['canvas_file'] == DEFAULT_CANVAS_FILE and not path.exists() and legacy_path.exists():
+                path = legacy_path
             if path.exists():
                 record = read_json(path)
-                if any(record.get(k) != v for k, v in target.items()):
+                if (any(record.get(k) != v for k, v in legacy_target.items())
+                        or validated_canvas_file(record.get('canvas_file')) != target['canvas_file']):
                     raise ValueError('生成回执与原节点或画布不符')
+                record = {**record, **target}
                 if args.action == 'submit' and record.get('review_sha256') != args.review_sha256:
                     raise ValueError('该节点已有其他版本的提交记录，请沿原任务查询')
             elif args.action == 'submit':

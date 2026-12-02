@@ -1,13 +1,15 @@
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 import shutil
 import subprocess
+from threading import Event
 from urllib.parse import quote
 
 import pytest
 
-from scripts.core.redframe_workspace import REDFRAME_ORIGIN, RedframeWorkspace, RedframeWorkspaceError, _WORKSPACE_REQUESTS
+from scripts.core.redframe_workspace import NativeTag, REDFRAME_ORIGIN, RedframeWorkspace, RedframeWorkspaceError, _WORKSPACE_REQUESTS
 
 
 class PageReplies:
@@ -26,6 +28,12 @@ def native_node(node_id, filenames):
          'value': {'url': f'assets/{node_id}/{filename}'}}
         for i, filename in enumerate(filenames)
     ]}}}
+
+
+@pytest.mark.parametrize('editable', ['true', '', 'plaintext-only'])
+def test_editable_native_reference_markup_is_rejected(editable):
+    with pytest.raises(ValueError, match='原生提示词引用格式'):
+        NativeTag(f'<span class="imageReference" data-reference-id="[]" data-value="x" contenteditable="{editable}"></span>')
 
 
 @pytest.mark.parametrize(('task', 'known_task_id', 'phase', 'reason'), [
@@ -326,3 +334,106 @@ def test_custom_canvas_file_used_for_both_read_and_write():
     workspace = RedframeWorkspace(page, 'project', canvas_file='画布2.json')
     workspace.write_canvas(workspace.read_canvas(), graph)
     assert [call['payload']['path'] for call in page.calls] == ['画布2.json', '画布2.json']
+
+
+@pytest.mark.parametrize('metadata', [
+    {'canvases': [{'canvasId': 'one', 'fileName': '画布1.json'},
+                  {'canvasId': 'two', 'fileName': '画布2.json'}]},
+    {'canvases': []},
+    {'activeFile': {'canvasId': 'one', 'canvasFile': '画布1.json'}},
+    {'activeFile': '画布1.json'},
+])
+def test_workspace_stops_before_put_on_canvas_id_file_mismatch(metadata):
+    graph = {'toonflowCanvas': True, 'nodes': [], 'edges': []}
+    page = PageReplies({'results': [{'status': 200, 'error': None, 'graph': graph, 'workspace': metadata}]})
+    workspace = RedframeWorkspace(page, 'project', canvas_file='画布2.json',
+                                  target_url=f'{REDFRAME_ORIGIN}/#/workspace?canvasId=one')
+    with pytest.raises(ValueError, match='子画布映射不符'):
+        workspace.write_canvas(graph, graph)
+    assert [call['operation'] for call in page.calls] == ['canvas']
+
+
+def test_bound_workspace_reads_and_saves_exact_canvas_file():
+    graph = {'toonflowCanvas': True, 'nodes': [], 'edges': []}
+    metadata = {'canvasFileMap': {'one': '画布1.json', 'two': '画布2.json'}}
+    page = PageReplies({'results': [{'status': 200, 'error': None, 'graph': graph, 'workspace': metadata}]},
+                       {'results': [{'status': 200, 'error': None, 'phase': 'write'}]})
+    workspace = RedframeWorkspace(page, 'project', canvas_file='画布2.json',
+                                  target_url=f'{REDFRAME_ORIGIN}/#/workspace?canvasId=two')
+    workspace.write_canvas(graph, graph)
+    assert page.calls[1]['payload']['expectedWorkspace'] == metadata
+    assert {call['payload']['pageCanvasId'] for call in page.calls} == {'two'}
+
+
+def test_workspace_transport_checks_mapping_again_before_put():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js needed for an isolated JavaScript fetch simulation')
+    harness = """
+const assert = require('node:assert/strict');
+const {script, origin} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const run = eval('(' + script + ')');
+const graph = {toonflowCanvas:true, nodes:[], edges:[]};
+globalThis.location = {origin, hash:'#/workspace?canvasId=two'};
+let file = '画布1.json';
+const calls = [];
+globalThis.fetch = async (url, options) => {
+  calls.push(options.method || 'GET');
+  return options.method === 'PUT' ? new Response(null, {status:200})
+    : Response.json({graph, workspace:{activeFile:file}, trace:'changes-per-request'});
+};
+const args = {origin, directory:'/app/data/workspaces/project', operation:'write', timeout:1000, budget:2000,
+  payload:{path:'画布2.json', pageCanvasId:'two', mappingFields:['activeFile'],
+    expected:graph, graph, expectedWorkspace:{workspace:{activeFile:'画布2.json'}}}};
+(async () => {
+  const changed = await run(args);
+  assert.equal(changed.results[0].error, 'canvas_changed');
+  assert.deepEqual(calls, ['GET']);
+  file = '画布2.json';
+  const saved = await run(args);
+  assert.equal(saved.results[0].error, null);
+  assert.deepEqual(calls, ['GET', 'GET', 'PUT']);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run([node, '-e', harness], input=json.dumps({'script': _WORKSPACE_REQUESTS, 'origin': REDFRAME_ORIGIN}),
+                   text=True, check=True, timeout=10)
+
+
+def test_native_canvas_write_lock_is_shared_by_workspaces(tmp_path, monkeypatch):
+    monkeypatch.setattr('scripts.core.redframe_workspace.Path.home', lambda: tmp_path)
+    graph = {'toonflowCanvas': True, 'nodes': [], 'edges': []}
+    entered, release, waiting, same_entered = Event(), Event(), Event(), Event()
+
+    class BlockedPage:
+        def evaluate(self, *_):
+            entered.set()
+            assert release.wait(3)
+            return {'results': [{'status': 200, 'error': None}]}
+
+    class SecondPage:
+        def evaluate(self, *_):
+            same_entered.set()
+            return {'results': [{'status': 200, 'error': None}]}
+
+    first = RedframeWorkspace(BlockedPage(), 'project')
+    second = RedframeWorkspace(SecondPage(), 'project')
+    other = RedframeWorkspace(PageReplies({'results': [{'status': 200, 'error': None}]}),
+                              'project', canvas_file='画布2.json')
+
+    def concurrent_write():
+        waiting.set()
+        second.write_canvas(graph, graph)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_write = pool.submit(first.write_canvas, graph, graph)
+        try:
+            assert entered.wait(3)
+            second_write = pool.submit(concurrent_write)
+            assert waiting.wait(3)
+            assert not same_entered.wait(0.15)
+            other.write_canvas(graph, graph)
+            assert not same_entered.is_set()
+        finally:
+            release.set()
+        first_write.result(timeout=3)
+        second_write.result(timeout=3)

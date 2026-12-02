@@ -8,6 +8,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 LIVE_PROJECT = Path("/Users/liuyang/Desktop/公主护肤日_流程实测_20261126")
 
@@ -30,6 +32,44 @@ def test_stage_guidance_surfaces_core_method_and_product_docs() -> None:
         assert len(g["key_reminders"]) >= 2
         if LIVE_PROJECT.is_dir():
             assert any("PRODUCT_BRIEF.md" in p for p in g["product_docs"])
+
+
+def test_textual_stage_guidance_verifies_locked_brief_without_requiring_action_clip(tmp_path, monkeypatch):
+    from scripts.core import product_reference_pack
+    from scripts.core.io import sha256_file, write_json
+    from scripts.core.project_kickoff import REQUEST_PATH
+    from scripts.core.stage_guidance import build_stage_guidance
+
+    packs = tmp_path / "packs"
+    root = packs / "creator-polishing-mask-2" / "R01"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(product_reference_pack, "PACK_ROOT", packs)
+    brief = root / "PRODUCT_BRIEF.md"
+    brief.write_text("Synthetic registered brief.", encoding="utf-8")
+    shared = dict(usages=["real_use"], source="fixture", coverage="fixture")
+    manifest = root / "manifest.json"
+    write_json(manifest, dict(product_id="creator-polishing-mask-2", product_name="Fixture", revision="R01",
+        references=[dict(shared, id="brief", role="brief", path=brief.name, sha256=sha256_file(brief)),
+                    dict(shared, id="missing-action", role="action", path="unavailable.mp4",
+                         action_key="synthetic", sha256="0" * 64)]))
+    product = dict(mode="retain", product_id="creator-polishing-mask-2", product_usage="real_use",
+                   reference_pack_revision="R01", reference_pack_sha256=sha256_file(manifest))
+    project = tmp_path / "project"
+    write_json(project / REQUEST_PATH, {
+        "kickoff": {"decision_ref": "fixture", "product": product}, "use_story_method": True,
+    })
+
+    director = build_stage_guidance(project, "storyboard-planner")
+    assert director["product_docs"] == [str(brief)]
+    assert [Path(doc).name for doc in director["method_docs"]] == ["导演规划方法.md", "方法.md"]
+    narrative = build_stage_guidance(project, "creative-director")
+    assert narrative["product_docs"] == [str(brief)]
+    assert [Path(doc).name for doc in narrative["method_docs"]] == ["编导方法.md", "方法.md"]
+    with pytest.raises(ValueError, match="unavailable.mp4"):
+        product_reference_pack.resolve_product_pack(product)
+    brief.write_text("Changed brief.", encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256 不符"):
+        build_stage_guidance(project, "storyboard-planner")
 
 
 def _run_put_segment(proj_str: str, pkg_rel: str, seg_file_str: str) -> None:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import confirmation_scope
+from .acceptance_rules import is_variant_revision_baseline, variant_baseline_is_pending
 from .errors import RevisionControlError
 from .artifacts import (dependency_closure, mark_impacted_artifacts_stale,
                         unchanged_director_edges, validate_candidate_submission, validate_agent_submission)
@@ -120,11 +121,14 @@ def _destination_within_project(project: Path, value: str | Path) -> tuple[Path,
     return resolved, relative.as_posix()
 
 
-def _current_by_logical(manifest: dict[str, Any], logical_id: str, *, allow_stale: bool = False) -> dict[str, Any]:
+def _current_by_logical(manifest: dict[str, Any], logical_id: str, *, allow_stale: bool = False,
+                        variant_project: Path | None = None) -> dict[str, Any]:
     found = [
         item for item in manifest.get("artifacts", [])
         if item.get("logical_id") == logical_id
-        and item.get("status") in ({"current", "stale"} if allow_stale else {"current"})
+        and (item.get("status") == "current" or item.get("status") == "stale" and (
+            allow_stale or variant_project is not None and logical_id == "narrative.package"
+            and is_variant_revision_baseline(variant_project, item)))
     ]
     if len(found) != 1:
         raise RevisionControlError(f"{logical_id} 必须恰有一个 current 产物，实际 {len(found)} 个")
@@ -190,11 +194,11 @@ def inspect_change(project: Path, logical_ids: list[str], candidate: str | None 
     manifest = load_manifest(project)
     if not logical_ids:
         raise RevisionControlError("inspect 至少需要一个 --target-logical-id")
-    bases = [_current_by_logical(manifest, item) for item in logical_ids]
+    bases = [_current_by_logical(manifest, item, variant_project=project) for item in logical_ids]
     tier = "T2"
     reason = "semantic_review_required"
     unchanged_edges = set()
-    if candidate is not None and len(bases) == 1:
+    if candidate is not None and len(bases) == 1 and bases[0].get("status") == "current":
         candidate_path, relative = _within_project(project, candidate)
         source_raw = str(bases[0].get("path_or_url") or "")
         source = project_path(project, source_raw).resolve()
@@ -249,8 +253,12 @@ def open_change(
         if control.get("active_change") is not None:
             raise RevisionControlError("每个项目同时只能有一个活动变更案")
         manifest = load_manifest(project)
-        bases = [_current_by_logical(manifest, item, allow_stale=authorization_id is not None) for item in logical_ids]
+        bases = [_current_by_logical(manifest, item, allow_stale=authorization_id is not None,
+                                     variant_project=project) for item in logical_ids]
         for item in bases:
+            if variant_baseline_is_pending(project, item) and (
+                    tier == "T0" or not is_variant_revision_baseline(project, item)):
+                raise RevisionControlError("变体待返修基线须有源版本证据及适用的语义变更级别")
             if item.get("status") == "stale":
                 source = project_path(project, item.get("path_or_url", ""))
                 if (not (item.get("agent_acceptance") or item.get("user_approved"))

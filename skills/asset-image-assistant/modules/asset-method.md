@@ -4,7 +4,7 @@
 
 ## 本 Skill 产出须命中的规范（缺即停）
 
-委派、并行或跨执行者交接的普通图片批次按[隔离准备入口](../../_shared/knowledge-access.md#图片批次的隔离准备)执行；产出前运行 `python scripts/stage_context_cli.py ensure-prepared --project <项目> --skill asset-image-assistant --context-id <本批ID> --actor-id <本批实际执行者> --task-id <本批任务>`，与本批 prepare／阅读登记保持一致。主对话直做批次沿用本阶段 `task_basis`，不传 `--context-id`，但仍须冻结 `image_targets` 并写回现有回执。普通准备沿本轮启动包读取并登记现有方法。Web 只核本次 task-package，背景固定层的专业方法随场景制作项加载。两种入口均核对下列适用规范；真实缺项按当前普通准备或 Web 入口补齐或报告受影响范围，动态知识与本地规范分开核对：
+图片批次先从 `asset_stage_cli.py outline` 核对白名单、适用必读资料和已确认资产。沿[批次隔离入口](../../_shared/knowledge-access.md#图片批次的隔离准备)分配目标、候选路径和执行者，每个子代理累计看图 ≤6 张。红帧首次生图用 `redframe_image_revision.py create`，返修走同脚本的 `--previous <原回执>` 入口并另给新回执。对话整轮使用 `stage-and-show`，采用时 `confirm-round --quote` 填真实用户原话。Web 核本次 task-package。两种入口均核对以下适用规范：
 
 - **色卡统一风格**（锁整片跨镜头配色）：见 `references/01-style-master-guide.md` 的"整片色彩统一（色卡）"工作流；有 `STYLE_REFERENCE` 或需锁整片配色时必做，它是与背景母版、多角度参考组并列的第三种一致性路线。
 - **图片连续性**：核[共用检查](../../storyboard-director/references/image-continuity-hard-rules.md#共用检查)。人物只读对应输出规格和适用的身份引用；做场景时按[背景母版](../references/03-scene-master-guide.md#背景母版与单变量派生)及[多角度覆盖](../references/03-scene-master-guide.md#多角度场景参考组)核固定层和空间。
@@ -25,7 +25,7 @@
 
 ## 角色类型与身体外观
 
-CHARACTER 是叙事角色类别。先按 character_type 选择：人类及人形角色沿用人物身份与服装方法；动物和非人形角色读取 references/02a-body-character-master-guide.md，使用角色外观母版，不套用人类脸部、无头人台及服装拆分要求。普通 prepare 与 Web 均支持 body：按本轮已明确角色类型填写 `asset_method_scopes`，纯非人形启用 body 且不启用 character，只读取非人形指南及共同连续性方法；人类/人形用 character，混合角色两键均启用。普通请求已启用 character 时，显式 `body: false` 排除非人形指南；旧请求仅 `character: true` 继续兼容两类指南，类型未知不凭名称猜测或缩小范围。普通 prepare 不自动扫描 AST，执行者须覆盖当前完整需求；这些条件不改变角色类别或出图授权。所有路线仍执行图片连续性方法、动态提示词规则与用户审图确认。旧版未登记类型保持旧路线；已明确的类型更正写入项目资产需求调整，不改已确认剧情。
+CHARACTER 是叙事角色类别。先按 character_type 选择：人类及人形角色沿用人物身份与服装方法；动物和非人形角色读取 references/02a-body-character-master-guide.md，使用角色外观母版，不套用人类脸部、无头人台及服装拆分要求。普通批次与 Web 均支持 body：按本轮已明确角色类型填写 `asset_method_scopes`，纯非人形启用 body 且不启用 character，只读取非人形指南及共同连续性方法；人类/人形用 character，混合角色两键均启用。普通请求已启用 character 时，显式 `body: false` 排除非人形指南；旧请求仅 `character: true` 继续兼容两类指南，类型未知不凭名称猜测或缩小范围。普通批次按 `outline` 核对 AST，执行者须覆盖当前完整需求；这些条件不改变角色类别或出图授权。所有路线仍执行图片连续性方法、动态提示词规则与用户审图确认。旧版未登记类型保持旧路线；已明确的类型更正写入项目资产需求调整，不改已确认剧情。
 
 ## 候选交付
 
@@ -39,6 +39,6 @@ CHARACTER 是叙事角色类别。先按 character_type 选择：人类及人形
 
 历史叙事包没有人物输出字段且已有明确 1×4 要求时，仍可在现有 `04_资产/资产需求调整.json` 登记 `character_output_requirements`。每项以 AST 为键，记录 `source_revision`、`evidence` 和 `outputs`（准确最终 output_id 到 `人物1x4` 的映射）。多套服装没有现成绑定时，在同一记录用 `outfit_output_ids` 对应上游服装名与输出 ID，例如 `{"居家服":"HOME-FINAL","外出服":"OUT-FINAL"}`。新确认的结构化规格优先，历史包的原记录可继续作为依据核对。
 
-普通批次在请求的 `image_output_kinds` 中声明最终目标，如 `"AST-001@HOME-FINAL":"人物1x4"`，由 `prepare` / `ensure-prepared` 核对。头照和服装三视图用各自中间输出 ID。最终交付运行 `python -m scripts.core.asset_refs --project <项目> --require-final-image AST-ID@OUTPUT-ID`，可传裸 AST-ID 核该角色全部最终输出。入口检查确认、文件、最终类型以及人物板实际格式及横版构图。网页整表导出核同样的最终规格。复用合格1×4时沿用准确用途和确认依据。缺某套只影响相关交付。
+普通批次在请求的 `image_output_kinds` 中声明最终目标，如 `"AST-001@HOME-FINAL":"人物1x4"`，按 `outline` 与本轮实际请求核对。头照和服装三视图用各自中间输出 ID。最终交付运行 `python -m scripts.core.asset_refs --project <项目> --require-final-image AST-ID@OUTPUT-ID`，可传裸 AST-ID 核该角色全部最终输出。入口检查确认、文件、最终类型以及人物板实际格式及横版构图。网页整表导出核同样的最终规格。复用合格1×4时沿用准确用途和确认依据。缺某套只影响相关交付。
 
 候选保存后展示实际文件、用途及版本。用户退回时记录原话和对应版本，按意见另存新文件。用户通过后沿用该文件及其确认记录，任何格式或内容变化都作为新候选。

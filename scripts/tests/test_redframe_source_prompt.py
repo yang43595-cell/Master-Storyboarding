@@ -69,7 +69,10 @@ def test_linked_redframe_prompt_uses_native_identity_when_slots_are_grouped():
     data = {'outputs': {}, 'videoMode': 'reference', 'model': '["provider","model"]',
             'mode': '"reference"', 'ratio': '9:16', 'resolution': '480p', 'duration': 30,
             'prompt': '{{ref 2}} 桌面。\n{{ref 1}} 女一。',
-            'promptModel': [[chip('draft', 'upload', 2)], [chip('face', 'image', 1)]]}
+            'promptModel': [
+                [chip('draft', 'upload', 2), {'type': 'Write', 'text': ' 桌面。'}],
+                [chip('face', 'image', 1), {'type': 'Write', 'text': ' 女一。'}],
+            ]}
     models = {'reference': ('Seedance', {'providerId': 'provider', 'modelId': 'model', 'mode': ['reference']})}
     prompt, _, mentions = _native_content('draft', data, media, ['image', 'image'], models, linked=True)
     assert prompt == '@图片1 桌面。\n@图片2 女一。'

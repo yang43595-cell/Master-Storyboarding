@@ -52,6 +52,15 @@ def resolve_canvas_file(canvas):
     return validate_canvas_target(canvas)
 
 
+def canvas_target_identity(canvas):
+    """The full identity used by native Redframe receipts."""
+    filename = resolve_canvas_file(canvas)
+    _canvas_id(canvas["target_url"])
+    _ident(canvas["target_project_id"])
+    return {"target_url": canvas["target_url"], "target_project_id": canvas["target_project_id"],
+            "canvas_file": filename}
+
+
 CANVAS_TITLE_METADATA_KEYS = frozenset({"canvas_title", "completion_status", "content_summary", "category"})
 
 _CREATOR_MASK_ID = "creator-polishing-mask-2"

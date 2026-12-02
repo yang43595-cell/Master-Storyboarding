@@ -419,6 +419,31 @@ def test_pending_revision_recovery_cannot_erase_a_successful_registration(tmp_pa
     assert state['user_confirmations'] == [{'approval_ref': 'synthetic:pending-revision'}]
 
 
+@pytest.mark.parametrize('tamper', ['transaction_id', 'changed_target', 'omitted_target', 'different_hash'])
+def test_pending_recovery_rejects_commit_intent_mismatch_before_any_target_write(tmp_path, tamper):
+    _interrupt_project_revision(tmp_path)
+    folder, = (tmp_path / revision_control.TRANSACTION_ROOT).iterdir()
+    transaction = io.read_json(folder / 'transaction.json')
+    paths = [tmp_path / row['path'] for row in transaction['files']]
+    original = {path: path.read_bytes() for path in paths}
+    intent_path = folder / 'commit_intent.json'
+    intent = io.read_json(intent_path)
+    if tamper == 'transaction_id':
+        intent['transaction_id'] = 'wrong-transaction'
+    elif tamper == 'changed_target':
+        intent['files'][0]['path'] = 'unrelated.json'
+    elif tamper == 'omitted_target':
+        intent['files'].pop()
+    else:
+        intent['files'][0]['after_sha256'] = '0' * 64
+    io.write_json(intent_path, intent)
+
+    with pytest.raises(revision_control.RevisionControlError, match='commit_intent.json'):
+        revision_control.recover_transactions(tmp_path)
+    assert {path: path.read_bytes() for path in paths} == original
+    assert not (folder / 'result.json').exists()
+
+
 def test_pending_revision_recovery_cannot_erase_a_later_state_confirmation(tmp_path):
     _interrupt_project_revision(tmp_path)
     receipt = {'approval_ref': 'synthetic:after-interruption'}

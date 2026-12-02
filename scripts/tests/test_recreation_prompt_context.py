@@ -1,6 +1,7 @@
 """Synthetic project checks for localized depth-recreation writing inputs."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -202,6 +203,45 @@ def test_normal_handoff_points_to_read_scope_and_completed_prompt_can_still_be_r
     assert [row["id"] for row in _read_scope(project, capsys, "SEG-03")["segments"]] == ["SEG-03"]
 
 
+@pytest.mark.parametrize("segment_count", [200, 900])
+def test_explicit_recreation_handoff_ignores_retained_video_and_compacts_long_scope(recreation_project, capsys, segment_count):
+    project, _, plan = recreation_project
+    manifest = load_manifest(project)
+    old_video = project / "06_视频/restage.json"
+    write_json(old_video, {"revision": "R01"})
+    manifest["artifacts"].append({
+        "artifact_id": "ART-RESTAGE", "logical_id": "video.prompt", "type": "video.prompt",
+        "path_or_url": str(old_video.relative_to(project)), "revision": "R01", "status": "current",
+        "checksum": digest(old_video),
+    })
+    write_json(project / MANIFEST_PATH, manifest)
+    plan["references"]["待补外观"] = {
+        "path": "01_原始资料/尚未交图.png", "sha256": "0" * 64, "role": "appearance",
+    }
+    for index in range(6, segment_count + 1):
+        suffix = f"{index:02d}"
+        start = (index - 1) * 25
+        reference_key = f"深度{suffix}"
+        plan["references"][reference_key] = {**plan["references"]["深度05"], "source_start_frame": start}
+        plan["segments"].append({
+            **plan["segments"][-1], "id": f"SEG-{suffix}", "frames": [start, start + 25],
+            "motion": reference_key, "dialogue_ids": [], "appearance": ["待补外观"],
+        })
+    plan["end_frame"] = segment_count * 25
+    write_json(project / PLAN, plan)
+    assert cli.main(["handoff", "--project", str(project)]) == 0
+    actions = json.loads(capsys.readouterr().out)["next_actions"]
+    action = next(row for row in actions if row["action"] == "video")
+    assert len(action["segment_ids"]) == segment_count
+    assert f"SEG-100–SEG-{segment_count}" in action["reason"] and len(action["reason"].encode()) < 260
+    assert set(action["pending_asset_bindings"]) == set(action["segment_ids"][5:])
+    card_path = project / action["handoff_path"]
+    assert card_path.stat().st_size < 8192
+    assert "待补资产退回资产阶段" in card_path.read_text(encoding="utf-8")
+    if segment_count == 900:
+        assert "完整 segment_ids" in card_path.read_text(encoding="utf-8")
+
+
 def test_normal_handoff_drafts_display_shot_while_packaging_binding_is_pending(tmp_path, capsys):
     project = tmp_path.resolve()
     write_project_state(project, new_project_state(current_stage="creative-director"))
@@ -266,6 +306,28 @@ def test_normal_handoff_drafts_display_shot_while_packaging_binding_is_pending(t
     display["appearance"] = ["包装"]
     assert "pending_asset_bindings" not in handoff()["SEG-DISPLAY"]
     assert set(_read_scope(project, capsys, "SEG-DISPLAY")["references"]) == {"包装"}
+
+    request_path = project / "00_项目管理/project_request.json"
+    request = read_json(request_path)
+    request["kickoff"]["canvas"] = {
+        "platform": "redframe", "model": "Seedance 2.5", "aspect_ratio": "9:16", "resolution": "480p",
+        "target_url": "https://example.com/canvas", "target_project_id": "fixture",
+    }
+    write_json(request_path, request)
+    write_json(project / PROMPTS, {
+        "narrative_id": artifact_id, "narrative_sha256": digest(story_path),
+        "plan_sha256": digest(project / PLAN), "segments": [{"id": "SEG-DISPLAY", "prompt": "展示 @包装。"}],
+    })
+    base_command = ["handoff", "--project", str(project)]
+    assert cli.main(base_command) == 0
+    actions = json.loads(capsys.readouterr().out)["next_actions"]
+    product_action = next(row for row in actions if row["action"] == "product-canvas")
+    assert product_action["context_id"] == "handoff-product-canvas"
+    assert cli.main(base_command + ["--to-skill", "voiceover-to-video-script", "--context-id",
+                                    product_action["context_id"]]) == 0
+    card = json.loads(capsys.readouterr().out)
+    assert card["path"] == product_action["handoff_path"]
+    assert '"action":"product-canvas"' in Path(card["path"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("segment_ids", [("SEG-99",), ("SEG-03", "SEG-03")])

@@ -219,6 +219,43 @@ def test_generated_prompt_rebinds_repeated_native_tokens_by_identity():
         rf._source_body(group, original, graph, {'脸': 'face'}, slots)
 
 
+def test_depth_replacement_restores_original_native_slot_after_group_file_is_overwritten(tmp_path):
+    old_sha, new_sha, image_sha = 'a' * 64, 'b' * 64, 'c' * 64
+    group = dict(id='A', node_name='A', source_segment_ids=['A'], generate_duration_seconds=4,
+                 reference_keys=['房间', '新版深度'], materials=[
+                     dict(reference='@房间', path='room.png', role='appearance', sha256=image_sha,
+                          uses_by_source_segment=['A']),
+                     dict(reference='@新版深度', path='depth.mp4', role='depth', sha256=new_sha,
+                          uses_by_source_segment=['A']),
+                 ])
+    path = tmp_path / 'groups.json'
+    write_json(path, {'groups': [group]})
+    receipt = {'recreation': {'nodes': {'A': 'old'}, 'assets': {'房间': 'room'},
+                              'group_path': path.name, 'group_sha256': 'previous-manuscript-checksum',
+                              'rows': [{'source_segment_id': 'A', 'node_id': 'old', 'ordered_media': [
+                                  dict(node_id='room', media_id='image', sha256=image_sha),
+                                  dict(node_id='old', media_id='old-depth', sha256=old_sha),
+                              ]}]}}
+    identities = [('room', 'image'), ('old', 'old-depth')]
+    original_body = '保留她的停顿，参考 @房间 和 @旧版深度。'
+    native, rich = _serialize({**group, 'reference_keys': ['房间', '旧版深度'], 'prompt': original_body},
+                              identities, {ident: token(ident, i) for i, ident in enumerate(identities, 1)})
+    generated = node('old', 'A', outputs={'video': 'previous'}, prompt=native, promptModel=rich)
+    ws = Workspace([generated, node('room', '1:1参考｜房间', 'remote-imageNode', hash=image_sha)])
+    ws.graph['edges'] = [dict(source='room', sourceHandle='image', target='old', targetHandle='in')]
+    slots = [dict(status=200, media_id='old-depth', sha256=old_sha)]
+    ws.digest_slots = lambda nodes: {n['id']: slots for n in nodes}
+    result = rf._sync_inventory(ws, receipt, {'groups': [group], 'canvas': {}},
+                                {'group_path': path.name, 'group_sha256': rf.digest(path)}, set(),
+                                project=tmp_path)
+    assert result['incomplete'].keys() == {'A'}
+    prior = rf._prior_depth_group(group, result['source_depth_by_node']['old'])
+    assert rf._source_body(prior, generated, ws.graph, result['assets'], slots) == original_body.replace('旧版深度', '新版深度')
+    assert group['materials'][1]['sha256'] == new_sha
+    with pytest.raises(ValueError, match='映射'):
+        rf._source_body(prior, generated, ws.graph, result['assets'], [{**slots[0], 'sha256': new_sha}])
+
+
 def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(tmp_path, monkeypatch):
     canvas = dict(target_url='https://example.test/canvas', target_project_id='p', model='Seedance 2.5',
                   aspect_ratio='9:16', resolution='480p')
@@ -250,7 +287,8 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
                               {('card', 'image'): chip})
     ws = Workspace([node('old', 'A', **{**data, 'outputs': {'video': 'already-generated'},
                                           'prompt': native, 'promptModel': rich}),
-                    node('other', 'B', **data), node('card', '1:1参考｜场景', 'remote-imageNode', hash=rf.digest(src))])
+                    node('other', 'B', **{**data, 'prompt': '', 'promptModel': []}),
+                    node('card', '1:1参考｜场景', 'remote-imageNode', hash=rf.digest(src))])
     ws.graph['edges'] = [dict(id='existing', source='card', sourceHandle='image', target='old', targetHandle='in')]
     ws.page.locator.return_value.count.return_value = 1
     monkeypatch.setattr(rf, 'recreation_groups', lambda *_, **__: (packet, canvas))
@@ -305,6 +343,10 @@ def test_rebuild_reads_latest_body_and_resumes_same_new_node_after_interruption(
     assert receipt['recreation']['nodes'] == {'A': 'new0', 'B': 'other'}
     assert receipt['recreation']['retired_nodes'] == ['old'] and 'recreation_pending' not in receipt
     assert positions[-1]['new0'][0] > original[0]['position']['x']
+    assert rf.write_recreation(tmp_path, path, host_browser=None)['written_draft_count'] == 1
+    assert created == ['new0']
+    assert rf.canvas_nodes(ws.graph)['other']['data']['prompt'] == groups[1]['prompt']
+    assert read_json(tmp_path / rf.DELIVERY_RECEIPT)['recreation']['nodes'] == {'A': 'new0', 'B': 'other'}
 
 
 def test_sync_recovers_interrupted_revision_only_after_unambiguous_manual_choice():
@@ -322,3 +364,4 @@ def test_sync_recovers_interrupted_revision_only_after_unambiguous_manual_choice
     state = rf._sync_inventory(ws, receipt, packet, {}, set(), manual=True)
     assert state['nodes'] == {'S': 'new'} and 'recreation_pending' not in receipt
     assert state['incomplete'].keys() == {'S'} and state['rows'] == []
+    assert state['resumable'] == {'S': 'new'}

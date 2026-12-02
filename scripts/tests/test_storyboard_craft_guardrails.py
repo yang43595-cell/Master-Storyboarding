@@ -67,7 +67,8 @@ def test_open_workspace_aborts_only_historical_get_media_preload() -> None:
     def fake_browser(**kwargs):
         yield SimpleNamespace(new_page=lambda: FakePage())
 
-    with open_workspace(fake_browser, "https://example.test/#/workspace?canvasId=1", "newProject123") as ws:
+    url = "https://redframe-ai.xmpaohong.com:28888/#/workspace?canvasId=1"
+    with open_workspace(fake_browser, url, "newProject123") as ws:
         # Calling block_media_preloads again on the same page is idempotent
         from scripts.core.redframe_workspace import block_media_preloads
         block_media_preloads(ws.page)

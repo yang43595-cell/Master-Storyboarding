@@ -5,7 +5,7 @@ description: 承接已确认故事与对白，创作并自查完整的视听分�
 
 # 导演：从故事到视听分镜（一页实操卡 · 首轮拆镜用深度创作档，局部微调用轻量快速档）
 
-> **零跳转极速阅读边界**：常规拆镜**只读** `PROJECT_RULES.md`、本页及 `outline` 返回的 `PRODUCT_BRIEF.md`（不读产品 PNG/MP4 原件）！`5.0` 完整字段模板已内嵌在下方，**严禁顺着底部备查链接预读 `shot-planning.md`、`schemas/*.json` 或 `scripts/*.py` 源码**。
+> **零跳转极速阅读边界**：先读 `PROJECT_RULES.md`、本页及 `outline` 返回的适用方法和 `PRODUCT_BRIEF.md`。商品依据只读简报。`5.0` 完整字段模板已内嵌在下方，**严禁顺着底部备查链接预读 `shot-planning.md`、`schemas/*.json` 或 `scripts/*.py` 源码**。
 
 ## 承上启下的职责
 

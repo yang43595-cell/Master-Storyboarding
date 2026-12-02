@@ -4,14 +4,14 @@
 
 ## 本 Skill 产出须命中的规范（缺即停）
 
-缺口判断与产出前，按 [普通准备与选知](../../_shared/knowledge-access.md#普通阶段准备与选知) 准备本轮资料，实际阅读两份完整方法并登记，再用 `ensure-prepared --project <项目> --skill storyboard-director` 校验准备状态；委派、并行或跨执行者交接的实际图片生产批次，prepare／阅读登记／ensure 均加同一 `--context-id <本批ID>`、`--actor-id <本批实际执行者>` 与 `--task-id <本批任务>`；主对话直做批次沿用阶段准备、不传 `--context-id`，但仍冻结 `image_targets` 并写回回执；仅盘点／复用不虚构生图目标。完整命令见[批次隔离入口](../../_shared/knowledge-access.md#图片批次的隔离准备)。同时核对下列适用规范。包缺失时自行准备或报告真实阻塞；动态规则与直接读取的本地规范分别核对，本地规范无需重复嵌入知识包：
+用 `visual_stage_cli.py outline` 核本轮镜号、已确认图、适用必读资料和补图授权。委派按[图片批次隔离](../../_shared/knowledge-access.md#图片批次的隔离准备)分配独占路径，每个子代理累计看图 ≤6 张。红帧首次生图用 `redframe_image_revision.py create`，返修走同脚本的 `--previous <原回执>` 入口并另给新回执。核对下列适用规范：
 
 - **视觉补充方法**：`VISUAL-SUPPLEMENT-METHOD` 负责缺口证据、参考覆盖与状态继承判断；本模块 + `references/storyboard-production-checklist.md` 负责请求执行与检查。
 - **景别/机位/调度/运镜/切点继承**：补图必须继承导演包的镜头契约与已确认资产状态，不重写景别/机位/调度/运镜/切点；景别与基础连续性剪辑属模型通用能力或导演已定，不靠知识包供给，不重新决定。
 - **图片连续性**：核[共用检查](../references/image-continuity-hard-rules.md#共用检查)及[参考资产契约](../references/reference-asset-contract.md#连续性)内本次适用的小节。处理跨段时读取[开场状态](../references/reference-asset-contract.md#真实开场状态)和[切点衔接](../references/reference-asset-contract.md#连续事件因时长拆段时的实际衔接参考)。
 - **提示词语言合规**：写提示词必读 `../voiceover-to-video-script/references/prompt-language-hard-rules.md` 并以其为准；禁用 影视级/8K/唯美/高级 等炫技含糊词。
 
-写视频提示词之前核本轮全部拟写镜号。补图只固定一个已由导演确定、现有材料仍无法可靠承担的静态状态，可覆盖多个镜头。
+写视频提示词之前核本轮全部拟写镜号。保存视觉决定时使用 `reuse_existing`（复用已确认图）、`no_supplement`（无需图）、`request_supplement`（确缺关键静态状态）、`return_upstream`（须改上游契约）。补图只固定一个已由导演确定、现有材料仍无法可靠承担的静态状态，可覆盖多个镜头。
 
 1. 逐项查看确认资产、动作参考、产品实拍和来源镜头文字状态。
 2. 按 `VISUAL-SUPPLEMENT-METHOD` 判断覆盖，在现有请求里按[视觉交接](../../../docs/rules/visual-production.md#导演到视频的视觉交接)登记四种决定、准确镜号和依据。普通镜头按相同依据成组写明实际可见事实，以及常规参考的覆盖或无需静态控制的原因。

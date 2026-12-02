@@ -212,7 +212,7 @@ def test_put_segment_validates_audio_durations_and_required_visuals(tmp_path: Pa
     assert json.loads(path.read_text())["generation_segments"][0]["source_audio"] == [part]
 
 
-def test_creative_linked_v2_readback_marks_canvas_complete(tmp_path: Path) -> None:
+def test_creative_linked_v2_preserves_original_node_for_new_readback(tmp_path: Path) -> None:
     sys.path.insert(0, str(REPO / "scripts"))
     from core.draft_delivery import _binding, read_draft_delivery
     from core.io import sha256_json, write_json
@@ -238,11 +238,12 @@ def test_creative_linked_v2_readback_marks_canvas_complete(tmp_path: Path) -> No
     for name, doc in (("frozen", frozen), ("observed", observed), ("formal_readback", report)):
         write_json(tmp_path / rb_rel / f"{name}.json", doc)
     binding = _binding(canvas, entry, "SEG-01")
+    legacy_binding = {key: value for key, value in binding.items() if key != "canvas_file"}
     write_json(tmp_path / "06_视频/画布交付回执.json", {
         **canvas,
         "draft_receipts": {
-            sha256_json(binding): {
-                "binding": binding,
+            sha256_json(legacy_binding): {
+                "binding": legacy_binding,
                 "node_id": rows[0]["node_id"],
                 "phase": "readback_complete",
                 "plan_sha256": frozen_sha,
@@ -251,7 +252,94 @@ def test_creative_linked_v2_readback_marks_canvas_complete(tmp_path: Path) -> No
         },
     })
     res = read_draft_delivery(tmp_path, canvas, entry, ["SEG-01"])
-    assert res["SEG-01"]["status"] == "complete"
+    assert res["SEG-01"]["status"] == "resume"
+    assert res["SEG-01"]["node_id"] == rows[0]["node_id"]
+    assert read_draft_delivery(tmp_path, {**canvas, "canvas_file": "alternate.json"}, entry, ["SEG-01"]) == {}
+
+
+def test_fixed_face_and_product_mask_do_not_lose_required_certification(tmp_path, monkeypatch):
+    from scripts import video_prompt_package as package
+
+    monkeypatch.setattr(package, "resolve_final_images", lambda project, bindings: {
+        binding: {"path": "角色_粗线稿.png" if binding.endswith("LAYOUT") else "headshot.png", "sha256": "a" * 64}
+        for binding in bindings
+    })
+    context = {
+        "project": tmp_path,
+        "ready_assets": {},
+        "supplements": {},
+        "real_product_asset_id": "PRODUCT",
+        "product_pack": {"manifest_path": str(tmp_path / "manifest.json"), "references": [
+            {"id": "FILM", "role": "state", "path": str(tmp_path / "上脸膜态" / "face.png"), "sha256": "b" * 64},
+            {"id": "OTHER", "role": "state", "path": str(tmp_path / "photo.png"), "sha256": "c" * 64,
+             "requires_face_certification": True},
+        ]},
+    }
+    materials, _ = package._resolve_materials(context, [
+        {"ref": "AST-CH-01@FACE", "role": "layout", "requires_face_certification": False},
+        {"ref": "AST-CH-01@LAYOUT", "role": "layout"},
+        {"ref": "PROD:FILM", "requires_face_certification": False},
+        {"ref": "PROD:OTHER"},
+    ], ["S01"])
+    assert [m["requires_face_certification"] for m in materials] == [True, False, True, True]
+
+
+def test_creative_readback_compares_adopted_intent_against_observed_native_graph():
+    from scripts.core import redframe_creative as creative
+    from scripts.core.canvas_readback import compare_creative_readback
+    from scripts.core.io import sha256_json
+
+    canvas = {"target_url": "https://example.test/canvas", "target_project_id": "project",
+              "model": "Seedance 2.5", "aspect_ratio": "9:16", "resolution": "480p"}
+    entry = {"artifact_id": "VID-R01", "revision": "R01", "path_or_url": "prompt.json", "checksum": "a" * 64}
+    parameters = creative._creative_parameters({"segment_id": "S", "duration_seconds": 6}, {}, canvas)
+    fixture_sha = "b" * 64
+    asset_path = "assets/portrait/face.png"
+    group = {"id": "S", "node_name": "Segment", "parameters": parameters, "reference_keys": ["portrait"],
+             "prompt": "@portrait turns.",
+             "materials": [{"reference": "@portrait", "path": "face.png", "sha256": fixture_sha,
+                            "requires_face_certification": True}]}
+    plan = creative.creative_creation_plan({"groups": [group]}, canvas, entry)
+    intent, = plan["drafts"]
+    identities = [("portrait", "image")]
+    chip = {"type": "Custom", "html": """<span class="imageReference" data-reference-id='["portrait","image"]' data-value="{{ref 1}}"></span>"""}
+    output = {"status": 200, "path": asset_path, "sha256": fixture_sha}
+    model = {"reference": ("Seedance 2.5", {"providerId": creative._SEEDANCE_MODEL[0],
+             "modelId": creative._SEEDANCE_MODEL[1], "mode": creative._SEEDANCE_REFERENCE_MODES})}
+    graph = {"nodes": [
+        {"id": "portrait", "type": "remote-imageNode", "data": {
+            "outputs": {"image": {"value": {"url": output["path"]}}},
+            "faceCertification": {"sourceUrl": output["path"], "assetId": "verified", "imageDigest": fixture_sha}}},
+        {"id": "draft", "type": "remote-videoGenerationNode", "position": {"x": 0, "y": 0}, "data": {
+            "label": "Segment", "outputs": {}, "videoMode": "reference", "ratio": "9:16",
+            "resolution": "480P", "duration": 6, "model": json.dumps(creative._SEEDANCE_MODEL),
+            "mode": json.dumps(creative._SEEDANCE_REFERENCE_MODES[0]),
+            "prompt": "{{ref 1}} turns.", "promptModel": [[chip, {"type": "Write", "text": " turns."}]]}},
+    ], "edges": [{"source": "portrait", "sourceHandle": "image", "target": "draft", "targetHandle": "in"}]}
+    frozen_row = creative._freeze_creative_row(intent, graph, "draft", identities, [])
+    frozen = {**plan, "drafts": [frozen_row]}
+
+    def report(snapshot, image=output):
+        row = creative._observed_creative_row(intent, frozen_row, snapshot, [], {"portrait": image},
+                                              {"assets": {"portrait": "portrait"}}, group, model)
+        observed = {"mode": plan["mode"], "phase": "after_refresh", "revision": plan["revision"],
+                    **{key: plan[key] for key in ("target_url", "target_project_id", "canvas_file")},
+                    "frozen_sha256": sha256_json(frozen), "drafts": [row]}
+        return compare_creative_readback(frozen, observed)
+
+    assert report(graph)["ok"]
+    assert report(graph, {**output, "sha256": "c" * 64})["differences"] == [
+        {"node_id": "draft", "field": "ordered_media"}]
+    graph["nodes"][0]["data"]["faceCertification"]["imageDigest"] = "c" * 64
+    assert report(graph)["differences"] == [{"node_id": "draft", "field": "face_certification", "slot": 1}]
+    graph["nodes"][1]["data"]["promptModel"][0][1]["text"] = " runs."
+    with pytest.raises(ValueError, match="正文与富文本"):
+        report(graph)
+    graph["nodes"][1]["data"]["prompt"] = "{{ref 1}} runs."
+    assert {"node_id": "draft", "field": "prompt"} in report(graph)["differences"]
+    with pytest.raises(ValueError, match="已采用参数"):
+        creative._creative_parameters({"segment_id": group["id"], "duration_seconds": 6,
+                                       "parameters": {"resolution": "720p"}}, {}, canvas)
 
 
 

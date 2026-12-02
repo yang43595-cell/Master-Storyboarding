@@ -29,7 +29,7 @@ from .recreation_assets import film_state_keys, matches_product_rendition, requi
 from .recreation_segments import (PLAN, PROMPTS, prompt_narrative_issue, require_segment_action, validate_prompt_sources,
                                   require_recreation_body, require_recreation_unfrozen, segment_reference_keys, segment_steps)
 from .redframe_image_ui import _valid_face_certificate
-from .redframe_workspace import NativeTag, _image_output_path, video_generation_records
+from .redframe_workspace import NativeTag, _image_output_path, validated_canvas_file, video_generation_records
 
 
 from .redframe_draft_ui import (
@@ -90,6 +90,10 @@ def _inventory_canvas(project, receipt, group_canvas):
         canvas[field], = targets
     if any(c.get('platform', 'redframe') != 'redframe' for c in (kickoff, group_canvas)):
         raise ValueError('目标画布不是红帧')
+    filename = resolve_canvas_file(canvas)
+    if ('target_url' in receipt and validated_canvas_file(receipt.get('canvas_file')) != filename
+            or 'canvas_file' in group_canvas and validated_canvas_file(group_canvas['canvas_file']) != filename):
+        raise ValueError('分组稿或画布回执指向其他画布文件')
     return canvas
 
 
@@ -115,6 +119,9 @@ def recreation_groups(project, group_path, *, for_write=False, required_faces=No
         group_canvas.get(k) != v for k, v in canvas.items() if k not in (CANVAS_TITLE_METADATA_KEYS | CANVAS_VARIANT_KEYS)
     ):
         raise ValueError('分组稿的画布和参数与开工决定不符')
+    if ('canvas_file' in group_canvas
+            and validated_canvas_file(group_canvas['canvas_file']) != resolve_canvas_file(canvas)):
+        raise ValueError('分组稿的画布文件与开工决定不符')
     if for_write and 'redframe-ai.xmpaohong.com' in str(canvas.get('target_url', '')):
         canvas = {**canvas, 'canvas_title': require_canvas_title(canvas)}
     elif canvas.get('canvas_title') is not None:
@@ -453,6 +460,7 @@ def _source_body(group, node, graph, assets, slots):
         else:
             candidates = [(node['id'], slot['media_id']) for slot in slots
                           if slot['status'] == 200 and slot['sha256'] == material['sha256']
+                          and slot['media_id'] == material.get('prior_media_id', slot['media_id'])
                           and (node['id'], slot['media_id']) in tokens]
         if len(candidates) != 1:
             raise ValueError(f"{key} 无法唯一映射原生引用")
@@ -466,7 +474,73 @@ def _source_body(group, node, graph, assets, slots):
     return re.sub(r'\{\{ref \d+\}\}', lambda m: aliases[m[0]], body).replace('\ufeff', '')
 
 
-def _sync_inventory(workspace, receipt, packet, source, faces, *, manual=False):
+def _depth_references(group):
+    return [{key: material[key] for key in ('reference', 'sha256', 'uses_by_source_segment')}
+            for material in group.get('materials', []) if material.get('role') == 'depth']
+
+
+def _source_depth_by_node(project, state):
+    saved = dict(state.get('source_depth_by_node', {}))
+    if project is None or not state.get('group_path') or not state.get('group_sha256'):
+        return saved
+    try:
+        baseline = read_json(_checked_path(project, state['group_path'], state['group_sha256']))
+    except (ValueError, OSError):
+        return saved
+    observed = {row.get('source_segment_id'): row for row in state.get('rows', [])}
+    for group in baseline['groups']:
+        row = observed.get(group['id'])
+        if row and len(row.get('ordered_media', [])) == len(group.get('materials', [])):
+            if all(material['sha256'] == media['sha256']
+                   for material, media in zip(group['materials'], row['ordered_media'])):
+                saved.setdefault(row['node_id'], _depth_references(group))
+    return saved
+
+
+def _legacy_depth_for_node(group, prior_row, assets):
+    """Recover one replaced slot from an earlier ordered readback of this node."""
+    materials, prior_media = group['materials'], prior_row.get('ordered_media', [])
+    if any(not {'role', 'reference', 'path', 'sha256', 'uses_by_source_segment'} <= material.keys()
+           for material in materials):
+        return []
+    references = _depth_references(group)
+    if len(materials) != len(prior_media) or len(references) != 1:
+        return []
+    node_id = prior_row['node_id']
+    depth = []
+    for material, media in zip(materials, prior_media, strict=True):
+        if material['role'] == 'depth':
+            if (media.get('node_id') != node_id or not isinstance(media.get('media_id'), str)
+                    or not media['media_id'] or not re.fullmatch(r'[a-f0-9]{64}', media.get('sha256') or '')):
+                return []
+            depth.append({**references[0], 'sha256': media['sha256'], 'media_id': media['media_id']})
+        else:
+            source = assets.get(material['reference'][1:]) if _media_kind(material) == 'image' else node_id
+            if (source, material['sha256']) != (media.get('node_id'), media.get('sha256')):
+                return []
+    return depth
+
+
+def _prior_depth_group(group, prior_refs):
+    materials = []
+    for material in group['materials']:
+        matches = []
+        if material.get('role') == 'depth':
+            matches = [ref for ref in prior_refs if ref['reference'] == material['reference']]
+            if not matches:
+                matches = [ref for ref in prior_refs if ref['uses_by_source_segment'] == material['uses_by_source_segment']]
+            if len(matches) > 1:
+                raise ValueError(f"{group['id']} 原深度槽映射不唯一，先核原节点")
+        if matches:
+            prior, = matches
+            material = {**material, 'sha256': prior['sha256']}
+            if 'media_id' in prior:
+                material['prior_media_id'] = prior['media_id']
+        materials.append(material)
+    return {**group, 'materials': materials}
+
+
+def _sync_inventory(workspace, receipt, packet, source, faces, *, manual=False, project=None):
     graph = workspace.read_canvas()
     if not isinstance(graph.get('nodes'), list) or not isinstance(graph.get('edges'), list):
         raise ValueError('画布实况不完整')
@@ -541,12 +615,22 @@ def _sync_inventory(workspace, receipt, packet, source, faces, *, manual=False):
     retired.difference_update(active.values())
     # Missing or unfinished nodes are legitimate inventory. Only observed native slots earn a delivery row.
     rows, incomplete = [], {}
+    source_depth = _source_depth_by_node(project, state)
+    saved_rows = {row.get('node_id'): row for row in state.get('rows', [])}
+    resumable = {}
     slots = workspace.digest_slots([nodes[i] for i in active.values()])
     for group in packet['groups']:
         sid = group['id']
         if sid not in active:
             continue
         ident = active[sid]
+        draft = nodes[ident]['data']
+        if (not video_generation_records(draft) and not str(draft.get('prompt') or '').strip('\ufeff \t\r\n')
+                and not any(part.get('type') != 'Write' or str(part.get('text') or '').strip('\ufeff \t\r\n')
+                            for line in draft.get('promptModel') or [] for part in line)):
+            resumable[sid] = ident
+            incomplete[sid] = '草稿正文为空，续用原节点'
+            continue
         try:
             if ('source_segment_ids' not in group or 'materials' not in group
                     or group.get('reference_keys') != [m['reference'][1:] for m in group['materials']]
@@ -562,12 +646,19 @@ def _sync_inventory(workspace, receipt, packet, source, faces, *, manual=False):
                 list(map(_media_kind, group['materials'])), _reference_models(), linked=True, read_source=True)
             rows.append(dict(source_segment_id=sid, node_id=ident, prompt=prompt, parameters=parameters,
                              native_mentions=mentions, ordered_media=ordered, position=nodes[ident]['position']))
+            source_depth[ident] = _depth_references(group)
         except (ValueError, KeyError, TypeError, IndexError) as exc:
             incomplete[sid] = str(exc)
+            if (ident not in source_depth and known_drafts.get(sid) == ident
+                    and (prior_row := saved_rows.get(ident)) and 'materials' in group):
+                recovered = _legacy_depth_for_node(group, prior_row, state.get('assets', {}))
+                if recovered:
+                    source_depth[ident] = recovered
     if workspace.read_canvas() != graph:
         raise ValueError('对齐期间画布已变化，请重新同步')
     state = {**state, **source, 'phase': 'canvas_synced', 'nodes': active, 'assets': assets, 'rows': rows,
-             'incomplete': incomplete, 'retired_nodes': sorted(retired)}
+             'incomplete': incomplete, 'resumable': resumable, 'retired_nodes': sorted(retired),
+             'source_depth_by_node': {ident: source_depth[ident] for ident in active.values() if ident in source_depth}}
     if 'video_assets' in state:
         state['video_assets'] = {k: i for k, i in state['video_assets'].items() if i in nodes}
     for field in ('creating', 'screenshots', 'readback_path'):
@@ -602,7 +693,8 @@ def _prepare_rebuild(project, workspace, packet, plan, groups, previous, state, 
         node = old_nodes[previous['nodes'][key]]
         if video_generation_records(node['data']) and not use_canvas_prompt:
             raise ValueError(f'{key} 已生成，须用 --rebuild-segment --use-canvas-prompt')
-        body = _source_body(group, node, graph, previous['assets'], slots[node['id']]) if use_canvas_prompt else group['prompt']
+        source_group = _prior_depth_group(group, previous.get('source_depth_by_node', {}).get(node['id'], []))
+        body = _source_body(source_group, node, graph, previous['assets'], slots[node['id']]) if use_canvas_prompt else group['prompt']
         rewritten.append({**group, 'prompt': body})
         names.setdefault(key, group['node_name'] + '｜重建-' + uuid4().hex[:12])
     if use_canvas_prompt:
@@ -656,7 +748,7 @@ def _sync_recreation_canvas(project, group_path, receipt, host_browser):
         packet = {'groups': _receipt_inventory_groups(state, receipt.get('segments', {})), 'canvas': canvas}
     url, project_id = canvas['target_url'], canvas['target_project_id']
     with open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))) as workspace:
-        synced = _sync_inventory(workspace, receipt, packet, source, set(), manual=True)
+        synced = _sync_inventory(workspace, receipt, packet, source, set(), manual=True, project=project)
     if source and digest(path) != source['group_sha256']:
         raise ValueError('对齐期间分组稿已变化，请重新同步')
     # Live evidence can rebind nodes, but cannot authorize a new supplemental product reference.
@@ -671,7 +763,7 @@ def _sync_recreation_canvas(project, group_path, receipt, host_browser):
         synced['missing_groups'] = missing
     else:
         synced.pop('missing_groups', None)
-    receipt.update(target_url=url, target_project_id=project_id)
+    receipt.update(target_url=url, target_project_id=project_id, canvas_file=resolve_canvas_file(canvas))
     write_json(project / DELIVERY_RECEIPT, receipt)
     return {'ok': True, 'mode': 'sync_canvas', 'written_draft_count': 0, 'nodes': synced['nodes'],
             'assets': synced['assets'], 'incomplete': synced['incomplete'],
@@ -701,11 +793,13 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             raise ValueError('预检期间分组稿已变化')
         all_groups = packet['groups']
         url, project_id = canvas['target_url'], canvas['target_project_id']
+        canvas_file = resolve_canvas_file(canvas)
         receipt = load_draft_receipt(project)
         previous = receipt.get('recreation', {})
         pending = receipt.get('recreation_pending')
-        if (receipt.get('target_url', url), receipt.get('target_project_id', project_id)) != (url, project_id):
-            raise ValueError('画布回执指向其他项目')
+        if ((receipt.get('target_url', url), receipt.get('target_project_id', project_id)) != (url, project_id)
+                or 'target_url' in receipt and validated_canvas_file(receipt.get('canvas_file')) != canvas_file):
+            raise ValueError('画布回执指向其他项目或画布文件')
         targets = selected_rebuild_groups(all_groups, rebuild_segments) if rebuild_segments else []
         scoped = bool(targets or (previous.get('phase') == 'canvas_synced'
                                  and (not append_revision or previous.get('group_sha256') == source['group_sha256'])))
@@ -727,10 +821,10 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             write_json(project / DELIVERY_RECEIPT, receipt)
 
         workspace = None
-        receipt.update(target_url=url, target_project_id=project_id)
+        receipt.update(target_url=url, target_project_id=project_id, canvas_file=canvas_file)
         if scoped and not pending:
             workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
-            previous = _sync_inventory(workspace, receipt, packet, source, required_faces)
+            previous = _sync_inventory(workspace, receipt, packet, source, required_faces, project=project)
         groups, unchanged_rows, prior = all_groups, {}, {}
         if changed_only and not scoped:
             groups, unchanged_rows, prior = _revision_scope(project, packet, previous)
@@ -738,7 +832,8 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
                 return {'ok': True, 'draft_count': len(all_groups), 'written_draft_count': 0,
                         'receipt_path': str(project / DELIVERY_RECEIPT)}
         if scoped:
-            groups = [g for g in all_groups if (g['id'] in targets if targets else g['id'] not in previous['nodes'])]
+            groups = [g for g in all_groups if (g['id'] in targets if targets else
+                      g['id'] not in previous['nodes'] or g['id'] in previous.get('resumable', {}))]
             if not groups:
                 save()
                 return {'ok': True, 'draft_count': len(previous['nodes']), 'written_draft_count': 0,
@@ -753,7 +848,9 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
                          (not changed_only or prior_hashes.get(key) == images[key]['sha256'])}
         if scoped or (append_revision and previous.get('group_sha256') != source['group_sha256']):
             state = receipt.setdefault('recreation_pending', {
-                **source, 'changed_only': changed_only, 'nodes': {},
+                **source, 'changed_only': changed_only,
+                'nodes': {g['id']: previous['resumable'][g['id']] for g in groups
+                          if scoped and not targets and g['id'] in previous.get('resumable', {})},
                 'assets': {key: node for key, node in previous.get('assets', {}).items() if key in reused_assets},
             })
         else:
@@ -848,6 +945,8 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             name, key = group['node_name'], group['id']
             if targets:
                 name = state['rebuild_names'][key]
+            elif scoped and key in previous.get('resumable', {}):
+                name = _label(_nodes(workspace.read_canvas())[state['nodes'][key]])
             elif name in prior_names:
                 name += '｜' + source['group_sha256'][:12]
             ident = _reuse_or_create(ui, state, 'nodes', key, name,
@@ -911,6 +1010,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
                 raise ValueError(f'刷新后人物源卡缺本图认证：{key}')
         models = _reference_models()
         rows = []
+        source_depth = previous.get('source_depth_by_node', {}).copy() if changed_only or scoped else {}
         for group in groups:
             ident = state['nodes'][group['id']]
             data, _, _, ordered = _collect(group, ident, graph, state['assets'], slots[ident])
@@ -928,6 +1028,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             rows.append({'source_segment_id': group['id'], 'node_id': ident, 'parameters': parameters,
                          'ordered_media': ordered, 'native_mentions': mentions, 'prompt': prompt,
                          'position': observed[ident]['position']})
+            source_depth[ident] = _depth_references(group)
             print('刷新回读', group['id'], len(ordered), flush=True)
         _fit(ui)
         rb_rel = (DELIVERY_RECEIPT.parent / '草稿回读' / f"recreation-{source['group_sha256'][:12]}").as_posix()
@@ -945,6 +1046,7 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
             state['retired_nodes'] = sorted(set(previous.get('retired_nodes', [])) |
                                             {previous['nodes'][key] for key in targets})
             state['incomplete'] = {k: v for k, v in previous.get('incomplete', {}).items() if k not in refreshed}
+            state['resumable'] = {k: v for k, v in previous.get('resumable', {}).items() if k not in refreshed}
         label_map = (
             {v: k for k, v in state['assets'].items()}
             | {v: k for k, v in state['nodes'].items()}
@@ -963,7 +1065,8 @@ def write_recreation(project, group_path, *, host_browser, append_revision=False
         )
         if digest(group_path) != source['group_sha256'] or digest(project / PLAN) != packet['plan_sha256']:
             raise ValueError('草稿写入期间本地分组稿或分段计划已变更，保留待核节点')
-        state.update(phase='after_refresh', rows=rows, readback_path=rb_rel, screenshots=layout_report['screenshots'])
+        state.update(phase='after_refresh', rows=rows, readback_path=rb_rel, screenshots=layout_report['screenshots'],
+                     source_depth_by_node={i: source_depth[i] for i in state['nodes'].values() if i in source_depth})
         if scoped and len(rows) != len(all_groups):
             state['phase'] = 'canvas_synced'
         if is_new_revision:

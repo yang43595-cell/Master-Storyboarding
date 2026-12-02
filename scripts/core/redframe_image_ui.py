@@ -142,7 +142,7 @@ class RedframeImageUI:
             raise ValueError('invalid image action timeout')
         self.page, self.project_id, self.canvas_id = page, _ident(project_id), _canvas_id(canvas_url)
         self.timeout = action_timeout_ms
-        self.workspace = workspace or RedframeWorkspace(page, project_id, canvas_file=canvas_file)
+        self.workspace = workspace or RedframeWorkspace(page, project_id, canvas_file=canvas_file, target_url=canvas_url)
         self._attempted = set()
         page.set_default_timeout(action_timeout_ms)
         page.set_default_navigation_timeout(30_000)

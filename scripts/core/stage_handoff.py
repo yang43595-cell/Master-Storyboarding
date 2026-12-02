@@ -217,7 +217,9 @@ def status(args: argparse.Namespace) -> dict[str, Any]:
         all_stages_complete = (
             not blockers
             and bool(steps)
-            and all(step.get("status") == "complete" for step in steps)
+            and all(step["status"] == "complete"
+                    or (step["action"] == "assets" and step["status"] == "not_applicable")
+                    for step in steps)
             and any(step.get("action") == "delivery" and step.get("status") == "complete" for step in steps)
         )
         next_skills = {step["skill"] for step in next_actions if "skill" in step}
@@ -353,6 +355,8 @@ def _route_existing_project(args, project):
                         inputs, routed=step,
                     )
                     next_action.update(context_id=context_id, handoff_path=card["path"])
+                    if "director_paths" in card:
+                        next_action["director_paths"] = card["director_paths"]
                 except (OSError, ValueError) as exc:
                     step.update(status="waiting", reason=str(exc))
                     continue
@@ -417,9 +421,9 @@ def _bind_routed_handoff(args, project, target_skill, authorization_id):
         ready = [step for step in steps if step["action"] in requested and step["status"] == "ready"]
         if not ready:
             reason = "；".join(step["reason"] for step in steps if step["status"] == "waiting")
-            raise context.StageContextError("视频或画布交接当前未就绪：" + reason)
+            raise context.StageContextError("视频或画布交接当前未就绪：" + (reason or "等待前置就绪或本阶段已完成"))
         if len(ready) > 1:
-            raise context.StageContextError("视频写稿和画布写入均有就绪范围；沿程序交接返回的对应 context_id 绑定")
+            raise context.StageContextError("有多个视频或画布任务已就绪；沿程序交接返回的对应 context_id 绑定")
         step = ready[0]
     from_skill = getattr(args, "from_skill", None)
     if from_skill and step.get("from_skill") != from_skill:
@@ -489,6 +493,10 @@ def _write_handoff_card(args, project, target_skill, current_stage, inputs, *, t
                                and routed.get("action") == "video"
                                and routed.get("workflow") == context.RECREATION_WORKFLOW)
     scope_fields = (*context._ROUTED_HANDOFF_SCOPE, "workflow")
+    scope = {key: routed[key] for key in scope_fields if key in routed} if routed else {}
+    scope_line = "- 程序交接范围：" + json.dumps(scope, ensure_ascii=False, separators=(",", ":"))
+    objective = getattr(args, "objective", None)
+    goal_line = f"- 本轮目标：{objective or (routed or {}).get('reason') or context._HANDOFF_DEFAULT_OBJECTIVE}"
     lines = [
         "# 下一阶段交接卡", "",
         *[f"- 导演已绑定输入：`{path}`" for path in director_paths],
@@ -502,11 +510,10 @@ def _write_handoff_card(args, project, target_skill, current_stage, inputs, *, t
            f"- 原片产品：按 `{context.ROOT / context.RECREATION_METHOD}#原片产品核对与制作分流` 核商品归属，"
            "沿开工记录使用本轮决定。自家产品尚未决定是否延续时，确认后再安排相关产品镜段。"]
           if routed and routed.get("workflow") == context.RECREATION_WORKFLOW else []),
-        f"- 本轮目标：{getattr(args, 'objective', None) or (routed or {}).get('reason') or context._HANDOFF_DEFAULT_OBJECTIVE}",
+        goal_line,
         f"- 本轮停止点：{getattr(args, 'stop_at', None) or '完成本职自查并交回回执，遇缺来源、授权或预算停止相关动作'}",
         ("- execution_mode: candidate_test；review_status: unreviewed；production_blocked: true。只试写，不生成、不发布、不采用。" if testing else "- 交接状态：上游当前输入的有效采用依据与依赖已核对。"),
-        *(["- 程序交接范围：" + json.dumps({key: routed[key] for key in scope_fields if key in routed},
-                                              ensure_ascii=False, separators=(",", ":"))] if routed else []), "",
+        *([scope_line] if routed else []), "",
         ("## 本轮未确认候选输入" if testing else "## 当前有效上游产物"), "",
         "- 语义自查：本卡未读取结论。沿用当前修订有效的检查结论，核对未决项及本阶段新增用途。独立审核仅在用户明确要求时执行。", "",
     ]
@@ -526,15 +533,11 @@ def _write_handoff_card(args, project, target_skill, current_stage, inputs, *, t
             path_line,
             f"  - sha256：`{context.digest(source) if testing else item['checksum']}`",
         ])
-    startup_requirement = (
-        "- `voiceover-to-video-script` 直接按其 Skill 的原始资料读取例外建立本段输入范围；不生成或校验 stage_startup.md。"
-        if target_skill == "voiceover-to-video-script" else
-        "- 按根规则为已授权的下一 Skill 建立执行者。统一入口在网站通过、编导整稿对话确认正式采用或有效自主采用后，按本轮范围继续；兼容人工流程沿其继续规则。创作新轮由专属生产 agent 准备并校验 stage_startup.md。"
-    )
+    startup_requirement = "- 按目标 Skill 读取本轮准确来源及阶段入口返回的 must_read，沿已授权范围执行。"
     kickoff = None if testing else context.load_kickoff(project)
     task_context = context._CONTEXT_ID.get()
     if target_skill == "creative-director" and not testing:
-        lines.append("- 编导开工：直接运行 `.venv/bin/python scripts/narrative_package.py init --project <业务项目> --revision R01 --title <片名>` 查看必读小抄并逐段落盘。")
+        lines.append("- 编导开工：直接运行 `.venv/bin/python scripts/narrative_package.py init --project <业务项目> --revision R01 --objective <本轮创作目标>` 查看必读小抄并逐段落盘。")
     if local_recreation_prompt:
         if routed.get("pending_asset_bindings"):
             lines.append("- 待补资产退回资产阶段。本地提示词按计划用途先写，挂图并核对后交画布。")
@@ -557,13 +560,13 @@ def _write_handoff_card(args, project, target_skill, current_stage, inputs, *, t
         "", "## 接收约束", "",
         *([f"- 从 `{project / context.REQUEST_PATH}` 直接读取本轮 `kickoff`；已有决定随项目沿用，缺项只影响依赖它的动作。"] if kickoff else []),
         ("- 仅按独立测试授权继续候选试写；保留所有未核对事实和素材阻塞。视频 Skill 仍直接读取，不重建准备包。" if testing else startup_requirement),
-        *([f"- 准备、读取登记、产前检查和需要的审核包沿本任务 `--context-id {task_context}`；使用原执行者和任务 ID。"]
-          if task_context and target_skill in context.TASK_HANDOFF_SKILLS else []),
+        *([f"- 续跑交接沿本任务 `handoff --to-skill {target_skill} --context-id {task_context}`。"]
+          if task_context and routed else []),
         ("- 只按段号取编导源 JSON 的必要内容，复用上下文中已读的同版范围。编导 Markdown 留作人审。"
          if local_recreation_prompt else "- 编导交接须实际读准确正文、核来源和本轮自查结论；关键发现及未核范围复用现有任务记录，程序 ok 不代表叙事充分。"),
         "- 创作新轮使用干净的专属执行者，同轮返修可续用。核对仓库、规则和执行环境。用户明确要求时才单独审核。",
         "- 图片沿有效确认输出消费。同用途复用已有观察，版本或用途变化时定向实看。资产人审和下游补图自主采用各用原入口。",
-        ("- 只消费以上未确认候选及准确稳定 ID；不得读取旧案例答案，不得写入确认记录。" if testing else "- 只消费以上有效采用产物及其稳定 ID；不得读取旧生产对话或未列入启动包的历史内容。"),
+        ("- 只消费以上未确认候选及准确稳定 ID；不得读取旧案例答案，不得写入确认记录。" if testing else "- 只消费以上有效采用产物及其稳定 ID，按当前阶段补读适用的准确来源。"),
         "- 本交接不等于下一阶段已启动，也不替代下一阶段的输入门禁。", "",
     ])
     if asset_batch:
@@ -572,11 +575,27 @@ def _write_handoff_card(args, project, target_skill, current_stage, inputs, *, t
     content = "\n".join(lines)
     if len(content.encode("utf-8")) > context.LIMITS["handoff"]:
         content = "\n".join(relative_paths.get(line, line) for line in lines)
+    compact_scope = (scope.get("workflow") == context.RECREATION_WORKFLOW and scope.get("segment_ids")
+                     and len(content.encode("utf-8")) > context.LIMITS["handoff"])
+    if compact_scope:
+        count = len(scope["segment_ids"])
+        shortened = {scope_line: f"- 程序交接范围：{count} 段，完整 segment_ids 见本次 CLI 输出。"}
+        if not objective:
+            shortened[goal_line] = "- 本轮目标：按本次程序交接的准确段号执行，详情见 CLI 输出的 reason。"
+        lines = [shortened.get(line, relative_paths.get(line, line))
+                 for line in lines if not line.startswith("- 导演已绑定输入：")]
+        if director_paths:
+            lines.insert(2, "- 导演已绑定输入：准确路径见本次 CLI 输出的 director_paths。")
+        content = "\n".join(lines)
     report = context.validate_text("handoff", output, content)
     context.write_text_if_changed(output, content)
     report["from_stage"] = current_stage
     report["to_skill"] = target_skill
     report["artifact_ids"] = [item["artifact_id"] for item in inputs]
+    if compact_scope:
+        report.update(segment_ids=scope["segment_ids"], reason=routed["reason"])
+        if director_paths:
+            report["director_paths"] = director_paths
     if asset_batch:
         report.update(context._asset_batch_dispatch(project, args, asset_batch, output, kickoff))
     if testing:

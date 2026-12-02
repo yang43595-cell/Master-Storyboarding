@@ -269,13 +269,18 @@ def test_image_create_recreation_groups_and_rename_canvas_cli_enforce_title(tmp_
     groups_path = proj / recreation_package.GROUPS
     _, resolved_canvas = recreation_groups(proj, groups_path, for_write=True)
     assert resolved_canvas["canvas_title"] == "进行中/都在看我/碳酸"
+    req_data["kickoff"]["canvas"]["completion_status"] = "定稿"  # Legacy stale title metadata.
+    write_json(proj / REQUEST_PATH, req_data)
+    original_request = (proj / REQUEST_PATH).read_bytes()
 
     events: list[str] = []
+    persist = False
 
     class FakeSessionUI:
         def __init__(self) -> None:
             self.title = "进行中/都在看我/碳酸"
             self.page = type("P", (), {"reload": lambda _self, **_kw: events.append("reload")})()
+            self.workspace = type("W", (), {"read_canvas": lambda _self: events.append("read-canvas")})()
 
         def close_dialog(self) -> None:
             events.append("close_dialog")
@@ -287,7 +292,7 @@ def test_image_create_recreation_groups_and_rename_canvas_cli_enforce_title(tmp_
 
         def read_canvas_title(self) -> str:
             events.append("read")
-            return self.title
+            return self.title if persist else "进行中/都在看我/碳酸"
 
     @contextmanager
     def fake_session(_hb, *, project_id: str, canvas_url: str):
@@ -298,16 +303,22 @@ def test_image_create_recreation_groups_and_rename_canvas_cli_enforce_title(tmp_
     monkeypatch.setattr(image_ui_mod, "image_browser_session", fake_session)
 
     capsys.readouterr()
-    rc = redframe_draft.rename_canvas_cli(
-        ["--project", str(proj), "--completion-status", "定稿"],
-        host_browser=True,
-    )
+    rename = ["--project", str(proj), "--completion-status", "定稿"]
+    assert redframe_draft.rename_canvas_cli([*rename, "--preflight"], host_browser=True) == 0
+    assert not events and (proj / REQUEST_PATH).read_bytes() == original_request
+    assert redframe_draft.rename_canvas_cli(rename, host_browser=True) == 2
+    assert (proj / REQUEST_PATH).read_bytes() == original_request
+    events.clear()
+    capsys.readouterr()
+    persist = True
+    rc = redframe_draft.rename_canvas_cli(rename, host_browser=True)
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
     assert out["canvas_title"] == "定稿/都在看我/碳酸"
-    assert events == ["close_dialog", "ensure:定稿/都在看我/碳酸", "reload", "read"]
+    assert events == ["close_dialog", "read-canvas", "ensure:定稿/都在看我/碳酸", "reload", "read", "read-canvas"]
     assert load_kickoff(proj)["canvas"]["canvas_title"] == "定稿/都在看我/碳酸"
+    assert "completion_status" not in read_json(proj / REQUEST_PATH)["kickoff"]["canvas"]
     # Groups file remains valid after flipping canvas_title to 定稿!
     _, resolved_after = recreation_groups(proj, groups_path, for_write=True)
     assert resolved_after["canvas_title"] == "定稿/都在看我/碳酸"

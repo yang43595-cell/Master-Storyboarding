@@ -198,6 +198,10 @@ def _resolve_materials(ctx: dict[str, Any], specs: list[dict[str, Any]], source_
                 "sha256": str(hit["sha256"]),
                 "source_shot_ids": shot_ids,
             }
+            if kind == "image" and (hit.get("requires_face_certification")
+                                    or item.get("requires_face_certification")
+                                    or ("上脸膜态" in abs_p.parts and hit.get("role") == "state")):
+                mat_entry["requires_face_certification"] = True
             if hit.get("role") in {"action", "technique"} and hit.get("action_key"):
                 mat_entry["action_references"] = [
                     {"shot_id": s, "action_key": str(hit["action_key"])} for s in shot_ids
@@ -305,8 +309,11 @@ def _resolve_materials(ctx: dict[str, Any], specs: list[dict[str, Any]], source_
                 "entity_ids": list(item.get("entity_ids") or [ast_part]),
                 "path": str(resolved["path"]), "sha256": str(resolved["sha256"]),
                 "source_shot_ids": shot_ids,
-                "requires_face_certification": bool(item.get("requires_face_certification", default_face)),
             }
+            is_layout = is_featureless_layout_material(resolved if default_face else base_entry)
+            base_entry["requires_face_certification"] = not is_layout and (
+                default_face or item.get("requires_face_certification") is True
+            )
             if item.get("state_id"):
                 base_entry["state_id"] = str(item["state_id"])
             materials.append(base_entry)
@@ -791,6 +798,8 @@ def _init(project, out_path, args):
             for m in old_seg.get("materials") or []:
                 if m.get("product_reference_id"):
                     specs.append({"ref": f"PROD:{m['product_reference_id']}", "role": m["role"], "source_shot_ids": m.get("source_shot_ids")})
+                    if "requires_face_certification" in m:
+                        specs[-1]["requires_face_certification"] = m["requires_face_certification"]
                 elif m.get("artifact_id"):
                     aid = str(m["artifact_id"])
                     if aid not in ctx["supplements"]:

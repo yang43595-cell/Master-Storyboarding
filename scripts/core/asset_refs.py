@@ -26,6 +26,7 @@ from .project_kickoff import load_kickoff
 
 if __package__ in {"scripts.core", "core"}:
     from .acceptance_rules import (  # type: ignore
+        VARIANT,
         artifact_is_adopted,
         artifact_is_confirmed,
         current_narrative as _rules_current_narrative,
@@ -47,6 +48,7 @@ if __package__ in {"scripts.core", "core"}:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from core.acceptance_rules import (  # type: ignore
+        VARIANT,
         artifact_is_adopted,
         artifact_is_confirmed,
         current_narrative as _rules_current_narrative,
@@ -301,11 +303,19 @@ def _decision_issues_for_request(root: Path, request: str) -> list[str]:
 
 def _apply_output_decisions(root: Path, images: dict[str, dict]) -> None:
     decisions, _ = _output_decisions(root)
+    pending = _variant_output_baselines(root)
     for asset_id, image in images.items():
         available: list[dict] = []
         unavailable: list[dict] = []
+        pending_variant = False
         for original in image.get("outputs", []):
             output = dict(original)
+            if output.get("sha256") in pending.get(asset_id, []):
+                output["applicability"] = {"status": "unavailable", "source": VARIANT.as_posix(),
+                                           "reason": "变体待替换的源项目已确认图"}
+                unavailable.append(output)
+                pending_variant = True
+                continue
             decision = decisions.get((asset_id, str(output.get("output_id") or "")))
             if decision is None:
                 output["applicability"] = {"status": "available", "source": "confirmation"}
@@ -332,7 +342,13 @@ def _apply_output_decisions(root: Path, images: dict[str, dict]) -> None:
             # Confirmation history remains attached to the unavailable outputs,
             # but this asset has no output that the current project may use.
             image["status"] = "unavailable"
-            image["availability_reason"] = "all_confirmed_outputs_rejected"
+            image["availability_reason"] = (
+                "variant_replacement_pending" if pending_variant else "all_confirmed_outputs_rejected")
+
+
+def _variant_output_baselines(root):
+    path = root / VARIANT
+    return _read(path).get("pending_asset_output_hashes", {}) if path.is_file() else {}
 
 
 def _confirmation_evidence(path: Path, cache: dict) -> tuple[dict | None, dict]:
@@ -553,6 +569,7 @@ def registered_output_snapshot(root: Path, entry: dict, *, file_digest=None, inc
             return None
         assets = json.loads(raw.decode('utf-8-sig'))['assets']
         returns = {} if include_discarded else _returned_candidates(root)
+        pending = {} if include_discarded else _variant_output_baselines(root)
         confirmation_cache = {}
         for asset in assets:
             if asset.get('status') != 'confirmed':
@@ -562,6 +579,8 @@ def registered_output_snapshot(root: Path, entry: dict, *, file_digest=None, inc
                 selected = _confirmed_output(root, key[0], output, confirmation_cache=confirmation_cache,
                                              file_digest=file_digest, legacy=legacy)
                 if selected and _was_returned(root, key[0], selected, returns):
+                    continue
+                if selected and selected.get("sha256") in pending.get(key[0], []):
                     continue
                 decision = decisions.get(key, {})
                 if not selected and decision.get("status") == "rejected" and decision.get("discarded_path"):
@@ -715,7 +734,7 @@ def confirmed_images(root: Path, *, requests: Iterable[str] | None = None, file_
         }
     _apply_output_decisions(root, result)
     for asset_id, image in result.items():
-        if scope.get(asset_id) is not None and image["status"] == "unavailable":
+        if scope.get(asset_id) is not None and image.get("availability_reason") == "all_confirmed_outputs_rejected":
             image["availability_reason"] = "requested_outputs_rejected"
     return result
 

@@ -108,8 +108,8 @@ def _local_file(root, relative, *, require_file=True):
     return resolved
 
 
-def resolve_product_pack(product, *, for_registration=False, include_evidence=False):
-    """Verify the pinned manifest and the files allowed for the selected usage."""
+def resolve_product_pack(product, *, for_registration=False, include_evidence=False, brief_only=False):
+    """Verify the pinned manifest and applicable files, or just its brief for text planning."""
     if not product:
         return None
     validate_selection(product, for_registration=for_registration)
@@ -163,6 +163,8 @@ def resolve_product_pack(product, *, for_registration=False, include_evidence=Fa
             raise ValueError(f"产品参考包条目的用途、来源或 SHA-256 无效：{item['id']}")
         if usage not in usages:
             continue
+        if brief_only and role != "brief":
+            continue
         file = _local_file(root, item["path"])
         if file.suffix.lower() not in _ROLE_FORMATS[role]:
             raise ValueError(f"产品参考包文件格式与参考职责不符：{file}")
@@ -170,6 +172,8 @@ def resolve_product_pack(product, *, for_registration=False, include_evidence=Fa
             raise ValueError(f"产品参考包文件 SHA-256 不符：{file}")
         selected.append({**item, "path": str(file)})
     if not selected:
+        if brief_only:
+            raise ValueError(f"产品参考包没有适用 {usage} 的 PRODUCT_BRIEF：{path}")
         raise ValueError(f"产品参考包没有适用 {usage} 的参考：{path}")
     result = {"product_id": product_id, "product_name": name, "aliases": aliases, "revision": revision, "usage": usage,
               "manifest_path": str(path), "manifest_sha256": manifest_hash, "references": selected, "gaps": gaps}

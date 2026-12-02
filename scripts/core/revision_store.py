@@ -16,9 +16,11 @@ from .io import (
     canonical_json_bytes,
     project_locked,
     read_json,
+    read_transaction_record,
     recover_transactions as _io_recover_transactions,
     sha256_file,
     utc_now,
+    validate_transaction_intent,
     write_bytes,
     write_json,
 )
@@ -251,34 +253,39 @@ def inspect_revision_status(
         blockers.append(f"活动变更状态未知：{exc}")
     transaction_rows = []
     tx_root = project / TRANSACTION_ROOT
-    if tx_root.exists() and not tx_root.is_dir():
-        blockers.append("revision_transactions 不是目录；事务状态未知")
+    if tx_root != tx_root.resolve() or (tx_root.exists() and not tx_root.is_dir()):
+        blockers.append(f"事务根目录无效：{tx_root}")
     elif tx_root.is_dir():
         for folder in sorted(tx_root.iterdir()):
             if not folder.is_dir():
                 continue
             row = {"transaction_id": folder.name, "state": "unknown", "anomalies": []}
             try:
+                if folder.is_symlink():
+                    raise RevisionControlError(f"事务目录不得使用符号链接：{folder}")
                 transaction, intent, result = (
-                    read_json_fn(path) if path.is_file() else None
+                    read_transaction_record(path, read_json_fn)
                     for path in (folder / name for name in ("transaction.json", "commit_intent.json", "result.json"))
                 )
-                if not isinstance(transaction, dict):
-                    row["anomalies"].append("transaction.json 缺失/无效")
-                if intent is not None and not isinstance(intent, dict):
-                    row["anomalies"].append("commit_intent.json 无效")
-                if isinstance(intent, dict) and not isinstance(result, dict):
-                    row["anomalies"].append("已有 commit intent 但无 result；需显式恢复")
-                if result is None and intent is None:
-                    row["state"] = "prepared_without_intent"
-                elif isinstance(result, dict) and result.get("state") == "aborted" and intent is None:
+                if transaction is not None and transaction.get("transaction_id") != folder.name:
+                    row["anomalies"].append(f"事务编号与目录不一致：{folder / 'transaction.json'}")
+                if intent is not None and transaction is not None:
+                    validate_transaction_intent(folder / "commit_intent.json", transaction, intent)
+                result_state = (result or {}).get("state")
+                if result_state == "aborted" and intent is None:
                     row["state"] = "aborted"
-                elif isinstance(result, dict) and result.get("state") == "committed" and isinstance(intent, dict):
+                elif result_state == "committed" and intent is not None and transaction is not None:
                     row["state"] = "committed"
+                elif result_state in ("aborted", "committed"):
+                    row["anomalies"].append(f"事务结果与提交意图不一致：{folder / 'result.json'}")
+                elif intent is None:
+                    row["state"] = "prepared_without_intent"
+                elif transaction is None:
+                    row["anomalies"].append(f"已有提交意图但缺少事务记录：{folder / 'transaction.json'}")
                 else:
-                    row["anomalies"].append("事务结果与提交意图不一致")
+                    row["anomalies"].append("已有 commit intent 但无终态 result；需显式恢复")
             except (OSError, ValueError) as exc:
-                row["anomalies"].append(f"事务记录不可读：{exc}")
+                row["anomalies"].append(str(exc))
             if row["anomalies"]:
                 row["state"] = "anomalous"
                 blockers.extend(f"事务 {folder.name}：{problem}" for problem in row["anomalies"])

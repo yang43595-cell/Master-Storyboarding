@@ -13,10 +13,11 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.core.artifacts import cache_file_digests, project_path
-from scripts.core.io import read_json, sha256_file
+from scripts.core.draft_delivery import DELIVERY_RECEIPT
+from scripts.core.io import read_json, sha256_file, sha256_json
 from scripts.core.media_types import MEDIA_EXTENSIONS
-from scripts.core.project_kickoff import load_project_request
-from scripts.core.redframe_image_ui import _canvas_id
+from scripts.core.project_kickoff import canvas_target_identity, load_project_request
+from scripts.core.redframe_workspace import validated_canvas_file
 
 
 _FAILURE_STATES = ("failed", "cancelled", "canceled", "rejected", "platform_rejected")
@@ -30,7 +31,7 @@ def _native_id(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value))
 
 
-def _read_receipt(project, path, canvas):
+def _read_receipt(project, path, canvas, *, delivery=False):
     path = project_path(project, path)
     if not path.is_relative_to(project):
         raise ValueError(f"回执须在准确项目内：{path}")
@@ -38,25 +39,43 @@ def _read_receipt(project, path, canvas):
     if not isinstance(receipt, dict):
         raise ValueError(f"回执不是 JSON 对象：{path}")
     targets = [receipt[key] for key in ("target_url", "canvas_url") if key in receipt]
-    if (not targets or any(target != canvas["target_url"] for target in targets)
-            or ("target_project_id" in receipt and receipt["target_project_id"] != canvas["target_project_id"])):
-        raise ValueError(f"回执与项目登记的目标画布或项目 ID 不符：{path}")
+    if targets or not (delivery and isinstance(receipt.get("draft_receipts"), dict)):
+        if (not targets or any(target != canvas["target_url"] for target in targets)
+                or ("target_project_id" in receipt and receipt["target_project_id"] != canvas["target_project_id"])
+                or validated_canvas_file(receipt.get("canvas_file")) != canvas["canvas_file"]):
+            raise ValueError(f"回执与项目登记的目标画布或项目 ID 不符（含 canvas_file）：{path}")
     return receipt, path.relative_to(project).as_posix()
 
 
-def _delivery_scope(delivery):
+def _delivery_scope(delivery, canvas):
     rows = delivery.get("segments", delivery.get("drafts"))
+    from_drafts = rows is None and isinstance(delivery.get("draft_receipts"), dict)
+    if from_drafts:
+        rows = []
+        for key, item in delivery["draft_receipts"].items():
+            binding = item.get("binding") if isinstance(item, dict) else None
+            if not isinstance(binding, dict) or sha256_json(binding) != key:
+                raise ValueError("原创草稿回执的段号绑定无法核对")
+            if (binding.get("target_url") == canvas["target_url"]
+                    and binding.get("target_project_id") == canvas["target_project_id"]
+                    and validated_canvas_file(binding.get("canvas_file")) == canvas["canvas_file"]
+                    and item.get("phase") in ("node_observed", "readback_complete")):
+                rows.append({"segment_id": binding.get("segment_id"), "node_id": item.get("node_id")})
+    elif delivery.get("target_project_id") != canvas["target_project_id"]:
+        raise ValueError("交付回执或冻结交付缺少准确项目 ID")
     if not isinstance(rows, list) or not rows:
         raise ValueError("交付回执或冻结交付须有段号与节点映射")
-    segments, nodes = {}, {}
+    segments, nodes = defaultdict(set), {}
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("交付段记录无效")
         segment = row.get("source_segment_id", row.get("segment_id"))
         node = row.get("node_id")
-        if not _text(segment) or not _native_id(node) or segment in segments or node in nodes:
-            raise ValueError("交付段号和节点必须准确、一一对应")
-        segments[segment] = node
+        if (not _text(segment) or not _native_id(node)
+                or (not from_drafts and (segment in segments or node in nodes))
+                or (node in nodes and nodes[node] != segment)):
+            raise ValueError("交付节点必须准确且只能对应一个段号")
+        segments[segment].add(node)
         nodes[node] = segment
     return segments, nodes
 
@@ -104,7 +123,7 @@ def _recorded_output(row, receipt, node, project_id):
     if poll_issue == "conflicting_terminal_status":
         return None, poll_issue
     phase, state = row.get("phase", row.get("status")), row.get("platform_state")
-    if not (phase == "download_decoded" and state in (None, "succeeded")
+    if not (phase in ("download_decoded", "output_observed") and state in (None, "succeeded")
             or state == "succeeded" and phase in (None, "succeeded", "task_observed")):
         return None, "completion_unverified"
     if row.get("decode_passed") is False or poll_issue:
@@ -121,7 +140,8 @@ def _recorded_output(row, receipt, node, project_id):
     if expected_sha is not None and (not isinstance(expected_sha, str)
                                      or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)):
         return None, "output_hash_unverified"
-    return {"task_id": task, "workspace_output": raw_path, "sha256": expected_sha}, None
+    return {"task_id": task, "workspace_output": raw_path, "sha256": expected_sha,
+            "completion_evidence": "download_decoded" if phase == "download_decoded" else "output_observed"}, None
 
 
 def _local_file(project, former_root, row, output, file_digest):
@@ -149,7 +169,7 @@ def _local_file(project, former_root, row, output, file_digest):
     return {**item, "status": "hash_mismatch"}
 
 
-def reconcile(project, delivery, receipts=(), *, recorded=(), former_root=None):
+def reconcile(project, delivery=DELIVERY_RECEIPT, receipts=(), *, recorded=(), former_root=None):
     """Report evidence for the selected scope, without mutating any record."""
     project = Path(project).resolve()
     if former_root is not None:
@@ -161,11 +181,9 @@ def reconcile(project, delivery, receipts=(), *, recorded=(), former_root=None):
     if (not isinstance(canvas, dict) or canvas.get("platform") != "redframe"
             or not _text(canvas.get("target_url")) or not _native_id(canvas.get("target_project_id"))):
         raise ValueError("项目需求须登记准确的红帧画布和项目 ID")
-    _canvas_id(canvas["target_url"])
-    baseline, delivery_ref = _read_receipt(project, delivery, canvas)
-    if baseline.get("target_project_id") != canvas["target_project_id"]:
-        raise ValueError("交付回执或冻结交付缺少准确项目 ID")
-    segments, nodes = _delivery_scope(baseline)
+    canvas = canvas_target_identity(canvas)
+    baseline, delivery_ref = _read_receipt(project, delivery, canvas, delivery=True)
+    segments, nodes = _delivery_scope(baseline, canvas)
 
     file_digest = cache_file_digests(read_digest=sha256_file, check_for_changes=True)
     results, failures, review = defaultdict(list), defaultdict(set), []
@@ -175,7 +193,7 @@ def reconcile(project, delivery, receipts=(), *, recorded=(), former_root=None):
         for segment, row in _receipt_segments(receipt, nodes):
             node = row.get("node_id")
             evidence = {"segment_id": segment, "node_id": node, "source_receipt": ref}
-            if not _text(segment) or segment not in segments or segments[segment] != node:
+            if not _text(segment) or node not in segments.get(segment, ()):
                 review.append({**evidence, "reason": "segment_node_mismatch"})
                 continue
             observed.add(segment)
@@ -207,7 +225,8 @@ def reconcile(project, delivery, receipts=(), *, recorded=(), former_root=None):
                            "source_receipts": sorted({item["source_receipt"] for item, _ in references})})
             continue
         best = min((item for item, _ in references), key=lambda item: (
-            item["local_file"]["status"] != "verified", item["sha256"] is None, item["source_receipt"]))
+            item["local_file"]["status"] != "verified", item["completion_evidence"] != "download_decoded",
+            item["sha256"] is None, item["source_receipt"]))
         if failed := failures.get((best["segment_id"], best["node_id"], task)):
             review.append({"task_id": task, "reason": "conflicting_terminal_status",
                            "source_receipts": sorted(failed | {item["source_receipt"] for item, _ in references})})
@@ -217,7 +236,7 @@ def reconcile(project, delivery, receipts=(), *, recorded=(), former_root=None):
                         "source_receipts": sorted({item["source_receipt"] for item, _ in references})})
 
     review_by_value = {json.dumps(item, ensure_ascii=False, sort_keys=True): item for item in review}
-    return {"target_url": canvas["target_url"], "target_project_id": canvas["target_project_id"],
+    return {**canvas,
             "delivery": delivery_ref, "segments_without_receipts": sorted(set(segments) - observed),
             "historical_outputs": sorted(outputs, key=lambda item: (item["segment_id"], item["task_id"])),
             "needs_review": [review_by_value[key] for key in sorted(review_by_value)],
@@ -227,7 +246,8 @@ def reconcile(project, delivery, receipts=(), *, recorded=(), former_root=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, type=Path)
-    parser.add_argument("--delivery", required=True, type=Path, help="现有交付回执或冻结交付 JSON")
+    parser.add_argument("--delivery", default=DELIVERY_RECEIPT, type=Path,
+                        help="现有交付回执或冻结交付 JSON，默认项目的画布交付回执")
     parser.add_argument("--receipt", default=[], action="append", type=Path, help="已有生成回执，可重复")
     parser.add_argument("--recorded", action="append", default=[], type=Path, help="交付记录已引用的生成回执，可重复")
     parser.add_argument("--former-root", type=Path, help="归档前准确的绝对项目根，仅用于找回本地文件")

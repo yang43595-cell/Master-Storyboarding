@@ -471,18 +471,37 @@ def written_prompts(root, entry, plan):
     return prompts, None, same_plan
 
 
+def _segment_intervals(segment_ids):
+    intervals = []
+    first_id = last_id = previous = None
+    for segment_id in segment_ids:
+        suffix = re.fullmatch(r"(.*?)([0-9]+)", segment_id)
+        current = (suffix[1], len(suffix[2]), int(suffix[2])) if suffix else None
+        if not (current and previous and current[:2] == previous[:2] and current[2] == previous[2] + 1):
+            if first_id is not None:
+                intervals.append(first_id if first_id == last_id else f"{first_id}–{last_id}")
+            first_id = segment_id
+        last_id, previous = segment_id, current
+    if first_id is not None:
+        intervals.append(first_id if first_id == last_id else f"{first_id}–{last_id}")
+    return "、".join(intervals)
+
+
 def group_steps(steps):
-    grouped = {}
+    grouped, reasons = {}, {}
     for step in steps:
         key = (step["action"], step["status"])
         if key not in grouped:
             grouped[key] = step.copy()
             grouped[key]["segment_ids"] = []
+            reasons[key] = {}
         grouped[key]["segment_ids"].extend(step["segment_ids"])
+        reasons[key].setdefault(step["reason"], []).extend(step["segment_ids"])
         if "pending_asset_bindings" in step:
             grouped[key].setdefault("pending_asset_bindings", {}).update(step["pending_asset_bindings"])
-        if step["reason"] not in grouped[key]["reason"]:
-            grouped[key]["reason"] += "；" + step["reason"]
+    for key, step in grouped.items():
+        if len(step["segment_ids"]) > 1:
+            step["reason"] = "；".join(f"{_segment_intervals(ids)}：{reason}" for reason, ids in reasons[key].items())
     return list(grouped.values())
 
 
@@ -557,7 +576,7 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
             skill="voiceover-to-video-script",
             from_skill="depth-guided-recreation",
             status="ready",
-            reason=prompt_issue or f"按 {PLAN} 的 {sid} 直接写词",
+            reason=prompt_issue or f"按 {PLAN} 的指定段号直接写词",
             segment_ids=[sid],
             artifact_ids=[entry["artifact_id"]],
         )
@@ -658,7 +677,7 @@ def segment_steps(root, narrative, entry, *, plan=None, kickoff=None, asset_imag
                         or any("@" + k not in prompt for k in segment_reference_keys(row))
                         or any(dialogue[k]["text"] not in prompt for k in row["dialogue_ids"])
                     ):
-                        step["reason"] = f"{sid} 提示词须补齐参考或原对白"
+                        step["reason"] = "提示词须补齐参考或原对白"
                     else:
                         step.update(status="complete", reason="本地提示词已写，待补挂资产" if pending else "分段提示词已交稿")
                         if packaging and not pending:
