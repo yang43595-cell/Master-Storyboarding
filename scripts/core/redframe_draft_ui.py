@@ -1,7 +1,7 @@
 """Shared Redframe video draft UI controls and Seedance canvas node helpers."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import hashlib
 from itertools import combinations, permutations
@@ -15,7 +15,7 @@ from .prompt_body import reference_aliases as _aliases
 from .media_types import MEDIA_EXTENSIONS
 from .native_references import redframe_reference_labels
 from .redframe_image_ui import ImageUIError, RedframeImageUI, _ident
-from .redframe_workspace import NativeTag, RedframeWorkspace, _canvas_id, block_media_preloads, video_generation_records
+from .redframe_workspace import NativeTag, RedframeWorkspace, _canvas_id, block_media_preloads, suspend_dom_image_preloads, video_generation_records
 
 _SEEDANCE_MODEL = ['volcengineArkVideo', 'doubao-seedance-2-5-260628']
 _SEEDANCE_REFERENCE_MODE = ['imageReference:30', 'videoReference:10', 'audioReference:10']
@@ -121,13 +121,17 @@ def _native_content(ident, data, media, kinds, models, *, linked=False, read_sou
 
 
 @contextmanager
-def open_workspace(host_browser, target_url, project_id, *, canvas_file=None, block_media_preload: bool = True):
+def open_workspace(host_browser, target_url, project_id, *, canvas_file=None, block_media_preload: bool = True,
+                   image_preload_scope: ExitStack | None = None):
     _canvas_id(target_url)
-    with host_browser(redframe=True) as context:
+    routes = image_preload_scope if image_preload_scope is not None else ExitStack()
+    with host_browser(redframe=True) as context, routes:
         page = context.new_page()
         workspace = RedframeWorkspace(page, project_id, canvas_file=canvas_file, target_url=target_url)
         if block_media_preload:
             block_media_preloads(page)
+        if image_preload_scope is not None:
+            routes.enter_context(suspend_dom_image_preloads(page))
         page.goto(target_url, wait_until='domcontentloaded', timeout=15000)
         yield workspace
 

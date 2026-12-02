@@ -866,7 +866,10 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         required_faces = {ref["key"] for draft in plan["drafts"] for ref in draft["references"]
                           if ref["requires_face_certification"]}
 
-        workspace = session.enter_context(open_workspace(host_browser, url, project_id, **canvas_file_kwargs(resolve_canvas_file(canvas))))
+        image_preloads = ExitStack()
+        workspace = session.enter_context(open_workspace(
+            host_browser, url, project_id, image_preload_scope=image_preloads,
+            **canvas_file_kwargs(resolve_canvas_file(canvas))))
         page = workspace.page
         page.set_viewport_size({"width": 2480, "height": 1660})
         page.get_by_role("button", name="适应视图", exact=True).wait_for(timeout=60000)
@@ -1152,6 +1155,8 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             if (obs_nodes.get(nid) or {}).get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
             and _image_output_path(obs_nodes[nid])
         }
+        image_preloads.close()
+        _reload(ui)
         layout_report = verify_and_capture_layout(
             page,
             asset_ids=managed_asset_set,

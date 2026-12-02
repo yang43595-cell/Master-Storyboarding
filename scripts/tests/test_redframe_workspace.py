@@ -1,10 +1,13 @@
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import shutil
 import subprocess
 from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
@@ -200,14 +203,19 @@ def test_attachment_requires_native_slot_path_in_its_own_node(path):
     assert page.calls == []
 
 
-def test_canvas_write_failure_is_not_replayed():
+@pytest.mark.parametrize(('timeout', 'read_budget', 'write_budget'), [
+    (1000, 8000, 30000), (4000, 8000, 32000), (1000, 60000, 60000),
+])
+def test_canvas_write_failure_is_not_replayed(timeout, read_budget, write_budget):
     canvas = {'toonflowCanvas': True, 'nodes': [], 'edges': []}
     page = PageReplies({'results': [{'status': 503, 'error': 'http', 'phase': 'write',
                                      'before_write': {'status': 200, 'error': None, 'phase': 'before_write'}}]})
     with pytest.raises(RedframeWorkspaceError, match='canvas save failed at write') as error:
-        RedframeWorkspace(page, 'project').write_canvas(canvas, canvas)
+        RedframeWorkspace(page, 'project', request_timeout_ms=timeout,
+                          read_budget_ms=read_budget).write_canvas(canvas, canvas)
     assert error.value.status == 503
     assert [call['operation'] for call in page.calls] == ['write']
+    assert page.calls[0]['timeout'] == page.calls[0]['budget'] == write_budget
     assert page.calls[0]['payload'] == {'path': '画布1.json', 'expected': canvas, 'graph': canvas}
 
 
@@ -503,3 +511,114 @@ def test_structured_checkpoint_can_resume_without_formal_screenshots(tmp_path):
     assert not (tmp_path / directory / "formal_readback.json").exists()
     status = read_draft_delivery(tmp_path, canvas, source, list(state["nodes"]))
     assert len(status) == 19 and all(r["status"] == "resume" for r in status.values())
+
+
+class RoutingPage:
+    def __init__(self):
+        self.handlers = []
+        self.get_by_role = Mock()
+        self.set_viewport_size = Mock()
+
+    def route(self, pattern, handler):
+        assert pattern == '**/*'
+        self.handlers.append(handler)
+
+    def unroute(self, pattern, handler):
+        assert pattern == '**/*'
+        self.handlers.remove(handler)
+
+    def request(self, kind='image', url=REDFRAME_ORIGIN + '/canvas.png', method='GET'):
+        handlers = iter(reversed(self.handlers))
+        result = []
+        route = SimpleNamespace(request=SimpleNamespace(resource_type=kind, url=url, method=method),
+                                abort=lambda: result.append('abort'), continue_=lambda: result.append('load'))
+
+        def fallback():
+            handler = next(handlers, None)
+            if handler is None:
+                route.continue_()
+            else:
+                handler(route)
+
+        route.fallback = fallback
+        fallback()
+        outcome, = result
+        return outcome
+
+
+def test_suspend_dom_image_preloads_restores_previous_routes_on_error():
+    from scripts.core.redframe_workspace import block_media_preloads, suspend_dom_image_preloads
+
+    page = RoutingPage()
+    block_media_preloads(page)
+    original = page.handlers.copy()
+    with pytest.raises(RuntimeError, match='interrupted'):
+        with suspend_dom_image_preloads(page):
+            assert page.request() == page.request(url='https://cdn.example/other') == 'abort'
+            assert page.request('fetch') == page.request(method='POST') == 'load'
+            assert page.request(url='blob:https://example/id') == page.request(url='data:image/png,abc') == 'load'
+            assert page.request('media') == 'abort'
+            raise RuntimeError('interrupted')
+    assert page.handlers == original
+    assert page.request() == 'load'
+
+
+def test_write_creative_restores_images_and_reloads_before_capture(tmp_path, monkeypatch):
+    from scripts.core import redframe_creative as creative
+
+    page = RoutingPage()
+    events = []
+
+    def observe(event):
+        events.append((event, page.request()))
+
+    page.goto = lambda *a, **kw: observe('navigate')
+    page.reload = lambda *, wait_until, **kw: observe(wait_until)
+    host = lambda **kw: nullcontext(SimpleNamespace(new_page=lambda: page))
+    canvas = dict(target_url=REDFRAME_ORIGIN + '/#/workspace?canvasId=c', target_project_id='p', canvas_title='c')
+    group = dict(id='g', materials=[], node_name='draft')
+    packet = dict(groups=[group], revision=1, artifact_id='a', prompt_path='p', prompt_sha256='abc')
+    plan = dict(canvas_file='画布1.json', mode='creative', drafts=[dict(references=[])])
+    graph = dict(nodes=[], edges=[])
+
+    def create_draft(ui, state, field, key, *args, **kwargs):
+        observe('create')
+        graph['nodes'].append(dict(id='draft', type='remote-videoGenerationNode', data={}))
+        state[field][key] = 'draft'
+        return 'draft'
+
+    monkeypatch.setattr(creative, 'draft_delivery_lock', lambda _: nullcontext())
+    monkeypatch.setattr(creative, 'creative_packet', lambda _: (packet, canvas, dict(revision=1)))
+    monkeypatch.setattr(creative, 'creative_creation_plan', lambda *_: plan)
+    monkeypatch.setattr(creative, 'plan_bindings', lambda *_: {})
+    monkeypatch.setattr(creative, 'load_draft_receipt', lambda _: {})
+    monkeypatch.setattr(creative, 'read_draft_delivery', lambda *_: {})
+    monkeypatch.setattr(creative, 'RedframeVideoDraftUI', lambda *a, **kw: Mock(page=page, assert_target=Mock()))
+    monkeypatch.setattr(RedframeWorkspace, 'read_canvas', lambda self: graph)
+    monkeypatch.setattr(RedframeWorkspace, 'write_canvas', lambda *_: observe('write'))
+    monkeypatch.setattr(creative, '_reuse_or_create', create_draft)
+    monkeypatch.setattr(creative, '_position', lambda *_: None)
+    monkeypatch.setattr(creative, '_configure_creative', lambda *_: None)
+    monkeypatch.setattr(creative, '_digest_slots_batched', lambda *_: {'draft': []})
+    monkeypatch.setattr(creative, '_collect', lambda *_: (None, [], [], None))
+    monkeypatch.setattr(creative, '_freeze_creative_row', lambda *_: dict(node_id='draft'))
+    monkeypatch.setattr(creative, '_serialize_creative', lambda *_: ('prompt', []))
+    monkeypatch.setattr(creative, '_observed_creative_row', lambda *_: {})
+    monkeypatch.setattr(creative, 'compare_creative_readback', lambda *_: dict(ok=True))
+    monkeypatch.setattr(creative, '_checkpoint_structured_readback', lambda *_: observe('readback'))
+
+    class CaptureReached(Exception):
+        pass
+
+    def capture(current_page, **kw):
+        assert current_page is page
+        observe('capture')
+        raise CaptureReached
+
+    monkeypatch.setattr(creative, 'verify_and_capture_layout', capture)
+    with pytest.raises(CaptureReached):
+        creative.write_creative(tmp_path, host_browser=host)
+    assert events[0] == ('navigate', 'abort')
+    assert ('write', 'abort') in events
+    assert all(result == 'abort' for _, result in events[:-2])
+    assert events[-3:] == [('readback', 'abort'), ('domcontentloaded', 'load'), ('capture', 'load')]

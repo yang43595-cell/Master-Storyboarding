@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 from html.parser import HTMLParser
 import json
@@ -260,6 +261,24 @@ def block_media_preloads(page):
             pass
 
 
+@contextmanager
+def suspend_dom_image_preloads(page):
+    """Temporarily abort network image loads, preserving other registered routes."""
+    def handle(route):
+        req = route.request
+        if (req.method == 'GET' and req.resource_type == 'image'
+                and req.url.startswith(('http://', 'https://'))):
+            route.abort()
+        else:
+            route.fallback()
+
+    page.route('**/*', handle)
+    try:
+        yield
+    finally:
+        page.unroute('**/*', handle)
+
+
 class RedframeWorkspaceError(RuntimeError):
     def __init__(self, operation, attempts):
         self.attempts = attempts
@@ -347,7 +366,7 @@ class RedframeWorkspace:
         try:
             value = self.page.evaluate(_WORKSPACE_REQUESTS, {
                 'origin': REDFRAME_ORIGIN, 'directory': self.directory, 'operation': operation,
-                'payload': payload, 'timeout': self.timeout, 'budget': budget,
+                'payload': payload, 'timeout': budget if operation == 'write' else self.timeout, 'budget': budget,
             })
         except Exception:
             raise RedframeWorkspaceError(operation, [_attempt({'error': 'page_evaluate'})]) from None
@@ -543,7 +562,7 @@ class RedframeWorkspace:
             payload = {'path': self.canvas_file, 'expected': expected_graph, 'graph': next_graph}
             if self.canvas_id:
                 payload['expectedWorkspace'] = self._read_canvas_result().get('workspace')
-            result, = self._request('write', payload, 1, min(self.read_budget, self.timeout * 2))
+            result, = self._request('write', payload, 1, max(self.read_budget, self.timeout * 8, 30_000))
         status = result.get('status')
         if result.get('error') is not None or not isinstance(status, int) or not 200 <= status < 300:
             attempts = [_attempt(item) for item in (result.get('before_write'), result) if item is not None]
