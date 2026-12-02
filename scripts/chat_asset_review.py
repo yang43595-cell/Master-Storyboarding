@@ -20,19 +20,23 @@ from PIL import Image
 if __package__:
     from . import stage_context_cli as stage
     from .core import artifacts, asset_refs, character_boards as boards, production_handoff
-    from .core.asset_batch_receipt import DIRECT_REQUESTS, summarize_asset_batch_receipt, validate_asset_review_targets, require_candidate_revision
+    from .core.asset_batch_receipt import (DIRECT_REQUESTS, require_candidate_revision, stage_asset_candidates,
+                                           summarize_asset_batch_receipt, validate_asset_review_targets)
     from .core.io import project_lock, read_json, write_json, sha256_json, utc_now
     from .core.project_kickoff import REQUEST_PATH
     from .core.project_state import write_project_state
     from .core.schema_contracts import require_schema
+    from .core.stage_guidance import build_stage_guidance
 else:
     import stage_context_cli as stage
     from core import artifacts, asset_refs, character_boards as boards, production_handoff
-    from core.asset_batch_receipt import DIRECT_REQUESTS, summarize_asset_batch_receipt, validate_asset_review_targets, require_candidate_revision
+    from core.asset_batch_receipt import (DIRECT_REQUESTS, require_candidate_revision, stage_asset_candidates,
+                                          summarize_asset_batch_receipt, validate_asset_review_targets)
     from core.io import project_lock, read_json, write_json, sha256_json, utc_now
     from core.project_kickoff import REQUEST_PATH
     from core.project_state import write_project_state
     from core.schema_contracts import require_schema
+    from core.stage_guidance import build_stage_guidance
 
 LOGICAL = "visual.asset.manifest"
 SHOWN = asset_refs.CHAT_REVIEW
@@ -247,7 +251,9 @@ def show_round(root, contexts, narrative, targets_path=None, receipts=()):
     receipts = sorted({inside(root, path).relative_to(root).as_posix() for path in receipts})
     batches = [batch_items(root, c, narrative, requirements) for c in contexts]
     batches.extend(direct_items(root, path, narrative, requirements) for path in receipts)
-    cancelled_assets = {t.partition("@")[0] for t in cancelled}
+    choices = asset_refs.read_choices(root)
+    cancelled_assets = set(choices['excluded']) | set(choices['replaced'])
+    cancelled_assets.update(t.partition("@")[0] for t in cancelled)
     ready, pending = {}, {}
     for items, blocked in batches:
         for row in items:
@@ -257,7 +263,8 @@ def show_round(root, contexts, narrative, targets_path=None, receipts=()):
             ready[target] = row
         for row in blocked:
             # Images of assets the user has cancelled stay in their batch; they no longer block the round.
-            if row["target"].partition("@")[0] in cancelled_assets:
+            ast = row["target"].partition("@")[0]
+            if ast in cancelled_assets or (ast in requirements and not active_targets([row["target"]], requirements)[0]):
                 continue
             pending[row["target"]] = row
     approved = approved_versions({ast: asset["image"] for ast, asset in assets.items()})
@@ -359,7 +366,7 @@ def collect_output(root, rel, staging, target, item, requirements, out, message,
             name=req["name"],
             category=req["category"],
             status="confirmed",
-            paragraph_scope=req["source_paragraph_ids"],
+            paragraph_scope=req.get("source_paragraph_ids", req.get("source_event_ids", [])),
             shot_scope=[],
             interactions=req["interactions"],
             required_states=req["required_states"],
@@ -741,17 +748,26 @@ def shown_decision(root, keys, message, narrative):
     return rows, round_scope, message
 
 
-def revoked_confirmation_evidence(root, rows):
+def revoked_confirmation_evidence(root, rows, *, website_scope=None):
     by_target = {asset_refs.return_target(row): row for row in rows}
     requests = {f"{ast}@{slot}" for ast, output in by_target for slot in (output, "legacy-main")}
     images = asset_refs.confirmed_images(root, requests=requests)
     revoked = {}
+    cache = {}
     for ast, image in images.items():
         for output in image["outputs"]:
             for target in asset_refs.confirmation_targets(ast, output):
                 row = by_target.get(target)
                 if row and asset_refs.matches_returned_candidate(root, row, output):
-                    revoked.setdefault("@".join(target), []).append(output["confirmation_ref"])
+                    reference = output["confirmation_ref"]
+                    if website_scope is not None:
+                        path, fragment = asset_refs.confirmation_reference(root, reference)
+                        _, items = asset_refs._confirmation_evidence(path, cache)
+                        item = items.get((*target, fragment)) or {}
+                        review = item.get("confirmation", {}).get("website_review", {})
+                        if not isinstance(review, dict) or any(review.get(key) != value for key, value in website_scope.items()):
+                            continue
+                    revoked.setdefault("@".join(target), []).append(reference)
     return {"revoked_outputs": revoked,
             "revoked_confirmations": [ref for refs in revoked.values() for ref in refs]}
 
@@ -789,7 +805,7 @@ def confirm(root, keys, message, narrative, entries):
             if item and item["candidate_id"] == prior["candidate_id"]:
                 require_candidate_revision(prior.get("candidate_revision"), item.get("candidate_revision"))
     rejected_targets(root, rows)
-    if any(set(keys).intersection(prior["shown"]) and rows.keys() & {item["target"] for item in prior["items"]}
+    if any(set(keys).intersection(prior.get("shown", [])) and rows.keys() & {item["target"] for item in prior["items"]}
            for path in inside(root, SHOWN / "用户退回").glob("*.json") for prior in [read_json(inside(root, path))]):
         raise ValueError("原展示候选已被退回，请重新展示本轮候选")
     returns = asset_refs._returned_candidates(root)
@@ -805,7 +821,6 @@ def confirm(root, keys, message, narrative, entries):
     previous_direct_decision(root, message, entries, approval_id=ident)
     if not old and "shown" not in message:
         raise ValueError("新决定必须在消息中记录所见候选的 shown 编号列表")
-    selection = current(entries, LOGICAL)
     if old and old["status"] not in ("candidate", "current", "superseded"):
         raise ValueError("此确认已失效，请重新交审")
     if old and old["status"] in ("current", "superseded"):
@@ -838,73 +853,63 @@ def confirm(root, keys, message, narrative, entries):
             reused = round_scope["reused"]
             if reused and approved_versions(asset_refs.confirmed_images(root, requests=reused)) != reused:
                 raise ValueError("交审后沿用的已确认图已变化，请重新展示")
-        story = read_json(inside(root, narrative["path_or_url"]))
-        requirements = effective_requirements(root, narrative, story=story)
-        revisions = [
-            int(e["revision"][1:])
-            for e in entries
-            if e["logical_id"] == LOGICAL and re.fullmatch(r"R[0-9]+", e.get("revision", ""))
-        ]
-        revision = old["revision"] if old else f"R{max(revisions, default=0) + 1:02}"
-        out = dict(
-            schema_version="2.0",
-            project_id=story["project_id"],
-            revision=revision,
-            source_narrative=dict(
-                artifact_id=narrative["artifact_id"],
-                logical_id="narrative.package",
-                path=narrative["path_or_url"],
-                revision=narrative["revision"],
-            ),
-            source_asset_requirement_ids=[],
-            assets=[],
-            scope_gaps=[],
-        )
-        if selection:
-            previous = inside(root, selection["path_or_url"])
-            if artifacts.digest(previous) != selection["checksum"]:
-                raise ValueError("当前资产清单字节已变化")
-            prior = read_json(previous)
-            if prior["source_narrative"]["artifact_id"] != narrative["artifact_id"]:
-                raise ValueError("当前资产表属于另一编导版本，须核对沿用范围")
-            out.update(prior, revision=out["revision"])
-            asset_refs.without_rejected_outputs(root, out)
-        confirmed = []
         user_evidence = {k: v for k, v in message.items() if k != "targets"}
-        with TemporaryDirectory(dir=root) as tmp:
-            staging = Path(tmp)
-            for target, item in rows.items():
-                confirmed.append(
-                    collect_output(root, rel, staging, target, item, requirements, out, user_evidence, receipt)
-                )
-            for target, item in rows.items():
-                ast, output = target.split("@")
-                final = item.get("final_output_id")
-                gap_id = boards.scope_gap_id(ast, output)
-                out["scope_gaps"] = [g for g in out["scope_gaps"] if g["gap_id"] != gap_id]
-                if not final or final == output:
-                    continue
-                gap_id = boards.scope_gap_id(ast, final)
-                if any(
-                    o["output_id"] == final
-                    for a in out["assets"]
-                    if a["asset_id"] == ast
-                    for o in a["confirmed_outputs"]
-                ) or any(g["gap_id"] == gap_id for g in out["scope_gaps"]):
-                    continue
-                out["scope_gaps"].append(
-                    dict(
-                        gap_id=gap_id,
-                        requested_item=final,
-                        reason="本次确认覆盖拼版源图，合成输出待交付",
-                        source_ref=receipt.as_posix(),
-                        production_stopped=True,
-                    )
-                )
-            publish(root, rel, ident, out, staging, receipt, dict(shown=keys, items=confirmed), old)
+        publish_reviewed_outputs(root, narrative, entries, ident, rows, dict(shown=keys),
+                                 {target: user_evidence for target in rows})
     if not old or old["status"] != "superseded":
         select_export(root, entries, ident, receipt, message["at"], "对话确认")
     return dict(artifact_id=ident, count=len(rows), manifest=str(dest))
+
+
+def publish_reviewed_outputs(root, narrative, entries, ident, rows, evidence, confirmations):
+    """Merge verified outputs and publish the master directory as one rename."""
+    old = next((e for e in entries if e["artifact_id"] == ident), None)
+    selected = current(entries, LOGICAL)
+    raw = inside(root, narrative["path_or_url"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != narrative["checksum"]:
+        raise ValueError("当前编导原件已变化")
+    story = json.loads(raw)
+    requirements = effective_requirements(root, narrative, story=story)
+    revisions = [int(e["revision"][1:]) for e in entries
+                 if e["logical_id"] == LOGICAL and re.fullmatch(r"R[0-9]+", e.get("revision", ""))]
+    revision = old["revision"] if old else f"R{max(revisions, default=0) + 1:02}"
+    out = dict(
+        schema_version="2.0", project_id=story["project_id"], revision=revision,
+        source_narrative=dict(artifact_id=narrative["artifact_id"], logical_id="narrative.package",
+                              path=narrative["path_or_url"], revision=narrative["revision"]),
+        source_asset_requirement_ids=[], assets=[], scope_gaps=[],
+    )
+    if selected:
+        previous = inside(root, selected["path_or_url"])
+        if artifacts.digest(previous) != selected["checksum"]:
+            raise ValueError("当前资产清单字节已变化")
+        prior = read_json(previous)
+        if prior["source_narrative"]["artifact_id"] != narrative["artifact_id"]:
+            raise ValueError("当前资产表属于另一编导版本，须核对沿用范围")
+        out.update(prior, revision=revision)
+        asset_refs.without_rejected_outputs(root, out)
+
+    rel = Path(asset_refs.MASTER_DIR) / ident
+    receipt = rel / "用户确认记录.json"
+    with TemporaryDirectory(dir=root) as tmp:
+        staging = Path(tmp)
+        confirmed = [collect_output(root, rel, staging, target, item, requirements, out,
+                                    confirmations[target], receipt) for target, item in rows.items()]
+        for target, item in rows.items():
+            ast, output = target.split("@")
+            final = item.get("final_output_id")
+            gap_id = boards.scope_gap_id(ast, output)
+            out["scope_gaps"] = [g for g in out["scope_gaps"] if g["gap_id"] != gap_id]
+            if not final or final == output:
+                continue
+            gap_id = boards.scope_gap_id(ast, final)
+            if any(o["output_id"] == final for a in out["assets"] if a["asset_id"] == ast
+                   for o in a["confirmed_outputs"]) or any(g["gap_id"] == gap_id for g in out["scope_gaps"]):
+                continue
+            out["scope_gaps"].append(dict(gap_id=gap_id, requested_item=final,
+                                         reason="本次确认覆盖拼版源图，合成输出待交付",
+                                         source_ref=receipt.as_posix(), production_stopped=True))
+        publish(root, rel, ident, out, staging, receipt, {**evidence, "items": confirmed}, old)
 
 
 def publish(root, rel, ident, out, staging, receipt, evidence, old):
@@ -916,6 +921,10 @@ def publish(root, rel, ident, out, staging, receipt, evidence, old):
     checksum = artifacts.digest(staging / dest.name)
     if old and old["checksum"] != checksum:
         raise ValueError("待恢复的资产清单与原登记不一致")
+    review_fields = ({"asset_review_sha256": artifacts.digest(staging / receipt.name)}
+                     if evidence.get("website_review") else {})
+    if old and any(old.get(key) != digest for key, digest in review_fields.items()):
+        raise ValueError("待恢复的资产确认记录与原登记不一致")
     if old is None:
         artifacts.register_workspace_artifact(
             root,
@@ -929,6 +938,7 @@ def publish(root, rel, ident, out, staging, receipt, evidence, old):
                 user_approved=True,
                 checksum=checksum,
                 confirmation_ref=receipt.as_posix(),
+                **review_fields,
             ),
         )
     if folder.exists():
@@ -1028,6 +1038,7 @@ def main():
     together.add_argument("--context-id", action="append", default=[], help="委派批次，可重复")
     together.add_argument("--receipt", action="append", default=[], help="项目内直做批次实看回执，可重复")
     together.add_argument("--targets-json", help="项目内本轮总请求，默认读取项目需求的 asset_review_targets")
+    together.add_argument("--stage-input", type=Path, help=argparse.SUPPRESS)
     decide = commands.add_parser("confirm")
     decide.add_argument("--shown", action="append", required=True)
     decide.add_argument("--confirmation-json", required=True, type=Path,
@@ -1056,7 +1067,15 @@ def main():
         if args.command == "show":
             result = show(root, args.context_id, narrative)
         elif args.command == "show-round":
-            result = show_round(root, args.context_id, narrative, args.targets_json, args.receipt)
+            receipts = args.receipt
+            if args.stage_input is not None:
+                source = read_json(args.stage_input.resolve())
+                candidates = source.get("candidates") if isinstance(source, dict) else source
+                receipts = [*receipts, *stage_asset_candidates(
+                    root, narrative, effective_requirements(root, narrative), candidates)]
+            result = show_round(root, args.context_id, narrative, args.targets_json, receipts)
+            if args.stage_input is not None:
+                result["must_read"] = build_stage_guidance(root, "asset-image-assistant")
         elif args.command == "confirm":
             result = confirm(root, args.shown, read_decision(args.confirmation_json, args.shown), narrative, entries)
         elif args.command == "return":

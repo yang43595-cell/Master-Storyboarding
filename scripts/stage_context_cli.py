@@ -111,6 +111,12 @@ def parser() -> argparse.ArgumentParser:
     chat.add_argument("--confirmation-json", required=True)
     chat.add_argument("--change-id")
 
+    revise = commands.add_parser("request-script-revision", help="登记用户对准确待审编导稿的打回意见")
+    revise.add_argument("--project", required=True, type=Path)
+    revise.add_argument("--artifact-id", required=True)
+    revise.add_argument("--quote", required=True)
+    revise.add_argument("--review-ref", required=True)
+
     testing = commands.add_parser("candidate-test", help="显式配置独立候选试跑；绝不登记用户产物确认")
     testing.add_argument("--project", required=True)
     testing.add_argument("--run-id", required=True)
@@ -353,9 +359,15 @@ def cmd_doctor(args: argparse.Namespace) -> dict:
         except Exception as exc:
             storyboard_diag = {"error": str(exc)}
 
+    for step in st.get("next_actions") or []:
+        candidate_ids = step.get("candidate_ids")
+        if candidate_ids and step.get("action") in {"director", "video"}:
+            fixes.append(f"候选 {', '.join(candidate_ids)} 尚未采用，完成整稿自查后用准确候选 ID 及本版报告办理采用")
     for blk in st.get("blockers") or []:
-        if "自查未绑定现行检查清单字节" in blk or "自查未绑定本版产物" in blk:
-            fixes.append("自查清单哈希已升版：请用对应阶段 CLI 的 self-check-template --auto-accept 重新签发自查采用")
+        if "自查未绑定现行检查清单字节" in blk:
+            fixes.append("现行检查清单已更新。待采用候选按现行清单自查并使用新的报告路径；已采用稿保留原自查报告，开案并用 init --from-package 另存新修订，再用新报告办理采用")
+        elif "自查未绑定本版产物" in blk:
+            fixes.append("自查与稿件修订、字节或上游绑定不一致。核对准确稿件和上游；待采用候选按本版自查，已采用稿开案另存新修订并使用新的报告路径，保留原报告")
 
     recreation_files = {
         rel: (project / rel).is_file()
@@ -402,6 +414,16 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.command in handlers:
         result = handlers[args.command](args)
+    elif args.command == "request-script-revision":
+        if __package__:
+            from .core.revision_control import request_script_revision
+        else:
+            from core.revision_control import request_script_revision
+        try:
+            result = request_script_revision(
+                args.project, artifact_id=args.artifact_id, quote=args.quote, review_ref=args.review_ref)
+        except (OSError, ValueError) as exc:
+            raise context.StageContextError(str(exc)) from exc
     elif args.command == "open-change":
         project = Path(args.project).resolve()
         context.require_production(project)

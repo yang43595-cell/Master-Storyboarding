@@ -10,34 +10,49 @@ import argparse
 import hashlib
 import json
 import sys
-from urllib.parse import quote
+from copy import deepcopy
+from datetime import datetime
+from types import SimpleNamespace
+from urllib.parse import quote, urlencode
 from io import BytesIO
 from pathlib import Path
 
 try:
+    from . import chat_asset_review
+    from .core import artifacts, asset_refs
     from .core.agent_review_api import AgentReviewClient, AgentReviewError, DEFAULT_BASE_URL, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, effective_approval
     from .core.artifacts import append_workspace_candidate, load_manifest, pending_narrative_candidate, save_manifest
     from .core.asset_refs import character_output_contract
     from .core.candidate_test import require_production
+    from .core.character_assets import step_output_id
     from .core.image_technical import character_board_image_problem
-    from .core.io import project_lock, utc_now, write_bytes, write_json
+    from .core.asset_batch_receipt import validate_asset_review_targets
+    from .core.io import project_lock, read_json, sha256_json, utc_now, write_bytes, write_json
+    from .core.manifest_store import MANIFEST_PATH
     from .core.review_publication import (project_file as _path, read_decision, read_publication,
                                           read_script_approval, require_script_approval)
     from .core.story_sources import export_markdown, narrative_review_projections, validate_story_sources
     from .core.asset_choice_rules import image_work_items
     from .core.visual_asset_source import source_project
+    from .core.revision_store import _commit_json_transaction_unlocked
 except ImportError:  # direct execution
+    import chat_asset_review
+    from core import artifacts, asset_refs
     from core.agent_review_api import AgentReviewClient, AgentReviewError, DEFAULT_BASE_URL, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, effective_approval
     from core.artifacts import append_workspace_candidate, load_manifest, pending_narrative_candidate, save_manifest
     from core.asset_refs import character_output_contract
     from core.candidate_test import require_production
+    from core.character_assets import step_output_id
     from core.image_technical import character_board_image_problem
-    from core.io import project_lock, utc_now, write_bytes, write_json
+    from core.asset_batch_receipt import validate_asset_review_targets
+    from core.io import project_lock, read_json, sha256_json, utc_now, write_bytes, write_json
+    from core.manifest_store import MANIFEST_PATH
     from core.review_publication import (project_file as _path, read_decision, read_publication,
                                          read_script_approval, require_script_approval)
     from core.story_sources import export_markdown, narrative_review_projections, validate_story_sources
     from core.asset_choice_rules import image_work_items
     from core.visual_asset_source import source_project
+    from core.revision_store import _commit_json_transaction_unlocked
 
 
 _ADOPTION_FAILURES = {
@@ -63,6 +78,18 @@ class _ScriptAdoptionBlocked(ValueError):
                        "resume": "先只读核对本地当前状态。阻塞条件修复后，沿原发布版本执行 decision，并使用新决定回执路径。"}
         if args.change_id:
             self.report["change_id"] = args.change_id
+
+
+class _AssetDecisionBlocked(ValueError):
+    def __init__(self, cause, *, step, receipt_path, receipt):
+        super().__init__(str(cause))
+        self.report = {"ok": False, "step": step,
+                       "code": "LOCAL_ASSET_IO_ERROR" if isinstance(cause, OSError) else "LOCAL_ASSET_BINDING_BLOCKED",
+                       "receipt": str(receipt_path), "publication": receipt["publication"],
+                       "website_decision": receipt["response"]["decisionStatus"],
+                       "website_version": receipt["request"]["parameters"]["version"],
+                       "message": _local_validation_summary(cause),
+                       "resume": "核对原发布成员、当前编导及候选依据后，沿同一发布版本使用新决定回执重试。"}
 
 
 def _binding(project: Path, path: Path, raw: bytes) -> dict:
@@ -182,9 +209,8 @@ def _check_preflight(project, client, path, *, case_id, stage, project_id=None):
 
 
 def _publication_candidate(project, args, source):
-    from chat_asset_review import read_shown, workbench_records
     if args.shown:
-        packet = read_shown(project, args.shown, source)
+        packet = chat_asset_review.read_shown(project, args.shown, source)
         rows = [row for row in packet["items"] if row["target"] == args.ast_id + "@" + args.output_id
                 and row["candidate_id"] == args.artifact_id and row["purpose"] == args.purpose]
         if len(rows) != 1:
@@ -193,19 +219,19 @@ def _publication_candidate(project, args, source):
         image = _path(project, row["path"])
         revision, checksum = row.get("candidate_revision"), row["sha256"]
     else:
-        assets = list(workbench_records(project, "assets", args.artifact_id))
+        assets = list(chat_asset_review.workbench_records(project, "assets", args.artifact_id))
         if len(assets) != 1 or assets[0].get("trashed_at") or assets[0].get("reference_only"):
             raise ValueError("找不到可送审的本地候选")
         asset = assets[0]
         if asset["id"] != args.artifact_id:
             raise ValueError("素材库候选 ID 不一致")
-        from core.character_assets import step_output_id
-        matches = [step for job in workbench_records(project, "active_jobs") if job["ast_id"] == args.ast_id
+        matches = [step for job in chat_asset_review.workbench_records(project, "active_jobs") if job["ast_id"] == args.ast_id
                    and not job.get("project_stale") and not job.get("record_deleted_at")
                    for step in job["steps"] if step_output_id(step) == args.output_id
                    and args.artifact_id in step["outputs"] and step["purpose"] == args.purpose]
         if len(matches) != 1:
             raise ValueError("本地制作项与送审候选不符")
+        row = matches[0]
         original = Path(asset["original"])
         image = _path(project, Path("04_资产/知识库参考") / asset["id"] / original.name)
         revision, checksum = asset.get("candidate_revision"), asset.get("image_sha256")
@@ -221,7 +247,7 @@ def _publication_candidate(project, args, source):
         raise ValueError("候选缺少修订或图片依据")
     if args.shown and args.image and _path(project, args.image) != image:
         raise ValueError("送审图片路径不属于该候选")
-    return image, revision, checksum
+    return image, revision, checksum, row
 
 
 def submission_path(project, receipt):
@@ -234,15 +260,20 @@ def submission_path(project, receipt):
 
 
 def submission_binding(receipt):
-    return {key: receipt[key] for key in ("base_url", "request", "image", "candidate_revision",
-                                          "candidate_source", "script_version", "script_publication", "reference_publications")}
+    fields = ("base_url", "request", "image", "candidate_revision", "candidate_source",
+              "script_version", "script_publication", "reference_publications")
+    binding = {key: receipt[key] for key in fields}
+    if "script_binding" in receipt:
+        binding["script_binding"] = receipt["script_binding"]
+    return binding
 
 
-def verify_submission(project, receipt):
+def verify_submission(project, receipt, *, allow_shown=False):
     path = submission_path(project, receipt)
     saved = json.loads(path.read_text()) if path.is_file() else {}
     candidate = receipt["request"]["parameters"].get("artifactId")
-    if (not candidate or receipt.get("candidate_source") != "workbench" or not receipt.get("candidate_revision") or not saved.get("remote")
+    if (not candidate or not receipt.get("candidate_source") or not receipt.get("candidate_revision")
+            or (not allow_shown and receipt["candidate_source"] != "workbench") or not saved.get("remote")
             or saved["binding"] != submission_binding(receipt) or saved["remote"] != receipt["response"]
             or ("artifactId" in saved["remote"] and saved["remote"]["artifactId"] != candidate)):
         raise ValueError("网站回执缺少准确的本地送审关联或候选 ID 不一致")
@@ -274,31 +305,263 @@ def _asset_readback(client, receipt):
     return {"status": status, "response": current}
 
 
+def _website_asset_scope(publication):
+    remote = publication["response"]
+    return {"base_url": publication["base_url"], "scope": {
+        key: remote[key] for key in ("projectId", "caseId", "stage", "version", "scope")},
+        "script_version": publication["script_version"]}
+
+
+def _asset_script_binding(source, candidate_id):
+    return {"artifact_id": candidate_id, **{key: source[key] for key in ("path", "project_id", "revision", "status", "sha256")}}
+
+
+def _asset_decision_members(project, publication, client):
+    """A release directly names each related member through its frozen POST."""
+    members = [publication, *(read_publication(project, path, client, "assets", verify_source=False)
+                              for path in publication["reference_publications"])]
+    scope = _website_asset_scope(publication)
+    related = [member["response"]["assetId"] for member in members[1:]]
+    if (related != publication["request"]["parameters"]["references"] or len(set(related)) != len(related)
+            or publication["response"]["assetId"] in related):
+        raise ValueError("资产包原发布成员与相关回执不一致")
+    rows = {}
+    for member in members:
+        remote = member["response"]
+        params = member["request"]["parameters"]
+        if (any(remote[key] != scope["scope"][key] for key in ("projectId", "caseId", "stage", "scope"))
+                or member["script_version"] != scope["script_version"]
+                or remote.get("sourceScriptVersion", member["script_version"]) != member["script_version"]):
+            raise ValueError("资产包成员须属于同一案例、网站项目与编导版本")
+        candidate = verify_submission(project, member, allow_shown=True)
+        image = member["image"]
+        if (image["sha256"] != remote["sha256"]
+                or any(key in remote and remote[key] != params[key] for key in ("astId", "outputId", "purpose"))):
+            raise ValueError("网站成员的目标、用途或原件哈希与发布记录不符")
+        target = params["astId"] + "@" + params["outputId"]
+        if target in rows:
+            raise ValueError("同一发布包内的资产输出必须唯一")
+        rows[target] = {"target": target, "candidate_id": candidate, "candidate_revision": member["candidate_revision"],
+                        "path": image["path"], "sha256": image["sha256"], "purpose": params["purpose"]}
+    validate_asset_review_targets(list(rows))
+    return members, rows
+
+
+def _website_asset_inputs(project, client, entries, members, rows):
+    _, source, story = source_project(project)
+    narrative = chat_asset_review.current(entries, "narrative.package")
+    path = _path(project, source["path"])
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    requirements = {row["asset_id"]: row for row in image_work_items(story)}
+    scripts = {}
+    for member in members:
+        publication = member["script_publication"]
+        if publication not in scripts:
+            scripts[publication] = read_publication(project, publication, client, "script")
+        script = scripts[publication]
+        script_source, script_remote = script["source_json"], script["response"]
+        binding = member["response"]
+        if (source["artifact_id"] != narrative["artifact_id"] or digest != narrative["checksum"]
+                or path != _path(project, script_source["path"])
+                or source["revision"] != script_source["revision"]
+                or story["project_id"] != script_source["project_id"] or story["status"] != script_source["status"]
+                or digest != script_source["sha256"]
+                or ("script_binding" in member and member["script_binding"] != _asset_script_binding(script_source, source["artifact_id"]))
+                or (script_remote["caseId"], script_remote["projectId"], script_remote["version"])
+                != (binding["caseId"], binding["projectId"], member["script_version"])):
+            raise ValueError("网站资产与本地已采用的准确编导路径、修订、原件或网站版本不符")
+
+    finals = character_output_contract(project, list(rows))
+    chat_asset_review.rejected_targets(project, rows)
+    for (target, item), member in zip(rows.items(), members):
+        ast, output = target.split("@")
+        if ast not in requirements:
+            raise ValueError("资产包含当前需求中已失效的图片 AST：" + ast)
+        candidate = SimpleNamespace(ast_id=ast, output_id=output, artifact_id=item["candidate_id"],
+                                    purpose=item["purpose"], image=item["path"],
+                                    shown=None if member["candidate_source"] == "workbench" else member["candidate_source"])
+        image, revision, sha256, detail = _publication_candidate(project, candidate, narrative)
+        raw = image.read_bytes()
+        if (_path(project, item["path"]) != image or revision != item["candidate_revision"]
+                or sha256 != item["sha256"] or hashlib.sha256(raw).hexdigest() != sha256
+                or len(raw) != member["image"]["bytes"]):
+            raise ValueError("待采用图片路径、修订或原件字节已变化：" + target)
+        requirement_sha256 = sha256_json(requirements[ast])
+        if detail.get("requirement_sha256", requirement_sha256) != requirement_sha256:
+            raise ValueError("送审后制作需求已变化：" + target)
+        final_kind = finals.get(ast, {}).get(output)
+        if final_kind == "人物1x4" and (problem := character_board_image_problem(BytesIO(raw))):
+            raise ValueError(f"{target}：{problem}")
+        item.update({key: detail.get(key) for key in ("view", "state", "final_output_id", "sources", "limitations", "issue")})
+        item.update(requirement_sha256=requirement_sha256,
+                    output_kind=final_kind or detail.get("output_kind") or detail.get("kind"))
+    return narrative
+
+
+def _website_asset_adoption(project, publication, client, decision):
+    require_production(project)
+    if client.base_url != DEFAULT_BASE_URL:
+        raise ValueError("资产正式采用须使用正式审核站")
+    if decision.get("sourceScriptVersion", publication["script_version"]) != publication["script_version"]:
+        raise ValueError("网站决定与发布时绑定的编导版本不符")
+    members, rows = _asset_decision_members(project, publication, client)
+    entries = load_manifest(project)["artifacts"]
+    narrative = _website_asset_inputs(project, client, entries, members, rows)
+    review = _website_asset_scope(publication)
+    approval = decision["approval"]
+    at = approval["decidedAt"]
+    if approval["scope"] != review["scope"] or datetime.fromisoformat(at).utcoffset() is None:
+        raise ValueError("网站通过范围或时间与发布记录不符")
+    review.update(approval=approval, event_id=decision.get("latestEventId") or (decision.get("latestEvent") or {}).get("id"))
+    ident = "visual-assets-web-" + sha256_json(review)
+    folder = Path(asset_refs.MASTER_DIR) / ident
+    manifest_path = _path(project, folder / "visual-asset-manifest.json")
+    confirmation_path = folder / "用户确认记录.json"
+    previous = next((entry for entry in entries if entry["artifact_id"] == ident), None)
+    replay = previous and previous["status"] in {"current", "superseded"}
+    if replay:
+        saved = read_json(_path(project, confirmation_path))
+        if (saved["website_review"] != review or saved["targets"] != list(rows)
+                or artifacts.digest(manifest_path) != previous["checksum"]
+                or artifacts.digest(_path(project, confirmation_path)) != previous["asset_review_sha256"]
+                or any(artifacts.digest(_path(project, row["confirmation"]["path"])) != row["confirmation"]["image_sha256"]
+                       for row in saved["items"])):
+            raise ValueError("已采用资产的原确认或文件字节已变化")
+    else:
+        if previous and previous["status"] != "candidate":
+            raise ValueError("该网站确认已失效，请重新交审")
+        selected = asset_refs.confirmed_images(project, requests=rows)
+        retained = {}
+        for ast, image in selected.items():
+            for output in image["outputs"]:
+                target = ast + "@" + output["output_id"]
+                item = rows[target]
+                if (asset_refs.matches_returned_candidate(project, item, output)
+                        and output.get("source_candidate_revision") == item["candidate_revision"]
+                        and output["purpose"] == chat_asset_review.reviewed_purpose(item)):
+                    retained[target] = output["confirmation_ref"]
+        fresh = {target: item for target, item in rows.items() if target not in retained}
+        returns = asset_refs._returned_candidates(project)
+        if any(asset_refs.candidate_was_returned(project, item, returns) for item in fresh.values()):
+            raise ValueError("候选已退回，请送审实际返修后的候选")
+        review_ref = client.base_url + "/api/agent/review/decision?" + urlencode({
+            key: review["scope"][key] for key in ("caseId", "stage", "version")})
+        confirmations = {}
+        for (target, item), member in zip(rows.items(), members):
+            confirmations[target] = {"at": at, "review_ref": review_ref, "website_review": {
+                **review, "asset_id": member["response"]["assetId"], "candidate_id": item["candidate_id"],
+                "candidate_revision": item["candidate_revision"], "source_path": item["path"],
+                "image_sha256": item["sha256"], "publication_binding": submission_path(project, member).relative_to(project).as_posix()}}
+        chat_asset_review.publish_reviewed_outputs(project, narrative, entries, ident, fresh, {
+            "at": at, "website_review": review, "targets": list(rows), "retained_outputs": retained}, confirmations)
+    if not previous or previous["status"] != "superseded":
+        chat_asset_review.select_export(project, entries, ident, confirmation_path, at, "审核工作台确认")
+    return {"artifact_id": ident, "count": len(rows), "manifest": str(manifest_path), "already_recorded": bool(replay)}
+
+
+def _website_asset_return(project, publication, client, decision, receipt_path):
+    require_production(project)
+    _, rows = _asset_decision_members(project, publication, client)
+    scope = _website_asset_scope(publication)
+    event = decision.get("latestEvent")
+    record_path = _path(project, asset_refs.WEBSITE_RETURNS / (
+        sha256_json([scope, event]) + ".json"))
+    if record_path.is_file():
+        return {"record": str(record_path), "affected_segments": read_json(record_path)["affected_segments"],
+                "already_recorded": True}
+
+    evidence = chat_asset_review.revoked_confirmation_evidence(project, rows.values(), website_scope=scope)
+    impacted = {}
+    updates = {}
+    if evidence["revoked_confirmations"]:
+        manifest = load_manifest(project)
+        active = chat_asset_review.current(manifest["artifacts"], chat_asset_review.LOGICAL)
+        if active:
+            baseline = asset_refs.registered_output_snapshot(project, active, include_discarded=True)
+            available = asset_refs.registered_output_snapshot(project, active)
+            removed = {target: {asset_refs.confirmation_reference(project, ref) for ref in refs}
+                       for target, refs in evidence["revoked_outputs"].items()}
+            replacement = {key: item for key, item in (available or {}).items()
+                           if not any(asset_refs.confirmation_reference(project, item["confirmation_ref"])
+                                      in removed.get("@".join(target), ())
+                                      for target in asset_refs.confirmation_targets(key[0], item))}
+            edges, impacted = artifacts.asset_output_impact(project, manifest, baseline, replacement)
+            position = manifest["artifacts"].index(active)
+            original = deepcopy(active)
+            artifacts.mark_impacted_artifacts_stale(manifest, {chat_asset_review.LOGICAL},
+                "网站退回已确认资产，相关镜头需换绑或待补", active["revision"],
+                unchanged_edges=edges, asset_output_segments=impacted)
+            manifest["artifacts"][position] = original
+            manifest["updated_at"] = utc_now()
+            updates[project / MANIFEST_PATH] = manifest
+            state_path = project / MANIFEST_PATH.with_name("project_state.json")
+            if state_path.is_file():
+                updates[state_path] = read_json(state_path)
+    updates[record_path] = {"shown": [], "items": list(rows.values()), "website_review": scope, **evidence,
+                            "feedback": {"review_ref": receipt_path.relative_to(project).as_posix(), "latestEvent": event},
+                            "affected_segments": impacted}
+    _commit_json_transaction_unlocked(project, updates, reason="网站资产退回", preserve_state_extensions=True)
+    return {"record": str(record_path), "affected_segments": impacted}
+
+
+def _request_website_script_revision(project, publication, receipt_path):
+    if __package__:
+        from .core.revision_control import request_script_revision
+    else:
+        from core.revision_control import request_script_revision
+    return request_script_revision(project, source_binding=publication["source_json"],
+                                   review_ref=str(receipt_path))
+
+
 def _adopt_script(project, publication, receipt_path, args, website_approval):
     try:
-        from .stage_context_cli import StageContextError, adopt_package
-        from .core.artifacts import artifact_is_adopted, digest, load_manifest
+        from .core.artifacts import artifact_is_adopted, digest, exact_narrative_approval
+        from .core.errors import StageContextError
         from .core.project_state import load_project_state
-        from .core.revision_control import commit_change, show_change
+        from .core.review_publication import adopt_package, is_recorded_website_script_approval
+        from .core.revision_control import _commit_json_transaction_unlocked, commit_change, show_change
     except ImportError:
-        from stage_context_cli import StageContextError, adopt_package
-        from core.artifacts import artifact_is_adopted, digest, load_manifest
+        from core.artifacts import artifact_is_adopted, digest, exact_narrative_approval
+        from core.errors import StageContextError
         from core.project_state import load_project_state
-        from core.revision_control import commit_change, show_change
+        from core.review_publication import adopt_package, is_recorded_website_script_approval
+        from core.revision_control import _commit_json_transaction_unlocked, commit_change, show_change
 
     source = publication["source_json"]
-    artifacts = load_manifest(project)["artifacts"]
+    manifest = load_manifest(project)
+    artifacts = manifest["artifacts"]
     entry = next((row for row in artifacts if row["artifact_id"] == args.adopt_script_id), None)
     if entry and entry.get("status") == "current":
         require_script_approval(project, entry, str(receipt_path), website_approval)
+        state = load_project_state(project)
         if (digest(_path(project, source["path"])) != source["sha256"]
-                or not artifact_is_adopted(entry, load_project_state(project), project)):
+                or not artifact_is_adopted(entry, state, project)):
             raise ValueError("已采用的编导稿与本次网站通过不一致")
         if args.change_id and not any(
                 change.get("change_id") == args.change_id and change.get("status") == "completed"
                 and (change.get("candidate_receipt") or {}).get("artifact_id") == args.adopt_script_id
                 for change in show_change(project)["history"]):
             raise ValueError("已采用的编导稿不属于指定变更案")
+        if is_recorded_website_script_approval(project, entry, str(receipt_path)):
+            target = json.loads(receipt_path.read_bytes())["request"]["parameters"]
+            confirmations = state["user_confirmations"]
+            for receipt in confirmations:
+                if (exact_narrative_approval(receipt, entry, entry["checksum"])
+                        and is_recorded_website_script_approval(project, entry, receipt["approval_ref"])
+                        and json.loads(_path(project, receipt["approval_ref"]).read_bytes())["request"]["parameters"] == target):
+                    break
+            else:
+                entry["website_approval_ref"] = str(receipt_path)
+                confirmations.append({
+                    "kind": "package-adoption", "scope": "artifact", "channel": "website_review",
+                    "logical_id": "narrative.package", "artifact_ids": [entry["artifact_id"]],
+                    "revision": entry["revision"], "sha256": entry["checksum"],
+                    "approval_ref": str(receipt_path), "at": utc_now(),
+                })
+                _commit_json_transaction_unlocked(project, {
+                    project / "00_项目管理/artifact_manifest.json": manifest,
+                    project / "00_项目管理/project_state.json": state,
+                }, reason="record website approval for the adopted narrative")
         return {"artifact_id": args.adopt_script_id, "already_current": True}
     if args.change_id:
         return commit_change(project, change_id=args.change_id, website_approval=website_approval)
@@ -348,6 +611,7 @@ def _parser() -> argparse.ArgumentParser:
     decision.add_argument("--publication", required=True, type=Path)
     decision.add_argument("--stage", choices=("script", "assets"), required=True)
     decision.add_argument("--adopt-script-id", help="Adopt the exact script after an effective website approval.")
+    decision.add_argument("--adopt-assets", action="store_true", help="Adopt the exact images after an effective website approval.")
     decision.add_argument("--change-id", help="Use the active revision change for --adopt-script-id.")
     for command in (create, publish, status, asset, decision):
         command.add_argument("--project", required=True, type=Path)
@@ -366,6 +630,8 @@ def run(args: argparse.Namespace) -> dict:
         if args.command == "decision":
             if args.adopt_script_id and args.stage != "script":
                 raise ValueError("Only a script decision can adopt a narrative package.")
+            if args.adopt_assets and args.stage != "assets":
+                raise ValueError("--adopt-assets requires --stage assets.")
             if args.change_id and not args.adopt_script_id:
                 raise ValueError("--change-id requires --adopt-script-id.")
         if args.command == "prepare":
@@ -378,6 +644,7 @@ def run(args: argparse.Namespace) -> dict:
             output = _path(project, args.output)
             ids = source["awaiting_subtitle_approval_ids"]
             refresh_from = None
+            replacement_change = None
             if ident:
                 require_production(project)
                 manifest = load_manifest(project)
@@ -392,7 +659,15 @@ def run(args: argparse.Namespace) -> dict:
                         for row in manifest["artifacts"]):
                     raise ValueError("已有本轮编导候选，请沿用原产物 ID、修订和文件路径")
                 if replaces and entry is None:
-                    prior = pending_narrative_candidate(manifest, replaces)
+                    if __package__:
+                        from .core.revision_control import record_candidate, show_change
+                    else:
+                        from core.revision_control import record_candidate, show_change
+                    active = show_change(project).get("active_change") or {}
+                    active_candidate = (active.get("candidate_receipt") or {}).get("artifact_id")
+                    if active_candidate == replaces:
+                        replacement_change = active["change_id"]
+                    prior = pending_narrative_candidate(manifest, replaces, active_candidate_id=active_candidate)
                     if not prior.get("revision_requested"):
                         raise ValueError("旧候选尚未登记打回，请沿用本轮原文件和修订")
                     previous_source = _path(project, prior["path_or_url"])
@@ -419,7 +694,7 @@ def run(args: argparse.Namespace) -> dict:
                         raise ValueError("同一候选须沿用原阅读稿路径")
                     if entry.get("checksum") not in (None, source["sha256"]):
                         publication_started = entry.get("website_publication_started", not chat)
-                        if publication_started or not reading:
+                        if publication_started or not reading or entry.get("revision_managed"):
                             raise ValueError("候选源稿与登记字节不一致，请核对审核渠道和原回执")
                         refresh_from = reading["sha256"]
             if ident and output.exists():
@@ -436,16 +711,30 @@ def run(args: argparse.Namespace) -> dict:
                     if replaces:
                         fields["revision_changes"] = _revision_changes(previous_package, package)
                         _keep_edited_reading(project, prior, previous_package, old_reading)
-                        prior.update(status="superseded", superseded_by=ident, superseded_at=utc_now())
-                    append_workspace_candidate(project, manifest, fields)
-                    save_manifest(project, manifest)
+                    if replacement_change:
+                        record_candidate(
+                            project, change_id=replacement_change, artifact_id=ident, logical_id="narrative.package",
+                            artifact_type="narrative.package", candidate_path=source["path"], revision=source["revision"],
+                            script_reading={"source_json": source, "markdown": reading},
+                            replaces_script={"artifact_id": replaces, "revision_changes": fields["revision_changes"],
+                                             **{k: prior[k] for k in ("user_edited_reading", "reading_copy", "review_markdown")
+                                                if k in prior}},
+                        )
+                    else:
+                        if replaces:
+                            prior.update(status="superseded", superseded_by=ident, superseded_at=utc_now())
+                        append_workspace_candidate(project, manifest, fields)
+                        save_manifest(project, manifest)
                 elif any(entry.get(k) != v for k, v in fields.items()):
                     if fields.get("review_markdown") and "reading_copy" in entry:
                         entry.pop("reading_copy")
                     elif fields.get("reading_copy") and "review_markdown" in entry:
                         entry.pop("review_markdown")
                     entry.update(fields)
-                    save_manifest(project, manifest)
+                    if entry.get("revision_managed"):
+                        write_json(project / MANIFEST_PATH, manifest)
+                    else:
+                        save_manifest(project, manifest)
             response = {"source_json": source, "markdown": reading, **({"artifact_id": ident} if ident else {})}
             if replaces and (changes := (entry or fields).get("revision_changes")) is not None:
                 response.update(replaces=replaces, revision_changes=changes)
@@ -505,7 +794,7 @@ def run(args: argparse.Namespace) -> dict:
                 raise ValueError("Referenced assets must belong to the same case and script version.")
             if any(ref["request"]["parameters"]["astId"] not in active_asts for ref in references):
                 raise ValueError("Referenced assets must be active image ASTs in the current project requirements.")
-            image, revision, checksum = _publication_candidate(project, args, {**source, "checksum": published_source["sha256"]})
+            image, revision, checksum, _ = _publication_candidate(project, args, {**source, "checksum": published_source["sha256"]})
             with image.open("rb") as stream:
                 raw = stream.read(MAX_IMAGE_BYTES + 1)
             if len(raw) > MAX_IMAGE_BYTES:
@@ -519,6 +808,7 @@ def run(args: argparse.Namespace) -> dict:
                           "artifactId": args.artifact_id, "astId": args.ast_id, "outputId": args.output_id,
                           "references": [ref["response"]["assetId"] for ref in references]}
             receipt.update(image=_binding(project, image, raw), candidate_revision=revision, candidate_source=args.shown or "workbench", script_version=script["response"]["version"],
+                           script_binding=_asset_script_binding(published_source, source["artifact_id"]),
                            script_publication=_path(project, args.script_publication).relative_to(project).as_posix(),
                            reference_publications=[_path(project, path).relative_to(project).as_posix()
                                                    for path in args.reference_publication])
@@ -535,7 +825,8 @@ def run(args: argparse.Namespace) -> dict:
                                                 output_id=args.output_id, references=parameters["references"])
             receipt["readback"] = {"status": "unknown"}
         elif args.command == "decision":
-            publication = read_publication(project, args.publication, client, args.stage)
+            publication = read_publication(project, args.publication, client, args.stage,
+                                           verify_source=args.stage == "script")
             parameters = {key: publication["response"][key] for key in ("caseId", "stage", "version")}
             receipt["publication"] = _path(project, args.publication).relative_to(project).as_posix()
             if args.stage == "script":
@@ -561,17 +852,26 @@ def run(args: argparse.Namespace) -> dict:
                 row["logical_id"], row["status"], row.get("path_or_url"), row.get("revision")
             ) == ("narrative.package", "candidate", source["path"], source["revision"])), None)
             if candidate:
+                if candidate.get("revision_requested"):
+                    raise ValueError("本版已收到返修请求，请重新交审新修订")
                 if candidate.get("checksum") not in (None, source["sha256"]):
                     raise ValueError("待发布的编导稿与候选登记字节不一致，请先核对原文件")
                 if not candidate.get("website_publication_started"):
                     candidate["website_publication_started"] = True
-                    save_manifest(project, manifest)
+                    if candidate.get("revision_managed"):
+                        write_json(project / MANIFEST_PATH, manifest)
+                    else:
+                        save_manifest(project, manifest)
         if route == "publish-assets":
             operation = submission_path(project, receipt)
             if receipt_path == operation or operation.parent.parent.parent in receipt_path.parents:
                 raise ValueError("回执位置不能覆盖送审绑定")
             binding = submission_binding(receipt)
             saved = json.loads(operation.read_text()) if operation.is_file() else {"binding": binding}
+            if "script_binding" not in saved["binding"]:
+                # Keep legacy operation retries bound to the originally stored POST.
+                binding.pop("script_binding")
+                receipt.pop("script_binding")
             if saved["binding"] != binding:
                 raise ValueError("同一网站操作已绑定其他候选或修订")
             if "remote" not in saved and "before_generation" not in saved:
@@ -628,6 +928,32 @@ def run(args: argparse.Namespace) -> dict:
                 except OSError:
                     blocked.report["local_adoption_note_saved"] = False
                 raise blocked from cause
+        if route == "decision":
+            decision = receipt["response"]
+            if args.stage == "script" and decision.get("decisionStatus") == "changes":
+                result["revision_request"] = _request_website_script_revision(project, publication, receipt_path)
+            if args.stage == "assets":
+                status = decision["decisionStatus"]
+                if status == "changes" or args.adopt_assets:
+                    step = "local_return" if status == "changes" else "local_adoption"
+                    try:
+                        if status == "changes":
+                            report = _website_asset_return(project, publication, client, decision, receipt_path)
+                            result["asset_return"] = report
+                        elif effective_approval(decision):
+                            report = _website_asset_adoption(project, publication, client, decision)
+                            result["adoption"] = report
+                            receipt["formal_adoption_performed"] = not report["already_recorded"]
+                        else:
+                            report = {"ok": False, "step": step, "code": "WEBSITE_APPROVAL_NOT_EFFECTIVE"}
+                        write_json(receipt_path, {**receipt, step: report})
+                    except (OSError, ValueError, TypeError, KeyError) as cause:
+                        blocked = _AssetDecisionBlocked(cause, step=step, receipt_path=receipt_path, receipt=receipt)
+                        try:
+                            write_json(receipt_path, {**receipt, step: blocked.report})
+                        except OSError:
+                            blocked.report["local_note_saved"] = False
+                        raise blocked from cause
         return result
 
 
@@ -644,7 +970,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         result = run(args)
-    except _ScriptAdoptionBlocked as exc:
+    except (_ScriptAdoptionBlocked, _AssetDecisionBlocked) as exc:
         parser.exit(2, json.dumps(exc.report, ensure_ascii=False) + "\n")
     except AgentReviewError as exc:
         parser.exit(2, "Agent Review failed (" + exc.code + "); check the receipt and remote status before retrying.\n")

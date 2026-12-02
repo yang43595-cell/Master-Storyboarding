@@ -196,6 +196,42 @@ def test_product_pack_media_requires_approved_product_and_exact_source_bytes(tmp
         resolve_pack_media(project, pack, ref, assets)
 
 
+def test_real_product_default_paths_pass_pack_media_preflight(tmp_path, monkeypatch):
+    from scripts import narrative_package
+    from scripts.core import product_reference_pack
+    from scripts.core.io import read_json
+
+    project = tmp_path / "production"
+    root = tmp_path / "repo" / "knowledge" / "locked" / "R15"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(product_reference_pack, "REPO", tmp_path / "repo")
+    monkeypatch.setattr(narrative_package, "REPO", tmp_path / "repo")
+    photo = root / "packaging.png"
+    photo.write_bytes(b"synthetic packaging bytes")
+    action = root / "action.mp4"
+    action.write_bytes(b"synthetic action bytes")
+    manifest = root / "manifest.json"
+    write_json(manifest, {"kind": "fixture"})
+    pack = {"manifest_path": str(manifest), "references": [
+        {"id": "photo", "path": str(photo), "role": "packaging", "sha256": artifacts.digest(photo)},
+        {"id": "action", "path": str(action), "role": "action", "action_key": "apply", "sha256": artifacts.digest(action)},
+    ]}
+    monkeypatch.setattr(narrative_package, "load_kickoff", lambda _: {"product": {"mode": "replace"}})
+    monkeypatch.setattr(narrative_package, "resolve_product_pack", lambda _: pack)
+    write_json(project / "package.json", {"status": "candidate", "story_paragraphs": [{"paragraph_id": "STP-01"}]})
+    input_path = project / "assets.json"
+    write_json(input_path, {"asset_id": "AST-PRODUCT", "category": "REAL_PRODUCT", "name": "fixture product"})
+    assert narrative_package.main(["put-assets", "--project", str(project), "--package", "package.json",
+                                   "--input", str(input_path)]) == 0
+    requirements = read_json(project / "package.json")["asset_requirements"]
+    ref = {"asset_id": "AST-PRODUCT", "product_reference_id": "action", "path": str(action),
+           "sha256": artifacts.digest(action), "kind": "video", "role": "action",
+           "action_references": [{"action_key": "apply"}]}
+    assert product_reference_pack.resolve_pack_media(project, pack, ref, requirements) == action
+    requirements[0]["reference_paths"] = [str(manifest.relative_to(product_reference_pack.REPO))]
+    assert product_reference_pack.resolve_pack_media(project, pack, ref, requirements) == action
+
+
 def test_method_versions_resolve_only_within_recorded_and_explicit_roots(tmp_path):
     project = tmp_path/'project'; project.mkdir()
     methods = tmp_path/'methods'; methods.mkdir()

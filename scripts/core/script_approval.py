@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .agent_review_api import DEFAULT_BASE_URL, effective_approval
+from . import confirmation_scope
 from .manifest_store import load_manifest
 from .project_kickoff import load_kickoff
 from .story_sources import SUBTITLE_REVIEW_DISCLOSURE, narrative_review_projections, validate_story_sources
@@ -40,7 +41,7 @@ def project_file(project: Path, value: str | Path) -> Path:
     return candidate
 
 
-def read_publication(project, path, client, stage):
+def read_publication(project, path, client, stage, *, verify_source=True):
     saved = json.loads(project_file(project, path).read_text(encoding="utf-8"))
     if (saved.get("kind") != "agent-review-api-receipt" or saved.get("project_path") != str(project)
             or saved.get("base_url") != client.base_url
@@ -53,12 +54,13 @@ def read_publication(project, path, client, stage):
         raise ValueError("Publication receipt lacks the exact successful remote binding.")
     if "preflight" in saved and response.get("projectId") != saved["preflight"]["response"]["case"]["projectId"]:
         raise ValueError("Publication receipt belongs to a different website project than the preflight check.")
-    source = saved["source_json"] if stage == "script" else saved["image"]
-    original = project_file(project, source["path"])
-    if hashlib.sha256(original.read_bytes()).hexdigest() != source["sha256"]:
-        raise ValueError("The source changed after publication.")
-    if stage == "assets" and response.get("sha256") != source["sha256"]:
-        raise ValueError("The published image hash does not match the local image.")
+    if verify_source or stage == "script":
+        source = saved["source_json"] if stage == "script" else saved["image"]
+        original = project_file(project, source["path"])
+        if hashlib.sha256(original.read_bytes()).hexdigest() != source["sha256"]:
+            raise ValueError("The source changed after publication.")
+        if stage == "assets" and response.get("sha256") != source["sha256"]:
+            raise ValueError("The published image hash does not match the local image.")
     if stage == "assets" and "readback" in saved:
         readback = saved["readback"]
         if not isinstance(readback, dict) or readback.get("status") not in ("current", "historical", "unknown"):
@@ -184,7 +186,8 @@ else:
 
         @classmethod
         def from_message(cls, project, *, artifact_id, path, revision, sha256, message, load_manifest_fn=None):
-            if not isinstance(message, dict) or message.get("scope") != "artifact":
+            if (not isinstance(message, dict) or message.get("scope") != confirmation_scope.SCOPE_ARTIFACT
+                    or not confirmation_scope.is_whole_artifact(message)):
                 raise ValueError("对话确认必须覆盖编导整稿")
             quote, at, reference = (message.get(key) for key in ("quote", "at", "review_ref"))
             if not all(isinstance(value, str) and value.strip() for value in (quote, at, reference)):

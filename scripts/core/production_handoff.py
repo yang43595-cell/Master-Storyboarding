@@ -9,7 +9,7 @@ from .acceptance_rules import (require_asset_workflow_authorization, require_wor
                                validate_agent_acceptance)
 from .artifacts import (artifact_is_adopted, cache_file_digests, digest, exact_narrative_approval, load_manifest,
                         project_path, validate_current_dependencies)
-from .asset_batch_receipt import (DIRECT_RECEIPTS, DIRECT_REQUESTS, summarize_asset_batch_receipt,
+from .asset_batch_receipt import (DIRECT_REQUESTS, direct_receipt_path, summarize_asset_batch_receipt,
                                   validate_asset_batch_targets, validate_asset_review_targets)
 from .asset_refs import _output_decisions, _returned_candidates, asset_index, candidate_was_returned, load_asset_list
 from .candidate_test import require_production_manifest
@@ -140,7 +140,19 @@ def _pending_asset_batches(project, narrative, relevant_assets, confirmed, *, ac
                     or batch['request_sha256'] != index.stem or batch['narrative_id'] != narrative['artifact_id']
                     or batch['narrative_sha256'] != narrative['checksum']):
                 continue
-            collect(DIRECT_RECEIPTS / index.name, batch['targets'], {'context_id': None, 'request_sha256': index.stem},
+            if request_ref := batch.get('request'):
+                request = project_path(project, request_ref)
+                if not request.is_relative_to(project):
+                    continue
+                raw = request.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != index.stem:
+                    continue
+                planned = json.loads(raw)
+                if (planned.get('image_targets') != batch['targets']
+                        or planned.get('image_output_kinds', {}) != batch['image_output_kinds']):
+                    continue
+            collect(direct_receipt_path(batch, index.stem), batch['targets'],
+                    {'context_id': None, 'request_sha256': index.stem},
                     batch['image_output_kinds'])
         except (*EVIDENCE_ERRORS, AttributeError):
             continue

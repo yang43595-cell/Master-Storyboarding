@@ -9,7 +9,8 @@ from .io import sha256_file
 from .media_types import MEDIA_EXTENSIONS
 
 
-PACK_ROOT = Path(__file__).resolve().parents[2] / "assets" / "product-references"
+REPO = Path(__file__).resolve().parents[2]
+PACK_ROOT = REPO / "assets" / "product-references"
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _USAGES = {"display", "real_use"}
@@ -210,8 +211,9 @@ def resolve_pack_media(project, pack, reference, asset_requirements):
     if pack.get("current_manifest_path"):
         selected_paths.add(Path(pack["current_manifest_path"]))
     if not any(asset.get("asset_id") == reference.get("asset_id") and asset.get("category") == "REAL_PRODUCT"
-               and any(_same_file((project / raw).resolve(), selected) for selected in selected_paths
-                       for raw in asset.get("reference_paths", []) if isinstance(raw, str))
+               and any(_same_file(root / raw, selected) for selected in selected_paths
+                       for raw in asset.get("reference_paths", []) if isinstance(raw, str)
+                       for root in (project, REPO))
                for asset in asset_requirements):
         raise ValueError("产品参考须对应已采用编导稿中选用本包的真实商品")
     roles = reference.get("roles", [reference.get("role")])

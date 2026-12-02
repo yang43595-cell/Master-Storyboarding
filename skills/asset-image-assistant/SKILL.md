@@ -15,11 +15,12 @@ description: 在叙事包正式采用后直接按已登记 AST 需求核对和�
    - 用 `read_file` 实看拟复用或新产出的候选图（单代理每批 ≤6 张，核五官服饰、无水印穿帮、真实商品包装一致；严禁盲信文件名）。
    - 准备紧凑候选数组 `/tmp/asset_candidates.json`，每项格式：
      `{"target": "AST-CH-01@CH-01_单图", "src": "<图路径>", "kind": "人物单图|大头照|服装三视图|场景母图|道具母图", "purpose": "...", "final_output_id": "<服装三视图对应的1x4输出ID>"}`（`REAL_PRODUCT` 商品图 `kind` 填 `"道具母图"`）。
-   - 运行一键登记与交审单生成（对话内免弹窗加 `--no-open`）：
+   - 运行一键登记与交审单生成（默认不弹窗）：
      `PYTHONPATH=scripts .venv/bin/python scripts/asset_stage_cli.py stage-and-show --project "<项目路径>" --input /tmp/asset_candidates.json`
 3. **用户确认后一键落账 + 本地自动拼出 1×4 人物板**：
    `PYTHONPATH=scripts .venv/bin/python scripts/asset_stage_cli.py confirm-round --project "<项目路径>" --shown <上步shown编号> --quote "<用户原话>" --compose-boards`
-   （用户已看过并明确确认该批拼版成品时，传 `--auto-confirm-boards --boards-quote "<确认该批拼版的用户原话>"`，可用 `--boards-review-ref` 绑定消息；编导升版但资产未变时直接用 `rebind-unchanged`。）
+   （用户已看过并明确确认该批拼版成品时，传 `--auto-confirm-boards --boards-quote "<确认该批拼版的用户原话>"`，可用 `--boards-review-ref` 绑定消息。）
+   - 编导升版后，用户明确同意沿用原图时，用 `rebind-unchanged --project "<项目路径>" --quote "<用户同意沿用的原话>"`。程序核对各 AST 的旧版和当前需求，发生变化或缺旧版依据时停止沿用。
 
 ## 二、仅在“缺图需新生成”时按需执行的规则（纯复用项目跳过）
 

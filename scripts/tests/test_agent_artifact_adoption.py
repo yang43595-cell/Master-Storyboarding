@@ -400,6 +400,40 @@ def test_narrative_adopts_only_under_creative_director_workflow_authorization(tm
     assert not artifacts.artifact_is_confirmed(adopted, state, tmp_path)
 
 
+def test_delegated_narrative_revision_commits_under_kickoff_without_human_confirmation(tmp_path):
+    from scripts.core.project_kickoff import REQUEST_PATH
+    from scripts.core.story_sources import validate_story_sources
+
+    base, _ = confirmed_narrative(tmp_path)
+    original = json.loads((tmp_path / base["dialogue_evidence_path"]).read_bytes())
+    original["dialogues"][0]["origin"]["revision"] = "R02"
+    original["dialogues"][0].pop("verification")
+    evidence = tmp_path / "revised-evidence.json"
+    write_json(evidence, original)
+    candidate = {**base, "revision": "R02", "dialogue_evidence_path": evidence.name,
+                 "dialogue_evidence_sha256": artifacts.digest(evidence)}
+    revised = tmp_path / "N2.json"
+    write_json(revised, candidate)
+    write_json(tmp_path / REQUEST_PATH, {"kickoff": {"decision_ref": "fixture", "product": {"mode": "none"},
+        "canvas": {"platform": "redframe", "model": "Seedance 2.5", "aspect_ratio": "9:16",
+                   "resolution": "720p", "create_new": True}}})
+    aa.register_workflow_authorization(tmp_path, authorization_id="SYNTHETIC-FLOW",
+        authorization_ref="fixture", skills=["creative-director"])
+    before = load_project_state(tmp_path)["user_confirmations"]
+    rc.open_change(tmp_path, change_id="SCRIPT-DELEGATE", tier="T1", logical_ids=["narrative.package"],
+                   reason="fixture", authorization_id="SYNTHETIC-FLOW")
+    rc.record_candidate(tmp_path, change_id="SCRIPT-DELEGATE", artifact_id="N2", logical_id="narrative.package",
+                        artifact_type="narrative.package", candidate_path=revised.name, revision="R02")
+    entry = artifacts.load_manifest(tmp_path)["artifacts"][-1]
+    rc.confirm_agent_candidate(tmp_path, change_id="SCRIPT-DELEGATE", report_path=str(report(tmp_path, entry)))
+    rc.commit_change(tmp_path, change_id="SCRIPT-DELEGATE")
+    state = load_project_state(tmp_path)
+    adopted = artifacts.load_manifest(tmp_path)["artifacts"][-1]
+    assert state["user_confirmations"] == before and adopted["user_approved"] is False
+    assert artifacts.artifact_is_adopted(adopted, state, tmp_path)
+    validate_story_sources(candidate, narrative_path=revised, project_root=tmp_path)
+
+
 def test_authorized_stale_image_revision_carries_evidence_in_atomic_candidate(tmp_path):
     from test_quality_evidence_consumers import agent_fixture
     _, base = agent_fixture(tmp_path)

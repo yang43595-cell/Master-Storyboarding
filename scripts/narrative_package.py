@@ -254,15 +254,13 @@ def _put_assets(project, args):
     items = inp if isinstance(inp, list) else list(inp.get("asset_requirements") or [inp])
     kickoff = load_kickoff(project) or {}
     pack = resolve_product_pack(kickoff["product"]) if isinstance(kickoff.get("product"), dict) else None
-    pack_rel_paths = []
+    pack_paths = []
     if pack:
+        pack_paths.append(pack["manifest_path"])
         for r in pack.get("references", []):
             p = Path(r["path"]).resolve()
             if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-                try:
-                    pack_rel_paths.append(p.relative_to(REPO).as_posix())
-                except ValueError:
-                    pack_rel_paths.append(str(p))
+                pack_paths.append(str(p))
     all_pids = [p["paragraph_id"] for p in pkg.get("story_paragraphs") or []] or ["STP-01"]
     built = list(pkg.get("asset_requirements") or [])
     for a in items:
@@ -278,7 +276,7 @@ def _put_assets(project, args):
             "identity_constraints": list(a.get("identity_constraints") or [f"{a['name']} 全片外观、材质与比例保持一致"]),
             "required_states": list(a.get("required_states") or ["常规标准状态"]),
             "interactions": list(a.get("interactions") or []),
-            "reference_paths": list(a.get("reference_paths") or (pack_rel_paths[:4] if cat == "REAL_PRODUCT" else [])),
+            "reference_paths": list(a.get("reference_paths") or (pack_paths[:5] if cat == "REAL_PRODUCT" else [])),
             "unknowns": list(a.get("unknowns") or []),
             "image_decision": str(a.get("image_decision") or "复用现有素材"),
             "image_reason": str(a.get("image_reason") or "使用已核对的母版或实物参考锁定本轮外观"),
@@ -430,10 +428,12 @@ def cmd_submit_chat_review(args: argparse.Namespace) -> int:
     if res.returncode != 0:
         raise SystemExit(f"review_text_cli prepare 失败：{res.stderr.strip() or res.stdout.strip()}")
     if chg_id:
+        prepared = json.loads(res.stdout)
         if active.get("status") == "awaiting_impact_confirmation":
             rc.confirm_impact(project, change_id=chg_id, approval_ref=args.impact_ref)
         rc.record_candidate(project, change_id=chg_id, artifact_id=art_id, logical_id="narrative.package",
-                            artifact_type="narrative.package", candidate_path=pkg_rel, revision=rev, depends_on=[])
+                            artifact_type="narrative.package", candidate_path=pkg_rel, revision=rev, depends_on=[],
+                            script_reading=prepared)
     sha = _sha256(pkg_path)
     try:
         kickoff = load_kickoff(project) or {}

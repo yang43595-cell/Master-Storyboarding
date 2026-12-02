@@ -272,7 +272,8 @@ def _check_dialogue_review(record, project_root, resolve_path, evidence_digests,
         known_speaker = isinstance(speaker, str) and bool(speaker.strip()) and not unknown_speaker and speaker_status == 'verified'
         if not known_speaker or resolution is None or resolution.get('speaker_id') != speaker:
             unresolved.append(ident)
-            if known_speaker and resolution is None and kind in {'authored_addition', 'authorized_revision'}:
+            if (known_speaker and resolution is None and ident not in conflicts
+                    and kind in {'authored_addition', 'authorized_revision'}):
                 awaiting_creative_approval.append(ident)
             if (kind == 'source_reproduction' and row.get('origin') is not None
                     and resolution is None and row.get('verified_timing') is None

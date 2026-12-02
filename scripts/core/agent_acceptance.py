@@ -10,6 +10,7 @@ import re
 import json
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from .errors import StageContextError
 from .io import project_lock, read_json, sha256_file, sha256_json, utc_now
@@ -88,6 +89,40 @@ def validate_agent_acceptance(project, entry, *, state=None, file_digest=None, r
         read_json_fn=read_json if read_json_fn is None else read_json_fn,
         repo_root=ROOT,
     )
+
+
+def prepare_self_check_template(project, artifact_id, output, *, auto_accept):
+    """Choose a writable report path or resume the exact adopted report under the caller's lock."""
+    from .artifacts import load_manifest, project_path, require_writable_package_path
+
+    manifest = load_manifest(project)
+    entries = manifest['artifacts']
+    entry = next((row for row in entries if row['artifact_id'] == artifact_id), None)
+    if entry is None:
+        raise StageContextError(f'先用 register 登记候选：{artifact_id}')
+    target = project_path(project, output)
+    if target == project or not target.is_relative_to(project):
+        raise StageContextError('自查报告须使用项目内文件路径')
+    resume = auto_accept and entry.get('status') == 'current'
+    for row in entries:
+        pointer = row.get('agent_acceptance')
+        bound = pointer.get('report_path') if isinstance(pointer, dict) else None
+        if (bound and project_path(project, bound) == target
+                and not (resume and row is entry)):
+            raise StageContextError(f"自查报告已绑定产物 {row['artifact_id']}，请保留原报告并使用新的报告路径")
+    if resume:
+        pointer = entry.get('agent_acceptance')
+        bound = pointer.get('report_path') if isinstance(pointer, dict) else None
+        if not bound:
+            raise StageContextError('当前产物缺原自主验收报告；如需重新验收，请开案并使用新修订及新报告路径')
+        target = project_path(project, bound)
+        result = accept_artifact(SimpleNamespace(project=project, artifact_id=artifact_id, self_check_json=target))
+        return entry, target, result
+    if auto_accept and (entry.get('status') != 'candidate' or entry.get('user_approved')
+                        or 'agent_acceptance' in entry):
+        raise StageContextError('请使用可采用的候选；已确认产物返修须开案并使用新修订及新报告路径')
+    require_writable_package_path(project, target, manifest=manifest)
+    return entry, target, None
 
 
 def accept_artifact(args):

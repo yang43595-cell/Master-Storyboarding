@@ -82,7 +82,19 @@ def show_change(project: Path) -> dict[str, Any]:
     return _store_show_change(project, read_json_fn=read_json)
 
 
-def _manifest_digest(manifest: dict[str, Any]) -> str:
+_SCRIPT_REVIEW_TRACKING = {"website_publication_started", "reading_copy", "review_markdown"}
+
+
+def _manifest_digest(manifest: dict[str, Any], candidate: dict | None = None, *, legacy_timestamp=False) -> str:
+    if candidate and candidate.get("logical_id") == "narrative.package":
+        manifest = {**manifest, "artifacts": [
+            {key: value for key, value in item.items() if key not in _SCRIPT_REVIEW_TRACKING}
+            if item.get("artifact_id") == candidate["artifact_id"] else item
+            for item in manifest["artifacts"]
+        ]}
+        if not legacy_timestamp:
+            # Publishing or refreshing the reading copy updates this bookkeeping timestamp.
+            manifest.pop("updated_at", None)
     return sha256_json(manifest)
 
 
@@ -131,10 +143,16 @@ def _assert_active(control: dict[str, Any], change_id: str) -> dict[str, Any]:
 
 
 def _assert_manifest_head(change: dict[str, Any], manifest: dict[str, Any]) -> None:
-    expected = change.get("manifest_sha256")
-    actual = _manifest_digest(manifest)
-    if expected != actual:
+    if not _manifest_head_matches(change, manifest):
         raise RevisionControlError("产物清单已变化，必须重新 inspect/open 变更案")
+
+
+def _manifest_head_matches(change: dict[str, Any], manifest: dict[str, Any]) -> bool:
+    expected = change.get("manifest_sha256")
+    candidate = change.get("candidate_receipt")
+    return (expected == _manifest_digest(manifest, candidate)
+            or bool(candidate and candidate.get("logical_id") == "narrative.package"
+                    and expected == _manifest_digest(manifest, candidate, legacy_timestamp=True)))
 
 
 def _append_confirmation(state: dict[str, Any], receipt: dict[str, Any]) -> None:
@@ -339,6 +357,54 @@ _CANDIDATE_REFRESH_STATUSES = {
 }
 
 
+def request_script_revision(project: Path, *, review_ref: str, artifact_id: str | None = None,
+                            source_binding: dict | None = None, quote: str | None = None) -> dict[str, Any]:
+    """Record a rejection against the still-pending narrative with these exact bytes."""
+    if not review_ref.strip() or (source_binding is None and (not artifact_id or not quote or not quote.strip())):
+        raise RevisionControlError("编导打回须提供待审产物 ID、用户原话和准确消息位置")
+    project = project.resolve()
+    with project_lock(project):
+        from .revision_store import require_production
+        require_production(project)
+        manifest = load_manifest(project)
+        entries = [row for row in manifest["artifacts"]
+                   if row.get("logical_id") == "narrative.package" and row.get("status") == "candidate"
+                   and not row.get("user_approved") and not row.get("agent_acceptance")
+                   and not row.get("candidate_test")
+                   and (artifact_id is None or row.get("artifact_id") == artifact_id)]
+        if source_binding is not None:
+            bound_path = project_path(project, source_binding["path"])
+            entries = [row for row in entries if project_path(project, row["path_or_url"]) == bound_path
+                       and row.get("revision") == source_binding["revision"]
+                       and row.get("checksum") == source_binding["sha256"]]
+        if not entries and source_binding is not None:
+            return {"recorded": False, "status": "no_matching_candidate"}
+        if len(entries) != 1:
+            raise RevisionControlError("须匹配唯一待审编导候选")
+        entry = entries[0]
+        source, _ = _within_project(project, entry["path_or_url"])
+        if sha256_file(source) != entry.get("checksum"):
+            raise RevisionControlError("待审编导候选已偏离登记字节，不能登记打回")
+        if entry.get("revision_requested"):
+            return {"recorded": True, "artifact_id": entry["artifact_id"], "already_requested": True}
+        control = _load_control(project)
+        active = control.get("active_change") or {}
+        updates = {project / MANAGE / "artifact_manifest.json": manifest}
+        candidate = active.get("candidate_receipt") or {}
+        active_candidate = candidate.get("artifact_id") == entry["artifact_id"]
+        head_matches = active_candidate and _manifest_head_matches(active, manifest)
+        entry.update(revision_requested=True, revision_requested_at=utc_now(), revision_request_ref=review_ref)
+        if quote is not None:
+            entry["revision_request_quote"] = quote
+        if active_candidate:
+            if head_matches:
+                active["manifest_sha256"] = _manifest_digest(manifest, candidate)
+            active["status"] = "blocked"
+            updates[project / CONTROL_RELATIVE] = control
+        _commit_json_transaction_unlocked(project, updates, reason="request script revision")
+        return {"recorded": True, "artifact_id": entry["artifact_id"]}
+
+
 def record_candidate(
     project: Path,
     *,
@@ -350,6 +416,9 @@ def record_candidate(
     revision: str,
     depends_on: list[str] | None = None,
     artifact_metadata: dict[str, Any] | None = None,
+    script_reading: dict[str, Any] | None = None,
+    replaces_script: dict[str, Any] | None = None,
+    expected_checksum: str | None = None,
 ) -> dict[str, Any]:
     if artifact_metadata is not None and (
             artifact_type != "visual-supplement-image"
@@ -377,7 +446,41 @@ def record_candidate(
         )
         source, relative = _within_project(project, candidate_path)
         checksum = sha256_file(source)
+        if expected_checksum is not None and checksum != expected_checksum:
+            raise RevisionControlError("候选已偏离通过校验的 SHA-256，请重新运行 register")
         same_change = isinstance(prior_receipt, dict) and prior_receipt.get("artifact_id") == artifact_id
+        reading_fields = {}
+        if script_reading is not None:
+            prepared_source, reading = script_reading["source_json"], script_reading["markdown"]
+            reading_path, _ = _within_project(project, reading["path"])
+            if (logical_id != "narrative.package" or project_path(project, prepared_source["path"]) != source
+                    or prepared_source["revision"] != revision or prepared_source["sha256"] != checksum
+                    or sha256_file(reading_path) != reading["sha256"]):
+                raise RevisionControlError("阅读稿或候选源稿已偏离送审时字节")
+            field = "review_markdown" if prepared_source["awaiting_subtitle_approval_ids"] else "reading_copy"
+            reading_fields[field] = copy.deepcopy(reading)
+        if existing_cand and existing_cand.get("revision_requested"):
+            raise RevisionControlError("本版已收到返修请求，须另存新修订并指定被替代的候选")
+        if (existing_cand and logical_id == "narrative.package" and existing_cand.get("website_publication_started")
+                and checksum != existing_cand.get("checksum")):
+            raise RevisionControlError("已发布候选须先登记打回，再另存新修订")
+        if prior_receipt and not same_change and logical_id == "narrative.package":
+            old = next((item for item in manifest["artifacts"]
+                        if item.get("artifact_id") == prior_receipt["artifact_id"]), None)
+            if old and old.get("revision_requested"):
+                if (not replaces_script or replaces_script.get("artifact_id") != old["artifact_id"]
+                        or existing_cand or old.get("revision") == revision
+                        or project_path(project, old["path_or_url"]) == source
+                        or sha256_file(project_path(project, old["path_or_url"])) != old["checksum"]):
+                    raise RevisionControlError("请用 prepare --replaces 指定准确打回候选，另存新修订与稿件")
+                reading_fields.update(replaces=old["artifact_id"], revision_changes=replaces_script["revision_changes"])
+                old.update(status="superseded", superseded_by=artifact_id, superseded_at=utc_now())
+                old.update({key: replaces_script[key] for key in ("user_edited_reading", "reading_copy", "review_markdown")
+                            if key in replaces_script})
+            elif replaces_script:
+                raise RevisionControlError("替代候选须对应本变更案中已打回的待审稿")
+        elif replaces_script:
+            raise RevisionControlError("替代候选须对应本变更案中已打回的待审稿")
         if existing_cand is not None:
             same_candidate = (
                 existing_cand.get("status") == "candidate"
@@ -421,6 +524,18 @@ def record_candidate(
             "base_manifest_sha256": base_manifest_sha,
             "recorded_at": utc_now(),
         }
+        if existing_cand is not None and same_change and logical_id == "narrative.package":
+            for key in ("replaces", "revision_changes"):
+                if key in existing_cand:
+                    reading_fields[key] = existing_cand[key]
+            if checksum == existing_cand.get("checksum"):
+                if "website_publication_started" in existing_cand:
+                    reading_fields["website_publication_started"] = existing_cand["website_publication_started"]
+                if script_reading is None:
+                    reading_fields.update({key: existing_cand[key] for key in ("reading_copy", "review_markdown")
+                                           if key in existing_cand})
+        receipt.update({key: reading_fields[key] for key in ("reading_copy", "review_markdown")
+                        if key in reading_fields})
         effective_depends_on = list(depends_on) if depends_on is not None else list(prior_item.get("depends_on", []))
         if (existing_cand is not None and not same_change
                 and existing_cand.get("depends_on") != effective_depends_on):
@@ -438,6 +553,7 @@ def record_candidate(
             "user_approved": False,
             "created_at": existing_cand.get("created_at", utc_now()) if existing_cand is not None else utc_now(),
             **copy.deepcopy(artifact_metadata or {}),
+            **reading_fields,
         }
         if existing_cand is not None:
             if (same_change and existing_cand == cand_entry
@@ -459,7 +575,7 @@ def record_candidate(
             edges = unchanged_director_edges(project, manifest, load_project_state(project),
                                              prior_item, target_item)
             change["frozen_logical_ids"] = sorted(dependency_closure(manifest, {logical_id}, unchanged_edges=edges))
-        change["manifest_sha256"] = _manifest_digest(manifest)
+        change["manifest_sha256"] = _manifest_digest(manifest, receipt)
         change["status"] = "awaiting_candidate_confirmation" if change.get("tier") == "T0" else "awaiting_review"
         return _commit_json_transaction_unlocked(project, {
             project / CONTROL_RELATIVE: control,
@@ -786,14 +902,15 @@ def commit_change(project: Path, *, change_id: str, website_approval=None, chat_
             raise RevisionControlError("候选文件提交前发生漂移")
         candidate_id = candidate.get("artifact_id")
         candidate_item = next((item for item in manifest.get("artifacts") or [] if item.get("artifact_id") == candidate_id), None)
-        if candidate_item is None or candidate_item.get("status") != "candidate":
+        if candidate_item is None or candidate_item.get("status") != "candidate" or candidate_item.get("revision_requested"):
             raise RevisionControlError("候选产物登记状态无效")
         state = load_project_state(project)
         approval_ref = getattr(chat_approval or website_approval, "approval_ref", None)
-        try:
-            require_script_approval(project, candidate_item, approval_ref, website_approval, chat_approval=chat_approval)
-        except ValueError as exc:
-            raise RevisionControlError(str(exc)) from exc
+        if agent_acceptance is None:
+            try:
+                require_script_approval(project, candidate_item, approval_ref, website_approval, chat_approval=chat_approval)
+            except ValueError as exc:
+                raise RevisionControlError(str(exc)) from exc
         if website_approval is not None or chat_approval is not None:
             if (project_path(project, candidate_item["path_or_url"]) != source
                     or any(candidate[key] != candidate_item[field] for key, field in (
@@ -829,6 +946,10 @@ def commit_change(project: Path, *, change_id: str, website_approval=None, chat_
             acceptance_report = validate_agent_acceptance(
                 project, candidate_item, state=state, file_digest=sha256_file, read_json_fn=read_json
             )
+            if (candidate_item.get("logical_id") == "narrative.package" and not any(
+                    check["id"] == "CREATIVE-DIALOGUE" and check["result"] == "pass"
+                    for check in acceptance_report["checks"])):
+                raise RevisionControlError("编导代审提交须有同版 CREATIVE-DIALOGUE 通过")
         elif change.get("workflow_authorization"):
             raise RevisionControlError("自主变更缺少本版验收，不用人工确认旁路")
         try:

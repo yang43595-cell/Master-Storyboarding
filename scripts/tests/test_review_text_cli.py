@@ -879,12 +879,17 @@ def test_kickoff_revision_requires_its_own_effective_website_approval(tmp_path, 
     save_preflight(tmp_path, status_response(version=f"{1:064x}", generation=1))
     args.narrative, args.markdown = Path("R02.json"), Path("R02.md")
     args.operation_id = "e2fc997d-b5f4-4c4d-bb6b-c4eaf43e0455"
-    cli.run(args)
     change_id = "SCRIPT-REVISION"
     rc.open_change(tmp_path, change_id=change_id, tier="T1", logical_ids=["narrative.package"], reason="synthetic")
     rc.confirm_impact(tmp_path, change_id=change_id, approval_ref="synthetic scope decision")
     rc.record_candidate(tmp_path, change_id=change_id, artifact_id="N-R02", logical_id="narrative.package",
                         artifact_type="narrative.package", candidate_path=source.name, revision="R02")
+    cli.run(args)
+    manifest_path = tmp_path / artifacts.MANIFEST_PATH
+    manifest = artifacts.load_manifest(tmp_path)
+    assert manifest["artifacts"][-1]["website_publication_started"]
+    manifest["updated_at"] = "2026-12-02T12:00:00Z"
+    write_json(manifest_path, manifest)
 
     assert "adoption" not in website_decision(tmp_path, "R01-now-historical.json")
     with pytest.raises(ValueError):
@@ -897,6 +902,12 @@ def test_kickoff_revision_requires_its_own_effective_website_approval(tmp_path, 
     assert artifacts.load_project_state(tmp_path)["current_artifacts"] == ["N-R01"]
 
     kickoff_review_site("approved")
+    changed = copy.deepcopy(manifest)
+    changed["artifacts"][0]["revision"] = "R99"
+    write_json(manifest_path, changed)
+    with pytest.raises(ValueError, match="产物清单已变化"):
+        website_decision(tmp_path, "R02-blocked-unrelated-entry.json", revision="R02", change_id=change_id)
+    write_json(manifest_path, manifest)
     website_decision(tmp_path, "R02-approved.json", revision="R02", change_id=change_id)
     first, second = artifacts.load_manifest(tmp_path)["artifacts"]
     assert first["status"] == "superseded"
@@ -1294,3 +1305,118 @@ def test_prepare_cli_reports_specific_local_validation_error(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "Review prepare failed local validation:" in err
     assert "missing.json" in err or "No such file" in err
+
+
+@pytest.mark.parametrize("channel,active_change", [("chat", False), ("website", False), ("website", True)])
+def test_script_return_blocks_late_approval_and_prepares_replacement(tmp_path, kickoff_review_site, channel, active_change):
+    original, package = narrative(tmp_path)
+    change_id = None
+    if active_change:
+        stage_cli.confirm_script_in_chat(chat_args(tmp_path, original))
+        package["revision"] = "R02"
+        original = tmp_path / "R02.json"
+        write_json(original, package)
+        change_id = "FIX"
+        rc.open_change(tmp_path, change_id=change_id, tier="T1", logical_ids=["narrative.package"], reason="fixture")
+        rc.confirm_impact(tmp_path, change_id=change_id, approval_ref="fixture impact")
+        rc.record_candidate(tmp_path, change_id=change_id, artifact_id="N-R02", logical_id="narrative.package",
+                            artifact_type="narrative.package", candidate_path=original.name, revision="R02")
+    revision = package["revision"]
+    old_id = f"N-{revision}"
+
+    def registered_reading(file, ident, *extra):
+        return cli.run(cli._parser().parse_args(["prepare", "--project", str(tmp_path), "--narrative", file.name,
+            "--output", file.with_suffix(".md").name, "--artifact-id", ident, *extra]))
+
+    registered_reading(original, old_id)
+    if channel == "chat":
+        args = ["request-script-revision", "--project", str(tmp_path), "--artifact-id", old_id,
+                "--quote", "请调整结尾", "--review-ref", "fixture chat return"]
+        raw = original.read_bytes()
+        original.write_bytes(raw + b"\n")
+        with pytest.raises(ValueError, match="偏离登记字节"):
+            stage_cli.main(args)
+        original.write_bytes(raw)
+        assert stage_cli.main(args) == 0
+        ref = "fixture chat return"
+    else:
+        publication = "publish.json" if revision == "R01" else "R02-publish.json"
+        publish = publish_args(tmp_path, publication)
+        publish.narrative, publish.markdown = Path(original.name), Path(original.with_suffix(".md").name)
+        cli.run(publish)
+        kickoff_review_site("changes")
+        ref = str(tmp_path / "website-return.json")
+        result = cli.run(cli._parser().parse_args(["decision", "--project", str(tmp_path), "--stage", "script",
+            "--publication", publication, "--token-file", "/not-read-by-mock", "--receipt", ref]))
+        assert result["response"]["decisionStatus"] == "changes"
+
+    returned = artifacts.load_manifest(tmp_path)["artifacts"][-1]
+    assert returned["revision_requested"] is True and returned["revision_request_ref"] == ref
+    assert returned["revision_requested_at"]
+    with pytest.raises(ValueError, match="返修请求|等待审核|提交条件"):
+        stage_cli.confirm_script_in_chat(chat_args(tmp_path, original, revision, change_id=change_id))
+
+    next_revision = "R03" if active_change else "R02"
+    package["revision"] = next_revision
+    package["story_paragraphs"][0]["text"] += "结尾改过。"
+    new = tmp_path / f"{next_revision}.json"
+    write_json(new, package)
+    next_id = f"N-{next_revision}"
+    result = registered_reading(new, next_id, "--replaces", old_id)
+    assert result["revision_changes"]["story_paragraphs"]["updated"] == ["STP-01"]
+    prior, replacement = artifacts.load_manifest(tmp_path)["artifacts"][-2:]
+    assert (prior["status"], prior["superseded_by"], replacement["replaces"]) == ("superseded", next_id, old_id)
+    adopted = stage_cli.confirm_script_in_chat(chat_args(tmp_path, new, next_revision, change_id=change_id))
+    assert adopted["artifact"]["status"] == "current"
+
+
+def test_website_approval_syncs_chat_adopted_exact_version_once(tmp_path, kickoff_review_site):
+    source, _ = narrative(tmp_path)
+    prepare(tmp_path)
+    cli.run(publish_args(tmp_path))
+    stage_cli.confirm_script_in_chat(chat_args(tmp_path, source))
+    args = stage_cli.parser().parse_args(["handoff", "--project", str(tmp_path), "--to-skill", "storyboard-planner"])
+    with pytest.raises(ValueError, match="缺有效导演流程授权"):
+        stage_cli.handoff(args)
+    assert website_decision(tmp_path, "later-website.json")["adoption"]["already_current"]
+    state_after = artifacts.load_project_state(tmp_path)
+    entry = artifacts.load_manifest(tmp_path)["artifacts"][0]
+    assert entry["website_approval_ref"] == str(tmp_path / "later-website.json")
+    assert [r["channel"] for r in state_after["user_confirmations"]] == ["chat_confirmation", "website_review"]
+    assert stage_cli.handoff(args)["artifact_ids"] == ["N-R01"]
+    assert website_decision(tmp_path, "same-website-again.json")["adoption"]["already_current"]
+    assert artifacts.load_project_state(tmp_path) == state_after
+
+
+@pytest.mark.parametrize("scope_field", ["shot_ids", "scene_ids", "segment_ids", "dialogue_ids"])
+def test_chat_artifact_scope_rejects_local_ids(tmp_path, scope_field):
+    source, _ = narrative(tmp_path)
+    args = chat_args(tmp_path, source)
+    message = Path(args.confirmation_json)
+    write_json(message, {**json.loads(message.read_bytes()), scope_field: ["LOCAL-01"]})
+    with pytest.raises(ValueError, match="覆盖编导整稿"):
+        stage_cli.confirm_script_in_chat(args)
+    assert not artifacts.load_manifest(tmp_path)["artifacts"]
+
+
+def test_active_script_revision_preserves_hard_subtitle_reading_for_chat_adoption(tmp_path, kickoff_review_site):
+    from scripts import narrative_package
+    from test_dialogue_origins import bind, fixture
+
+    source, _ = narrative(tmp_path)
+    stage_cli.confirm_script_in_chat(chat_args(tmp_path, source))
+    record = fixture(tmp_path, isolated=False)
+    record["dialogues"].pop(1)
+    package = bind(tmp_path, record)
+    package.update(revision="R02", open_questions=[])
+    source = tmp_path / "R02.json"
+    write_json(source, package)
+    rc.open_change(tmp_path, change_id="CAPTIONS", tier="T1", logical_ids=["narrative.package"], reason="fixture")
+    assert narrative_package.main(["submit-chat-review", "--project", str(tmp_path), "--package", source.name,
+                                   "--impact-ref", "fixture scope", "--artifact-id", "N-R02"]) == 0
+    candidate = artifacts.load_manifest(tmp_path)["artifacts"][-1]
+    proof = candidate["review_markdown"]
+    assert rc.show_change(tmp_path)["active_change"]["candidate_receipt"]["review_markdown"] == proof
+    adopted = stage_cli.confirm_script_in_chat(chat_args(tmp_path, source, "R02", change_id="CAPTIONS"))
+    assert adopted["confirmation"]["subtitle_review_ids"] == ["DLG-01", "DLG-02"]
+    assert adopted["confirmation"]["review_markdown"] == {k: proof[k] for k in ("path", "sha256")}

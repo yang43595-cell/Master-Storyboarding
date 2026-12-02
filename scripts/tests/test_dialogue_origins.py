@@ -314,6 +314,23 @@ def test_valid_new_dialogue_binding_passes_production_source_validation(tmp_path
     assert n == before
 
 
+def test_conflicting_source_is_not_waiting_only_for_creative_wording(tmp_path):
+    _, record = verified_package(tmp_path, isolated=False)
+    record.pop("source_baseline")
+    row = record["dialogues"][0]
+    row.pop("verification")
+    row.update(text="新措辞。", source_ids=["S1", "S2"], origin=origin("authorized_revision"),
+               editorial_proposal=dict(original_text="甲句。", proposed_text="新措辞。",
+                                       reason="fixture wording", source_ids=["S1"]))
+    report = check(tmp_path, record)
+    assert report["conflicts"] == report["unresolved_ids"] == [row["dialogue_id"]]
+    assert not report["awaiting_creative_approval_ids"]
+    pkg = bind(tmp_path, record)
+    pkg["open_questions"] = []
+    with pytest.raises(ValueError, match="未核对白证据"):
+        story_sources.validate_story_sources(pkg, project_root=tmp_path, delegated_creative_approval=True)
+
+
 @pytest.mark.parametrize('fault', ['both_removed', 'bytes', 'review_text', 'unverified'])
 def test_new_bound_package_cannot_erase_or_replace_evidence_at_production_boundary(tmp_path, fault):
     n, record = verified_package(tmp_path)

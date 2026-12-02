@@ -14,9 +14,11 @@ from typing import Any
 from copy import deepcopy
 if __package__:
     from .core import revision_control as rc
-    from .core.agent_acceptance import acceptance_binding
+    from .core.agent_acceptance import acceptance_binding, accept_artifact, prepare_self_check_template
     from .core.artifacts import (
         load_manifest,
+        project_path,
+        require_writable_package_path,
         upsert_package_candidate,
         validate_candidate_submission,
     )
@@ -41,9 +43,11 @@ if __package__:
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import revision_control as rc
-    from core.agent_acceptance import acceptance_binding
+    from core.agent_acceptance import acceptance_binding, accept_artifact, prepare_self_check_template
     from core.artifacts import (
         load_manifest,
+        project_path,
+        require_writable_package_path,
         upsert_package_candidate,
         validate_candidate_submission,
     )
@@ -786,8 +790,14 @@ def _init(project, out_path, args):
 
 def cmd_put_segment(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
+    with project_lock(project):
+        return _put_segment(project, args)
+
+
+def _put_segment(project: Path, args: argparse.Namespace) -> int:
+    pkg_path = project_path(project, args.package)
+    require_writable_package_path(project, pkg_path)
     ctx = _context(project)
-    pkg_path = project / args.package
     seg_in = _load_json(Path(args.input).resolve())
     source_shots = [str(s) for s in seg_in.get("source_shots") or []]
     if not source_shots:
@@ -877,24 +887,23 @@ def cmd_put_segment(args: argparse.Namespace) -> int:
     if seg_errs:
         raise SystemExit("分段镜头时长/必现画面校验未通过：" + "；".join(seg_errs))
     shot_rank = {s["shot_id"]: i for i, s in enumerate(ctx["shots_ordered"])}
-    with project_lock(project):
-        pkg = _load_json(pkg_path)
-        segs = list(pkg.get("generation_segments") or [])
-        idx = next((i for i, s in enumerate(segs) if s.get("segment_id") == built["segment_id"]), None)
-        if idx is None:
-            segs.append(built)
-        else:
-            segs[idx] = built
-        segs.sort(key=lambda s: (
-            shot_rank.get((s.get("source_shots") or [""])[0], 10**6),
-            s.get("segment_id", ""),
-        ))
-        pkg["generation_segments"] = segs
-        roots = set(pkg.get("input_roots") or []) | ext_roots
-        pkg["input_roots"] = sorted(roots)
-        _refresh_scope_and_continuity(ctx, pkg)
-        _sync_reconciliation(project, ctx["manifest"], pkg, getattr(args, "reconcile_reason", None))
-        _save_json(pkg_path, pkg)
+    pkg = _load_json(pkg_path)
+    segs = list(pkg.get("generation_segments") or [])
+    idx = next((i for i, s in enumerate(segs) if s.get("segment_id") == built["segment_id"]), None)
+    if idx is None:
+        segs.append(built)
+    else:
+        segs[idx] = built
+    segs.sort(key=lambda s: (
+        shot_rank.get((s.get("source_shots") or [""])[0], 10**6),
+        s.get("segment_id", ""),
+    ))
+    pkg["generation_segments"] = segs
+    roots = set(pkg.get("input_roots") or []) | ext_roots
+    pkg["input_roots"] = sorted(roots)
+    _refresh_scope_and_continuity(ctx, pkg)
+    _sync_reconciliation(project, ctx["manifest"], pkg, getattr(args, "reconcile_reason", None))
+    _save_json(pkg_path, pkg)
     scene_diag = diagnose_scene_state_plan(
         {"generation_segments": [built]},
         ctx["storyboard"],
@@ -1097,22 +1106,27 @@ def _register(project, args):
 
 
 def cmd_self_check_template(args: argparse.Namespace) -> int:
-    from datetime import datetime, timezone
-    if __package__:
-        from .core import revision_control as rc
-        from .core.agent_acceptance import accept_artifact
-    else:
-        from core import revision_control as rc
-        from core.agent_acceptance import accept_artifact
     project = Path(args.project).resolve()
-    manifest = load_manifest(project)
-    entry = next((e for e in manifest.get("artifacts", []) if e.get("artifact_id") == args.artifact_id), None)
-    if not entry:
-        raise SystemExit(f"请先用 register 登记候选产物：{args.artifact_id}")
+    with project_lock(project):
+        result = _self_check_template(project, args)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _self_check_template(project, args):
+    from datetime import datetime, timezone
+
+    entry, out_path, resumed = prepare_self_check_template(
+        project, args.artifact_id, args.output, auto_accept=args.auto_accept,
+    )
+    rel_sc = out_path.relative_to(project).as_posix()
+    if resumed is not None:
+        return {"self_check": rel_sc, "accepted": resumed["ok"], "resumed": resumed["resumed"], "change_id": None}
+    obs_txt = str(args.observation or "").strip()
+    if args.auto_accept and not obs_txt:
+        raise SystemExit("--auto-accept 须同时提供 --observation 真实复核结论")
     profile_path = REPO / "skills/voiceover-to-video-script/review-profile.json"
     profile = _load_json(profile_path)
-    out_path = project / args.output
-    obs_txt = str(args.observation or "").strip()
     checks = []
     for c in profile.get("production_artifact_checks", []):
         cid = str(c["id"])
@@ -1140,7 +1154,6 @@ def cmd_self_check_template(args: argparse.Namespace) -> int:
         "checks": checks,
     }
     _save_json(out_path, report)
-    rel_sc = out_path.relative_to(project).as_posix()
     active = rc.show_change(project).get("active_change") or {}
     chg_id = active.get("change_id") if (active.get("candidate_receipt") or {}).get("artifact_id") == args.artifact_id else None
     res: dict[str, Any] = {
@@ -1148,13 +1161,10 @@ def cmd_self_check_template(args: argparse.Namespace) -> int:
         "fill": "逐项核实并填写各 pass 项的真实 observation 与 locator 后，将 verdict 设为 pass，再执行 stage_context_cli.py accept-artifact",
     }
     if args.auto_accept:
-        if not obs_txt:
-            raise SystemExit("--auto-accept 须同时提供 --observation 真实复核结论")
         adopted = accept_artifact(argparse.Namespace(project=str(project), artifact_id=args.artifact_id, self_check_json=rel_sc, change_id=chg_id, preflight_json=None))
         res["accepted"] = adopted.get("ok", True)
         res["change_id"] = chg_id
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0
+    return res
 
 
 def main(argv: list[str] | None = None) -> int:

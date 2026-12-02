@@ -70,6 +70,7 @@ IMPACT_DIR = "04_资产/变更影响"
 ASSET_TABLE = "04_资产/当前资产需求表.md"
 MASTER_DIR = "04_资产/母版"
 CHAT_REVIEW = Path("00_项目管理/资产交审")
+WEBSITE_RETURNS = CHAT_REVIEW / "已展示候选" / "用户退回"
 OUTPUT_DECISIONS = "00_项目管理/资产输出适用决定.json"
 PROP_BUILD_VIEW = "正面、左侧、背面、俯视四视图"
 PROP_REUSE_VIEW = "原图视角"
@@ -189,10 +190,10 @@ def confirmation_targets(asset_id, output):
 
 def _returned_candidates(root):
     returns = {}
-    for area in ("用户退回", "Web对话消息"):
-        for path in (root / CHAT_REVIEW / area).glob("*.json"):
+    for area in (CHAT_REVIEW / "用户退回", CHAT_REVIEW / "Web对话消息", WEBSITE_RETURNS):
+        for path in (root / area).glob("*.json"):
             record = _read(project_path(root, path))
-            if area == "Web对话消息" and record.get("outcome") != "returned":
+            if area.name == "Web对话消息" and record.get("outcome") != "returned":
                 continue
             rows = record.get("items", record.get("outputs", []))
             pointers = record.get("revoked_confirmations", [])
@@ -203,7 +204,7 @@ def _returned_candidates(root):
                 if scoped is not None:
                     bindings = scoped.get("@".join(target), [])
                     refs = {confirmation_reference(root, ref) for ref in bindings}
-                    allow_unbound = not refs
+                    allow_unbound = not refs and record.get("website_review") is None
                     allow_legacy = False
                 else:
                     refs = references

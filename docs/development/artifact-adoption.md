@@ -21,7 +21,9 @@ python scripts/stage_context_cli.py confirm-script-in-chat \
 
 整稿采用前的普通修改沿用同一候选 JSON、阅读稿路径、产物 ID 和修订。对话交稿按原参数重新运行 `review_text_cli.py prepare --chat-review`，更新同一候选的源稿和阅读稿校验值。阅读稿有用户手改时先合入 JSON 并核对原路径，保留用户内容。已交工作台的网站版本按原发布回执处理，旧决定只对应发布时的准确字节。
 
-用户或审核端明确打回时，在编导普通 prepare 的请求填写 `revise_candidate_id`（准确旧候选 ID）和退回内容。旧候选从此次返修启动起停止接受迟到的批准。返修另存新的 JSON、修订、产物 ID 和阅读稿路径；交稿参数加 `--replaces <旧候选ID>`。新版交稿一次写入新旧候选的替代关系。沿 `revision_changes` 定位本次实际改动；有用户手改的旧阅读稿沿已有归档入口保留，已正式采用的稿件继续走活动变更案。
+工作台退回由 `review_text_cli.py decision --stage script` 按发布回执匹配待审版本后登记。用户在对话明确打回时，执行 `.venv/bin/python scripts/stage_context_cli.py request-script-revision --project <项目> --artifact-id <待审候选ID> --quote <用户原话> --review-ref <准确消息引用>`。登记后旧候选停止接受迟到的批准。
+
+返修另存新 JSON、修订、产物 ID 和阅读稿路径，用 `review_text_cli.py prepare --artifact-id <新候选ID> --replaces <旧候选ID>` 交稿。新版一次登记新旧候选的替代关系及 `revision_changes`，并保留用户手改的旧阅读稿。旧候选属于活动变更案时，新版继续使用该变更案。
 
 回读确认版本和 `current` 后，当轮按[编导采用后的资产与导演交接](#编导采用后的资产与导演交接)启动已就绪任务。临时改走工作台时，资产发布仍依赖同版编导的网站通过。有新一版编导时复查受影响的拍摄路线和资产依赖。
 

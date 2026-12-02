@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -21,14 +22,14 @@ sys.path.insert(0, str(REPO))
 if __package__:
     from .core import artifacts
     from .core.asset_refs import effective, read_choices
-    from .core.io import project_lock, read_json, write_json
+    from .core.io import project_lock, project_locked, read_json, write_json
     from .core.quality_rules import scan_storyboard_pacing_issues
     from .core.schema_contracts import SCHEMA_ROOT
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import artifacts
     from core.asset_refs import effective, read_choices
-    from core.io import project_lock, read_json, write_json
+    from core.io import project_lock, project_locked, read_json, write_json
     from core.quality_rules import scan_storyboard_pacing_issues
     from core.schema_contracts import SCHEMA_ROOT
     from core.stage_guidance import build_stage_guidance
@@ -55,6 +56,12 @@ def _package_path(root, out):
     path = artifacts.project_path(root, out)
     if path == root or not path.is_relative_to(root) or path.suffix != ".json":
         raise ValueError("导演包须是项目内的 .json 路径")
+    return path
+
+
+def _writable_package_path(root, out):
+    path = _package_path(root, out)
+    artifacts.require_writable_package_path(root, path)
     return path
 
 
@@ -136,8 +143,9 @@ def _apply_header(package, header):
     package.update(header)
 
 
+@project_locked
 def set_header(root, out, header):
-    path = _package_path(root, out)
+    path = _writable_package_path(root, out)
     package = read_json(path)
     _apply_header(package, header)
     write_json(path, package)
@@ -189,9 +197,10 @@ def fill_derived(scene, story):
     return scene
 
 
+@project_locked
 def put_scenes(root, out, scenes):
+    path = _writable_package_path(root, out)
     _, story = _narrative(root)
-    path = _package_path(root, out)
     package = read_json(path)
     if isinstance(scenes, dict):
         scenes = [scenes]
@@ -295,10 +304,11 @@ def show_scene(root, out, scene_ids, *, include_rules=False):
     return res
 
 
+@project_locked
 def append_shots(root, out, scene_id, shots):
     """Replace existing shot_ids in place or append new shots on an existing scene."""
+    path = _writable_package_path(root, out)
     _, story = _narrative(root)
-    path = _package_path(root, out)
     package = read_json(path)
     target = next((s for s in package["scenes"] if s["scene_id"] == scene_id), None)
     if target is None:
@@ -399,11 +409,12 @@ def plan_acts(root, out, max_scenes_per_act=5):
     return save_plan(root, out, plan)
 
 
+@project_locked
 def finalize_acts(root, out, renumber_global=False):
     """Verify cross-scene/cross-act seam continuity and optionally normalize shot_ids sequentially."""
     import re
+    path = _writable_package_path(root, out)
     _, story = _narrative(root)
-    path = _package_path(root, out)
     package = read_json(path)
     scenes = _sort_scenes(package.get("scenes") or [], _order(story))
     expected_pars = [p["paragraph_id"] for p in story["story_paragraphs"]]
@@ -529,23 +540,26 @@ def status(root, out):
     return out_status
 
 
+@project_locked
 def register(root, out, artifact_id, change_id=None):
     """Run the full strict check, then register the exact candidate (never adopts it)."""
     if __package__:
         from .core import revision_control as rc
     else:
         from core import revision_control as rc
+    path = _writable_package_path(root, out)
     entry, story = _narrative(root)
-    path = _package_path(root, out)
-    with project_lock(root):
-        package = read_json(path)
-        if package["source_narrative"]["artifact_id"] != entry["artifact_id"]:
-            raise ValueError("导演包绑定的编导稿不是当前采用版")
-        expected_pars = {p["paragraph_id"] for p in story["story_paragraphs"]}
-        covered_pars = {p for s in package.get("scenes", []) for p in s.get("source_paragraph_ids", [])}
-        if covered_pars == expected_pars:
-            finalize_acts(root, out)
-            package = read_json(path)
+    raw = path.read_bytes()
+    package = json.loads(raw)
+    if package["source_narrative"]["artifact_id"] != entry["artifact_id"]:
+        raise ValueError("导演包绑定的编导稿不是当前采用版")
+    expected_pars = {p["paragraph_id"] for p in story["story_paragraphs"]}
+    covered_pars = {p for s in package.get("scenes", []) for p in s.get("source_paragraph_ids", [])}
+    if covered_pars == expected_pars:
+        finalize_acts(root, out)
+        raw = path.read_bytes()
+        package = json.loads(raw)
+    checksum = hashlib.sha256(raw).hexdigest()
     pacing = scan_storyboard_pacing_issues(package)
     if pacing["blocking_errors"]:
         raise ValueError("镜头语速超出自然上限，已拦截：" + "；".join(pacing["blocking_errors"][:10]))
@@ -555,6 +569,8 @@ def register(root, out, artifact_id, change_id=None):
         cwd=REPO, capture_output=True, text=True)
     if checked.returncode:
         raise ValueError("全片严格校验未通过：" + (checked.stderr.strip().splitlines() or ["未知错误"])[-1])
+    if artifacts.digest(path) != checksum:
+        raise ValueError("导演包在校验期间发生变化，请核对原候选后重新运行 register")
     active = rc.show_change(root).get("active_change")
     chg_id = change_id or (
         active["change_id"]
@@ -566,40 +582,44 @@ def register(root, out, artifact_id, change_id=None):
     if chg_id:
         rc.record_candidate(root, change_id=chg_id, artifact_id=artifact_id, logical_id="storyboard.package",
                             artifact_type="storyboard.package", candidate_path=rel_p,
-                            revision=package["revision"], depends_on=["narrative.package"])
-        return {"registered": artifact_id, "change_id": chg_id, "status": "candidate", "sha256": artifacts.digest(path),
+                            revision=package["revision"], depends_on=["narrative.package"], expected_checksum=checksum)
+        return {"registered": artifact_id, "change_id": chg_id, "status": "candidate", "sha256": checksum,
                 "pacing_warnings": pacing["warnings"],
                 "strict_check": checked.stdout.strip().splitlines()[-1:]}
     record = artifacts.upsert_package_candidate(root, {
         "artifact_id": artifact_id, "logical_id": "storyboard.package", "type": "storyboard.package",
         "path_or_url": rel_p, "revision": package["revision"],
-        "depends_on": ["narrative.package"], "checksum": artifacts.digest(path), "user_approved": False,
+        "depends_on": ["narrative.package"], "checksum": checksum, "user_approved": False,
     })
-    return {"registered": artifact_id, "status": record.get("status"), "sha256": artifacts.digest(path),
+    return {"registered": artifact_id, "status": record.get("status"), "sha256": checksum,
             "pacing_warnings": pacing["warnings"],
             "strict_check": checked.stdout.strip().splitlines()[-1:]}
 
 
+@project_locked
 def self_check_template(root, artifact_id, authorization_id, agent_id, output, observation=None, auto_accept=False):
     """Write the self-check skeleton (or completed report when observation is passed) with exact bindings."""
     from datetime import datetime, timezone
     if __package__:
-        from .core.agent_acceptance import acceptance_binding, accept_artifact
+        from .core.agent_acceptance import acceptance_binding, accept_artifact, prepare_self_check_template
         from .core.io import sha256_file
         from .core import revision_control as rc
     else:
-        from core.agent_acceptance import acceptance_binding, accept_artifact
+        from core.agent_acceptance import acceptance_binding, accept_artifact, prepare_self_check_template
         from core.io import sha256_file
         from core import revision_control as rc
-    entries = artifacts.load_manifest(root)["artifacts"]
-    entry = next((e for e in entries if e["artifact_id"] == artifact_id), None)
-    if entry is None:
-        raise ValueError("先用 register 登记候选：" + artifact_id)
+    entry, target, resumed = prepare_self_check_template(
+        root, artifact_id, _package_path(root, output), auto_accept=auto_accept,
+    )
+    rel_sc = target.relative_to(root).as_posix()
+    if resumed is not None:
+        return {"self_check": rel_sc, "accepted": resumed["ok"], "resumed": resumed["resumed"], "change_id": None}
+    obs_txt = str(observation).strip() if observation else ""
+    if auto_accept and not obs_txt:
+        raise ValueError("--auto-accept 须同时提供 --observation 真实复核结论")
     profile_path = REPO / "skills/storyboard-planner/review-profile.json"
     profile = json.loads(profile_path.read_text(encoding="utf-8"))
-    target = _package_path(root, output)
-    obs_txt = str(observation).strip() if observation else ""
-    if target.exists() and not obs_txt and not auto_accept:
+    if target.exists() and not obs_txt:
         raise ValueError(f"自查文件已存在，不覆盖：{output}")
     loc = f"{entry['path_or_url']}#scenes"
     report = {
@@ -623,15 +643,12 @@ def self_check_template(root, artifact_id, authorization_id, agent_id, output, o
     chg_id = active.get("change_id") if (active.get("candidate_receipt") or {}).get("artifact_id") == artifact_id else None
     chg_flag = f" --change-id '{chg_id}'" if chg_id else ""
     write_json(target, report)
-    rel_sc = target.relative_to(root).as_posix()
     res = {"self_check": rel_sc, "checks": len(report["checks"]),
            "fill": "逐项填 result（pass / not_applicable+reason）、observation、locator；全部真实通过后把 verdict 改为 pass",
            "core_checks_must_pass": ["PLAN-PACKAGE", "PLAN-CONTINUITY"],
            "then": f".venv/bin/python scripts/stage_context_cli.py accept-artifact --project '{root}' "
                    f"--artifact-id '{artifact_id}'{chg_flag} --self-check-json '{rel_sc}'"}
     if auto_accept:
-        if not obs_txt:
-            raise ValueError("--auto-accept 须同时提供 --observation 真实复核结论")
         adopted = accept_artifact(argparse.Namespace(
             project=str(root), artifact_id=artifact_id, self_check_json=rel_sc,
             change_id=chg_id, preflight_json=None,

@@ -670,9 +670,20 @@ def upsert_package_candidate(project_root, artifact):
     return existing
 
 
-def pending_narrative_candidate(manifest, artifact_id):
+def require_writable_package_path(project, path, *, manifest=None):
+    """Reject in-place changes to bound package bytes while holding the project lock."""
+    manifest = load_manifest(project) if manifest is None else manifest
+    for entry in manifest["artifacts"]:
+        if (entry.get("status") in {"current", "stale"} or entry.get("user_approved")
+                or "agent_acceptance" in entry):
+            bound = entry.get("path_or_url")
+            if bound and project_path(project, bound) == path:
+                raise ValueError(f"稿件路径已绑定产物 {entry['artifact_id']}，请用 init --from-package 另存新修订")
+
+
+def pending_narrative_candidate(manifest, artifact_id, *, active_candidate_id=None):
     entries = [entry for entry in manifest["artifacts"] if entry.get("logical_id") == "narrative.package"]
-    if any(entry["status"] in {"current", "stale"} for entry in entries):
+    if artifact_id != active_candidate_id and any(entry["status"] in {"current", "stale"} for entry in entries):
         raise ValueError("编导稿已有正式版本，返修须走活动变更案")
     for entry in entries:
         if entry["artifact_id"] == artifact_id and entry["status"] == "candidate" and not entry.get("candidate_test"):
