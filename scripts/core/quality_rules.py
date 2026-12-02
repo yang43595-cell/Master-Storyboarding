@@ -794,24 +794,101 @@ def _shot_roar_match(shot: dict) -> str | None:
     return hit.group(0) if hit else None
 
 
+_PRODUCT_STIR_MIX_RE = re.compile(
+    r'(?:顺时针)?搅拌[^。\n]{0,22}(?:起泡|发泡|奶泡|小碗|浅碗|均匀)'
+    r'|(?:白\s*A|金\s*B|双剂|软管)[^。\n]{0,20}挤[入进][^。\n]{0,12}(?:小碗|浅碗|碗)'
+)
+_FACIAL_ZONE_RE = re.compile(r'脸颊|双颊|单颊|左颊|右颊|下巴|下颌|额头|鼻侧|鼻翼|鼻梁|全脸|上脸|面部|面颊')
+_APPLY_VERB_RE = re.compile(
+    r'刷涂|薄涂|涂抹|短刷|(?:扇形)?毛刷[^。\n]{0,20}(?:铺开|铺薄|轻贴|蘸|带料)|铺薄成膜'
+)
+_WIPE_CLAUSE_RE = re.compile(
+    r'(?:湿洁面巾|湿巾|洗脸巾|纸巾)[^。\n]{0,32}(?:擦拭|擦净|擦去|轻擦|擦除|短擦)'
+    r'|(?:擦拭|擦净|擦去|轻擦|擦除|短擦)[^。\n]{0,22}(?:脸颊|单颊|双颊|全脸|半边|鼻侧|余膜|胶膜|乳膜)'
+)
+_POST_USE_SHOWCASE_RE = re.compile(
+    r'(?:水润|水光|清透|透亮|光泽|好皮肤|裸肌)[\s\S]*?(?:女一|女主|她|两人|双人|镜前|指尖|随后[^他男。]{0,16})[^。\n]{0,28}(?:浅笑|微笑|笑意|对视|轻触|自信|舒展|端详|展示)'
+    r'|(?:过肩|正面近景|面部特写|多角度)[\s\S]*?(?:女一|女主|她)[^。\n]{0,24}(?:浅笑|微笑|笑意|对视|轻触|自信|舒展)'
+)
+
+
+def _is_facial_apply_text(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_APPLY_VERB_RE.search(text) and _FACIAL_ZONE_RE.search(text))
+
+
+def _first_facial_wipe_match(text: str) -> re.Match[str] | None:
+    if not text:
+        return None
+    for m in _WIPE_CLAUSE_RE.finditer(text):
+        win_start = max(0, m.start() - 65)
+        win_end = min(len(text), m.end() + 55)
+        window = text[win_start:win_end]
+        if _FACIAL_ZONE_RE.search(window):
+            return m
+    return None
+
+
+def _shot_text_blob(shot: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ('purpose', 'action'):
+        val = shot.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+        elif isinstance(val, Mapping):
+            parts.extend(str(v) for v in val.values() if isinstance(v, str) and v)
+    cam = shot.get('camera')
+    if isinstance(cam, Mapping):
+        parts.extend(str(v) for v in cam.values() if isinstance(v, str) and v)
+    for rv in shot.get('required_visuals') or []:
+        if isinstance(rv, Mapping) and isinstance(rv.get('prompt_clause'), str):
+            parts.append(rv['prompt_clause'])
+    return '\n'.join(parts)
+
+
+def _shot_framing_text(shot: Mapping[str, Any]) -> str:
+    cam = shot.get('camera')
+    framing = str(cam.get('framing') or '') if isinstance(cam, Mapping) else ''
+    return f'{framing}\n{_shot_text_blob(shot)}'
+
+
+def _has_closeup_or_tight_framing(text: str) -> bool:
+    cleaned = re.sub(r'中近景', '', text or '')
+    return bool(re.search(r'近景|特写|微距', cleaned))
+
+
+def _has_tight_closeup_framing(text: str) -> bool:
+    return bool(re.search(r'特写|微距', text or ''))
+
+
+def _shot_has_product_operation(shot: Mapping[str, Any]) -> bool:
+    for rv in shot.get('required_visuals') or []:
+        if isinstance(rv, Mapping) and (rv.get('action_reference') or rv.get('min_seconds') is not None):
+            return True
+    for aid in shot.get('source_asset_requirement_ids') or []:
+        token = str(aid).upper()
+        if 'PROD' in token or '-RP' in token or token.startswith('AST-RP'):
+            return True
+    blob = _shot_text_blob(shot)
+    return bool(
+        _PRODUCT_STIR_MIX_RE.search(blob)
+        or _is_facial_apply_text(blob)
+        or _first_facial_wipe_match(blob)
+    )
+
+
 def _scene_has_product_operation(scene: dict) -> bool:
     if str(scene.get('product_usage') or '') == 'real_use':
         return True
     for shot in scene.get('shots') or []:
-        if not isinstance(shot, dict):
-            continue
-        for rv in shot.get('required_visuals') or []:
-            if isinstance(rv, dict) and (rv.get('action_reference') or rv.get('min_seconds') is not None):
-                return True
-        for aid in shot.get('source_asset_requirement_ids') or []:
-            token = str(aid).upper()
-            if 'PROD' in token or '-RP' in token or token.startswith('AST-RP'):
-                return True
+        if isinstance(shot, dict) and _shot_has_product_operation(shot):
+            return True
     return False
 
 
 def scan_storyboard_pacing_issues(storyboard: dict) -> dict:
-    """Check per-shot spoken pacing, cut cadence, roar words, and scene benchmark retention."""
+    """Check per-shot spoken pacing, cut cadence, roar words, product op budgets, and scene benchmark retention."""
     blocking_errors: list[str] = []
     warnings: list[str] = []
     if not isinstance(storyboard, dict):
@@ -822,19 +899,42 @@ def scan_storyboard_pacing_issues(storyboard: dict) -> dict:
         scene_id = str(scene.get('scene_id') or '?')
         scene_total_seconds = 0.0
         scene_spoken_chars = 0
-        for shot in scene.get('shots') or []:
-            if not isinstance(shot, dict):
-                continue
+        apply_shots: list[tuple[str, float]] = []
+        stir_shots: list[tuple[str, float]] = []
+        wipe_indices: list[int] = []
+        valid_shots = [sh for sh in (scene.get('shots') or []) if isinstance(sh, dict)]
+        for idx, shot in enumerate(valid_shots):
             shot_id = str(shot.get('shot_id') or '?')
             spoken_chars, turns = _shot_dialogue_stats(shot)
             scene_spoken_chars += spoken_chars
             sec = _shot_seconds_value(shot)
+            blob = _shot_text_blob(shot)
+            framing_blob = _shot_framing_text(shot)
+            is_apply = _is_facial_apply_text(blob)
+            is_stir = bool(_PRODUCT_STIR_MIX_RE.search(blob))
+            is_wipe = _first_facial_wipe_match(blob) is not None
+            is_prod_shot = _shot_has_product_operation(shot)
             if sec is not None:
                 scene_total_seconds += sec
-                if sec > 6.5:
+                if sec > 6.5 and not is_prod_shot:
                     warnings.append(
                         f'{shot_id} 单镜时长 {sec:g} 秒超过 6.5 秒，易导致画面单景别站桩拖沓；'
-                        '建议按 text 子句拆入特写/空镜/反应镜，控制单镜 ≤ 5.0s'
+                        '建议按 text 子句拆入特写/空镜/反应镜，控制单镜 ≤ 5.0s（注：产品涂抹/擦除/搅拌实操镜不受此限）'
+                    )
+                if is_apply:
+                    apply_shots.append((shot_id, sec))
+                if is_stir:
+                    stir_shots.append((shot_id, sec))
+            if is_apply and bool(str((shot.get('camera') or {}).get('framing') or '').strip()) and not _has_closeup_or_tight_framing(framing_blob):
+                warnings.append(
+                    f'{shot_id} 产品涂抹镜建议采用「近景」或「特写」（可配合镜头跟随刷具/手部微推），'
+                    '避免中近景/中全景人脸占比偏小导致刷过不出膜'
+                )
+            if is_wipe:
+                wipe_indices.append(idx)
+                if bool(str((shot.get('camera') or {}).get('framing') or '').strip()) and not _has_tight_closeup_framing(framing_blob):
+                    warnings.append(
+                        f'{shot_id} 面部产品擦除镜建议采用「特写」景别，清晰呈现湿巾擦过揭开水润裸肌的质地变化'
                     )
             roar_hit = _shot_roar_match(shot)
             if roar_hit:
@@ -855,6 +955,38 @@ def scan_storyboard_pacing_issues(storyboard: dict) -> dict:
                 warnings.append(
                     f'{shot_id} 语速偏快（{spoken_chars} 字 / {sec:g} 秒 = {cps:.1f} 字/秒，'
                     f'建议最低 {recommended_min} 秒以保留自然气口）'
+                )
+        if apply_shots:
+            apply_total = round(sum(s for _, s in apply_shots), 2)
+            if apply_total < 14.0:
+                ids_str = '、'.join(sid for sid, _ in apply_shots)
+                warnings.append(
+                    f'{ids_str} 面部产品涂抹实操合计仅 {apply_total:g} 秒偏紧（易导致干刷空气或局部漏涂）；'
+                    '建议为涂抹过程留足 15–20 秒物理上膜时间'
+                )
+        if stir_shots:
+            stir_total = round(sum(s for _, s in stir_shots), 2)
+            if stir_total < 8.0:
+                ids_str = '、'.join(sid for sid, _ in stir_shots)
+                warnings.append(
+                    f'{ids_str} 产品调配/搅拌实操合计仅 {stir_total:g} 秒偏紧；'
+                    '建议留足 12–18 秒完整呈现挤碗、顺时针起泡与提刷挂泡质地'
+                )
+        if wipe_indices:
+            first_wipe = wipe_indices[0]
+            tail_shots = valid_shots[first_wipe:]
+            tail_secs = round(sum(_shot_seconds_value(sh) or 0.0 for sh in tail_shots), 2)
+            wipe_sid = str(valid_shots[wipe_indices[-1]].get('shot_id') or scene_id)
+            if 0 < tail_secs < 12.0:
+                warnings.append(
+                    f'{wipe_sid} 面部产品擦除及后续展示合计仅 {tail_secs:g} 秒偏紧；'
+                    '建议为特写擦除与擦完后的好皮肤美好展示合计留足 14–20 秒'
+                )
+            tail_blob = '\n'.join(_shot_text_blob(sh) for sh in tail_shots)
+            if not _POST_USE_SHOWCASE_RE.search(tail_blob):
+                warnings.append(
+                    f'{wipe_sid} 面部擦除完成后未见明显的「用后美好效果展示」停留；'
+                    '建议在擦净后保留一段近景/特写展示水润清透好皮肤光泽与人物舒展微笑/惊艳互动反应'
                 )
         benchmark_raw = scene.get('benchmark_seconds')
         if _positive_seconds(benchmark_raw) and scene_total_seconds > 0:
@@ -881,23 +1013,43 @@ def scan_storyboard_pacing_issues(storyboard: dict) -> dict:
 
 
 def scan_segment_pacing_issues(shots: list[dict], duration_seconds: float) -> dict:
-    """Check effective spoken pacing across a generation segment after cut overhead."""
+    """Check effective spoken pacing and product-operation duration floor across a generation segment."""
     shot_list = [s for s in (shots or []) if isinstance(s, dict)]
     spoken_chars = 0
     turns = 0
+    has_facial_apply = False
+    has_facial_wipe = False
+    has_stir_mix = False
     for shot in shot_list:
         c, t = _shot_dialogue_stats(shot)
         spoken_chars += c
         turns += t
+        blob = _shot_text_blob(shot)
+        if blob:
+            has_facial_apply = has_facial_apply or _is_facial_apply_text(blob)
+            has_facial_wipe = has_facial_wipe or (_first_facial_wipe_match(blob) is not None)
+            has_stir_mix = has_stir_mix or bool(_PRODUCT_STIR_MIX_RE.search(blob))
     cut_overhead = round(max(0, len(shot_list) - 1) * 0.35, 4)
     dur = float(duration_seconds) if _positive_seconds(duration_seconds) else 0.0
     eff_sec = max(1.0, dur - cut_overhead)
     effective_cps = (spoken_chars / eff_sec) if spoken_chars > 0 else 0.0
-    recommended_min = (
+    spoken_min = (
         math.ceil(spoken_chars / 4.5 + max(0, turns - 1) * 0.35 + cut_overhead)
         if spoken_chars > 0
         else 0
     )
+    prod_min = 0
+    prod_labels: list[str] = []
+    if has_facial_apply:
+        prod_min = max(prod_min, 15)
+        prod_labels.append('涂抹上脸')
+    if has_facial_wipe:
+        prod_min = max(prod_min, 15)
+        prod_labels.append('湿巾擦除与用后展示')
+    if has_stir_mix:
+        prod_min = max(prod_min, 14)
+        prod_labels.append('调配搅拌起泡')
+    recommended_min = max(spoken_min, prod_min)
     blocking_errors: list[str] = []
     warnings: list[str] = []
     shot_label = '、'.join(str(s.get('shot_id') or '?') for s in shot_list) or '本段'
@@ -912,6 +1064,12 @@ def scan_segment_pacing_issues(shots: list[dict], duration_seconds: float) -> di
         warnings.append(
             f'生成段（{shot_label}）有效语速偏快（{spoken_chars} 字 / 有效发声 {eff_label} 秒 = '
             f'{effective_cps:.1f} 字/秒，建议至少 {recommended_min} 秒以保留自然气口）'
+        )
+    if prod_min > 0 and 0 < dur < prod_min:
+        op_desc = '、'.join(prod_labels)
+        warnings.append(
+            f'生成段（{shot_label}）包含产品实操（{op_desc}），当前时长 {dur:g} 秒偏短；'
+            f'建议留足 {prod_min}–22 秒物理操作与效果展示时间，避免干刷空气或擦除仓促'
         )
     return {
         'spoken_chars': spoken_chars,
@@ -1397,6 +1555,8 @@ def scan_segment_craft_warnings(
     prompt: str,
     *,
     product_id: str = '',
+    product_usage: str = '',
+    duration_seconds: float | None = None,
     source_audio: list[dict] | None = None,
     materials: list[dict] | None = None,
     segment_id: str = '',
@@ -1558,5 +1718,53 @@ def scan_segment_craft_warnings(
             f'{prefix}检测到脸谱化夸张表演词「{roar_hit.group(0)}」，易诱发 Seedance 2.5 五官扭曲；'
             '建议改用生活化克制微动作支点（如攥衣角、指节叩桌、摩挲杯壁、隔屏探头对视）'
         )
+
+    real_use_ctx = (
+        str(product_usage or '') == 'real_use'
+        or any(
+            isinstance(m, Mapping)
+            and (
+                m.get('kind') == 'video'
+                or m.get('product_reference_id')
+                or str(m.get('ref') or '').startswith('PROD:')
+            )
+            for m in (materials or [])
+        )
+        or any(isinstance(sh, Mapping) and _shot_has_product_operation(sh) for sh in (director_shots or []))
+    )
+    if real_use_ctx:
+        body_zone = visual_body or pre_constraints
+        dur_val = float(duration_seconds) if _positive_seconds(duration_seconds) else None
+        if _is_facial_apply_text(body_zone):
+            if not _has_closeup_or_tight_framing(body_zone):
+                warnings.append(
+                    f'{prefix}产品涂抹段建议采用「近景」或「特写」（推荐配合镜头跟随刷具/手部微推），'
+                    '避免中近景/中全景人脸占比偏小导致刷过不出膜'
+                )
+            if dur_val is not None and dur_val < 15.0 and not director_shots:
+                warnings.append(
+                    f'{prefix}产品涂抹实操段当前时长 {dur_val:g} 秒偏短；建议留足 15–22 秒物理上膜时间'
+                )
+        if _PRODUCT_STIR_MIX_RE.search(body_zone) and dur_val is not None and dur_val < 14.0 and not director_shots:
+            warnings.append(
+                f'{prefix}产品调配/搅拌段当前时长 {dur_val:g} 秒偏短；建议留足 14–20 秒完整呈现挤料起泡与挂刷质地'
+            )
+        wipe_match = _first_facial_wipe_match(body_zone)
+        if wipe_match:
+            wipe_tail = body_zone[max(0, wipe_match.start() - 35):]
+            if not _has_tight_closeup_framing(wipe_tail):
+                warnings.append(
+                    f'{prefix}面部产品擦除动作建议采用「特写」景别，清晰呈现湿巾贴肤擦过露出水润裸肌的质地变化'
+                )
+            if dur_val is not None and dur_val < 15.0 and not director_shots:
+                warnings.append(
+                    f'{prefix}面部产品擦除与效果展示段当前时长 {dur_val:g} 秒偏短；建议留足 15–20 秒'
+                )
+            after_wipe = body_zone[wipe_match.start():]
+            if not _POST_USE_SHOWCASE_RE.search(after_wipe):
+                warnings.append(
+                    f'{prefix}面部擦除完成后未见明显的「用后美好效果展示」停留；'
+                    '建议在擦净后保留一段画面展示使用完产品后的水润好皮肤光泽与使用者本人舒展微笑/互动状态'
+                )
 
     return warnings

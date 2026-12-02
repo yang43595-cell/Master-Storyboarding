@@ -790,6 +790,7 @@ def _segment_shots_for_pacing(
     source_audio: list[dict[str, Any]] | None,
     shot_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    base = shot_by_id or {}
     if isinstance(source_audio, list) and source_audio:
         if any(isinstance(item, dict) and "dialogue" in item for item in source_audio):
             by_sid = {
@@ -797,7 +798,7 @@ def _segment_shots_for_pacing(
                 for item in source_audio
                 if isinstance(item, dict)
             }
-            return [{"shot_id": sid, "audio": {"dialogue": by_sid.get(sid, [])}} for sid in source_shots]
+            return [{**(base.get(sid) or {}), "shot_id": sid, "audio": {"dialogue": by_sid.get(sid, [])}} for sid in source_shots]
         grouped: dict[str, list[dict[str, Any]]] = {sid: [] for sid in source_shots}
         fallback_sid = source_shots[0] if source_shots else ""
         for item in source_audio:
@@ -805,7 +806,7 @@ def _segment_shots_for_pacing(
                 continue
             sid = str(item.get("source_shot_id") or fallback_sid)
             grouped.setdefault(sid, []).append(item)
-        return [{"shot_id": sid, "audio": {"dialogue": grouped.get(sid, [])}} for sid in source_shots]
+        return [{**(base.get(sid) or {}), "shot_id": sid, "audio": {"dialogue": grouped.get(sid, [])}} for sid in source_shots]
     if shot_by_id:
         return [shot_by_id[sid] for sid in source_shots if sid in shot_by_id]
     return [{"shot_id": sid, "audio": {"dialogue": []}} for sid in source_shots]
@@ -1138,9 +1139,12 @@ def _put_segment(project: Path, args: argparse.Namespace) -> int:
         if row.get("status") == "needs_review" and row.get("issue")
     ]
     prod_id = str(prod.get("product_id") or "") if isinstance(prod, dict) else ""
+    prod_usage = str(prod.get("product_usage") or "") if isinstance(prod, dict) else ""
     craft_warnings = scan_segment_craft_warnings(
         prompt,
         product_id=prod_id,
+        product_usage=prod_usage,
+        duration_seconds=float(built.get("target_edit_duration_seconds") or built.get("duration_seconds") or 0),
         source_audio=source_audio,
         materials=materials,
         segment_id=built["segment_id"],
@@ -1242,6 +1246,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     kickoff = load_kickoff(project) or {}
     prod = kickoff.get("product") if isinstance(kickoff.get("product"), dict) else {}
     prod_id = str(prod.get("product_id") or "")
+    prod_usage = str(prod.get("product_usage") or "")
     storyboard = _load_package_storyboard(project, pkg)
     narrative = _load_package_narrative(project, pkg)
     shot_by_id = _shot_index(storyboard)["shot_by_id"] if isinstance(storyboard, dict) else {}
@@ -1255,6 +1260,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         seg_shots = _segment_shots_for_pacing(
             raw_shot_ids,
             seg.get("source_audio"),
+            shot_by_id,
         )
         seg_dur = seg.get("target_edit_duration_seconds") or seg.get("duration_seconds") or 0
         seg_pacing = scan_segment_pacing_issues(seg_shots, float(seg_dur))
@@ -1265,6 +1271,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             scan_segment_craft_warnings(
                 str(seg.get("prompt") or ""),
                 product_id=prod_id,
+                product_usage=prod_usage,
+                duration_seconds=float(seg_dur),
                 source_audio=seg.get("source_audio") if isinstance(seg.get("source_audio"), list) else None,
                 materials=seg.get("materials") if isinstance(seg.get("materials"), list) else None,
                 segment_id=str(seg.get("segment_id") or ""),

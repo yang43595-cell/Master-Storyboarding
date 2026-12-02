@@ -281,3 +281,84 @@ def test_storyboard_long_shot_slow_drag_roar_and_cross_shot_clauses() -> None:
         segment_id="SEG-10",
     )
     assert any("歇斯底里咆哮" in w for w in roar_craft)
+
+
+def test_product_operation_duration_framing_and_post_use_showcase_guardrails() -> None:
+    # Stage 3 Director: 9s facial apply with 中近景 + 6s facial wipe with 近景 & no post-use showcase
+    flawed_board = scan_storyboard_pacing_issues({
+        "scenes": [{
+            "scene_id": "S04",
+            "shots": [
+                {
+                    **_shot("S04-004", "约9.0秒｜涂抹", []),
+                    "camera": {"framing": "窗边中近景"},
+                    "action": "女一执扇形毛刷在下巴和双颊均匀薄涂。",
+                },
+                {
+                    **_shot("S04-006", "约6.0秒｜擦除", []),
+                    "camera": {"framing": "同轴单颊近景"},
+                    "action": "女一右手持白色湿洁面巾由鼻侧向外轻擦脸颊离肤。",
+                },
+            ],
+        }]
+    })
+    w_board = "\n".join(flawed_board["warnings"])
+    assert "超过 6.5 秒" not in w_board  # Product shot must NOT be penalized by drama >6.5s rule!
+    assert "产品涂抹镜建议采用「近景」或「特写」" in w_board
+    assert "面部产品涂抹实操合计仅 9 秒偏紧" in w_board
+    assert "面部产品擦除镜建议采用「特写」" in w_board
+    assert "面部产品擦除及后续展示合计仅 6 秒偏紧" in w_board
+    assert "用后美好效果展示" in w_board
+
+    # Stage 3 Director clean: 18s 近景 brushing + 16s 特写 wiping + glowing skin smile showcase
+    clean_board = scan_storyboard_pacing_issues({
+        "scenes": [{
+            "scene_id": "S04",
+            "shots": [
+                {
+                    **_shot("S04-004", "约18.0秒｜从容涂抹", []),
+                    "camera": {"framing": "窗边近景"},
+                    "action": "镜头跟随刷子，女一执扇形毛刷在下巴和双颊均匀薄涂。",
+                },
+                {
+                    **_shot("S04-006", "约16.0秒｜特写擦净与美好展示", []),
+                    "camera": {"framing": "正面特写切过肩近景"},
+                    "action": "女一右手持白色湿洁面巾轻擦双颊露出水润裸肌，随后看向男主自信微笑对视。",
+                },
+            ],
+        }]
+    })
+    assert clean_board["warnings"] == []
+
+    # Stage 5 Segment Pacing + Craft: catches 11s + 中近景 apply, and 11s + 近景 + no-showcase wipe
+    apply_shot = {"shot_id": "S04-004", "action": "女一在下巴和双颊均匀薄涂。", "audio": {"dialogue": []}}
+    seg_pacing_short = scan_segment_pacing_issues([apply_shot], 11.0)
+    assert seg_pacing_short["recommended_min_duration_seconds"] >= 15
+    assert any("涂抹上脸" in w and "11 秒偏短" in w for w in seg_pacing_short["warnings"])
+
+    craft_apply_flawed = scan_segment_craft_warnings(
+        "[格式与风格]\n9:16 竖屏\n\n[分镜正文]\n窗边中近景：女一执刷在下巴和双颊均匀薄涂。\n\n[声音]\n纯环境底声，严禁任何拨弦、钢琴等器乐旋律配乐。\n",
+        product_usage="real_use",
+        duration_seconds=11.0,
+        segment_id="SEG-04",
+    )
+    assert any("近景」或「特写" in w for w in craft_apply_flawed)
+    assert any("11 秒偏短" in w for w in craft_apply_flawed)
+
+    craft_wipe_flawed = scan_segment_craft_warnings(
+        "[格式与风格]\n9:16 竖屏\n\n[分镜正文]\n单颊近景：起幅待擦单颊仍覆半透明乳白胶膜，女一持白色湿洁面巾轻擦脸颊。\n\n[声音]\n纯环境底声，严禁任何拨弦、钢琴等器乐旋律配乐。\n",
+        product_usage="real_use",
+        duration_seconds=11.0,
+        segment_id="SEG-05",
+    )
+    assert any("「特写」景别" in w for w in craft_wipe_flawed)
+    assert any("用后美好效果展示" in w for w in craft_wipe_flawed)
+
+    # Stage 5 clean finalized prompts pass with zero warnings
+    craft_wipe_clean = scan_segment_craft_warnings(
+        "[格式与风格]\n9:16 竖屏\n\n[分镜正文]\n切女主正面特写：起幅待擦单颊仍覆可见胶膜，女一持白色湿洁面巾轻擦脸颊露出水润裸肌，随后擦净另半边余膜；切过肩近景女主看向男主微微笑。\n\n[声音]\n纯环境底声，严禁任何拨弦、钢琴等器乐旋律配乐。\n",
+        product_usage="real_use",
+        duration_seconds=17.0,
+        segment_id="SEG-05",
+    )
+    assert craft_wipe_clean == []
