@@ -620,20 +620,26 @@ def wait_for_images_loaded(page, asset_ids, timeout_ms: int = 90000) -> None:
     if not ids:
         return
     effective_timeout = max(timeout_ms, min(180000, len(ids) * 6000))
-    page.wait_for_function(
-        """(ids) => {
-            const els = [...document.querySelectorAll('.vue-flow__node')].filter(el => ids.includes(el.dataset.id));
-            if (els.length !== ids.length) return false;
-            return els.every(el => {
-                const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
-                if ([...el.querySelectorAll('.ant-spin, .anticon-loading')].some(visible)) return false;
-                const imgs = [...el.querySelectorAll('img')];
-                return imgs.length > 0 && imgs.every(img => img.complete && img.naturalWidth > 0);
-            });
-        }""",
-        arg=ids,
-        timeout=effective_timeout,
-    )
+    probe = """(ids) => {
+        const nodes = new Map([...document.querySelectorAll('.vue-flow__node')].map(el => [el.dataset.id, el]));
+        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+        return ids.flatMap(id => {
+            const el = nodes.get(id);
+            const imgs = el ? [...el.querySelectorAll('img')] : [];
+            const spinning = el && [...el.querySelectorAll('.ant-spin, .anticon-loading')].some(visible);
+            if (!spinning && imgs.length > 0 && imgs.some(img => img.complete && img.naturalWidth > 0)) return [];
+            return [{id, scale: el?.offsetWidth ? el.getBoundingClientRect().width / el.offsetWidth : null,
+                     imgCount: imgs.length, naturalWidths: imgs.map(img => img.naturalWidth)}];
+        });
+    }"""
+    try:
+        page.wait_for_function(f"(ids) => ({probe})(ids).length === 0", arg=ids, timeout=effective_timeout)
+    except Exception as exc:
+        # Playwright's TimeoutError is separate from the built-in exception.
+        if type(exc).__name__ != "TimeoutError":
+            raise
+        pending = page.evaluate(probe, ids)
+        raise TimeoutError(f"图片加载超时（{effective_timeout}ms），未就绪节点：{pending}") from exc
     page.wait_for_timeout(400)
 
 
@@ -776,14 +782,18 @@ def verify_and_capture_layout(
             arg=sorted(own_ids),
             timeout=30000,
         )
-    fit_btn.click()
-    page.wait_for_timeout(600)
-    wait_for_images_loaded(page, images)
     hand_btn = page.get_by_role("button", name="切换抓手/移动工具", exact=True)
     if hand_btn.count():
         hand_btn.click()
         page.wait_for_timeout(200)
 
+    ordered_images = sorted(images)
+    for offset in range(0, len(ordered_images), 12):
+        batch = set(ordered_images[offset:offset + 12])
+        _frame_target_nodes(page, batch)
+        wait_for_images_loaded(page, batch)
+    fit_btn.click()
+    page.wait_for_timeout(600)
     st_fit = _dom_node_state(page, own_ids)
     ov_own, gap_fit = _collect_overlaps(st_fit["nodes"], own_ids, labels)
     all_dom_ids = {n["id"] for n in st_fit["nodes"]}
@@ -797,14 +807,12 @@ def verify_and_capture_layout(
     if capture_dir is not None and own_ids:
         out = Path(capture_dir)
         out.mkdir(parents=True, exist_ok=True)
-        _frame_target_nodes(page, own_ids)
-        wait_for_images_loaded(page, images)
         pan_p = out / "panorama.png"
         page.screenshot(path=str(pan_p))
         shots["panorama"] = str(pan_p)
         if a_set:
             _frame_target_nodes(page, a_set)
-            wait_for_images_loaded(page, images)
+            wait_for_images_loaded(page, a_set & images)
             ast_p = out / "assets_closeup.png"
             page.screenshot(path=str(ast_p))
             shots["assets_closeup"] = str(ast_p)

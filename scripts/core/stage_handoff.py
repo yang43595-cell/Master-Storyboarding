@@ -95,20 +95,43 @@ def _scan_unindexed_project_files(project: Path, registered_paths: set[Path]) ->
     return found[:30]
 
 
-def _canvas_delivery_summary(project: Path) -> dict[str, Any] | None:
+def _canvas_delivery_summary(project: Path, adopted=None) -> dict[str, Any] | None:
     receipt_path = project / "06_视频/画布交付回执.json"
     if not receipt_path.is_file():
         return None
     try:
         doc = json.loads(receipt_path.read_text(encoding="utf-8"))
         prep = doc.get("video_draft_preparation") if isinstance(doc, dict) else {}
-        return {
+        summary = {
             "receipt_path": "06_视频/画布交付回执.json",
             "target_url": doc.get("target_url") if isinstance(doc, dict) else None,
             "phase": doc.get("phase") if isinstance(doc, dict) else None,
             "status": (prep or {}).get("status") if isinstance(prep, dict) else None,
             "written_video_nodes": (prep or {}).get("written_video_nodes") if isinstance(prep, dict) else None,
         }
+        revision = (adopted or {}).get("revision")
+        prefix = f"creative_{revision}_" if revision else "creative_"
+        versions = [key for key, value in doc.items() if key.startswith(prefix) and isinstance(value, dict)]
+        if versions:
+            exact = prefix + str((adopted or {}).get("checksum") or "")[:8]
+            key = exact if exact in versions else versions[-1]
+            version = doc[key]
+            revision = key.split("_")[1]
+            checksum = version.get("prompt_sha256")
+            nodes = set((version.get("nodes") or {}).values())
+            completed = set()
+            for record in (doc.get("draft_receipts") or {}).values():
+                source = record.get("binding", {}).get("source", {})
+                if (record.get("phase") == "readback_complete" and source.get("revision") == revision
+                        and (not checksum or source.get("sha256") == checksum)):
+                    completed.add(record.get("node_id"))
+            if version.get("phase") == "readback_complete":
+                completed = nodes
+            elif version.get("phase") == "after_refresh":
+                completed.update(row.get("node_id") for row in version.get("rows", []))
+            summary.update(phase=version.get("phase") or summary["phase"], written_video_nodes=len(nodes),
+                           readback_complete_nodes=len(nodes & completed))
+        return summary
     except Exception:
         return {"receipt_path": "06_视频/画布交付回执.json", "unreadable": True}
 
@@ -190,7 +213,9 @@ def status(args: argparse.Namespace) -> dict[str, Any]:
 
     registered_resolved = {Path(a["path"]).resolve() for a in artifacts if a.get("path") and a.get("exists")}
     unindexed = _scan_unindexed_project_files(project, registered_resolved)
-    canvas_summary = _canvas_delivery_summary(project)
+    adopted_video = next((row for row in (manifest or {}).get("artifacts", []) if isinstance(row, dict)
+                          and row.get("logical_id") == "video.prompt" and row.get("status") == "current"), None)
+    canvas_summary = _canvas_delivery_summary(project, adopted_video)
     facts = {"read_only": True, "project": str(project), "repo": repo,
              "current_stage": state.get("current_stage") if state is not None else None,
              "current_artifacts": state.get("current_artifacts") if state is not None else None,

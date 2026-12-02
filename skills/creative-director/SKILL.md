@@ -29,6 +29,7 @@ description: 从需求、素材、口播或既有脚本形成可确认的短视�
      `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py put-paragraph --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --input /tmp/stp01.json`
    - 批量写资产需求（人类角色传 `character_output_kind: "人物单图"|"人物1x4"` 与 `board_output_id` 自动补齐 `entity_id` 与 `wardrobe_states`）：
      `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py put-assets --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --input /tmp/assets.json`
+     输入示例 `[{"asset_id":"AST-PR-01","category":"PROP","name":"礼盒","image_decision":"需要制作"}]`
 4. **绑定对白证据并按已定通道交审**：
    - 若为对标改编且已绑定 `dialogue_evidence_path`（如原片字幕/ASR对白审核记录），`submit-chat-review` 会自动保留原证据不覆盖；收到用户对保留对白/争议句的对话确认后，先跑 `PYTHONPATH=scripts .venv/bin/python scripts/narrative_package.py confirm-dialogues --project "<项目路径>" --package 02_编导/叙事包/R01_叙事包.json --reference "<用户确认依据>" --dialogue-id DLG-01 [--set-text "DLG-02=校正后台词"]`。可重复传 `--dialogue-id`；改词所带 ID 同时纳入确认。用户明确确认全部对白时使用 `--all-dialogues`。
    - 默认网站审稿。原创缺对白证据时先用 `visual_stage_cli.py init-dialogue-evidence`，对标沿已核的原片对白证据。运行 `review_text_cli.py prepare --project "<项目路径>" --narrative <叙事包> --output <阅读稿> --artifact-id <候选ID>`，再按[编导网站往返](../../docs/development/review-workbench-operations.md#网站往返)发布并读取决定。

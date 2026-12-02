@@ -282,6 +282,8 @@ def _resolve_materials(ctx: dict[str, Any], specs: list[dict[str, Any]], source_
                 "source_shot_ids": allowed,
                 "requires_face_certification": bool(item.get("requires_face_certification", default_sup_face)),
             }
+            if is_featureless_layout_material(sup_entry):
+                sup_entry["requires_face_certification"] = False
             if entity_ids:
                 sup_entry["entity_ids"] = entity_ids
             if state_id:

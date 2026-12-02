@@ -695,7 +695,7 @@ def validate_submission(frozen: dict, project: Path, *, private_preview: bool = 
         if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
             raise ValueError('finite positive duration required')
         return value
-    roles = {'identity', 'appearance', 'start_frame', 'end_frame', 'action', 'scale', 'layout', 'voice', 'state_reference'}
+    roles = {'identity', 'appearance', 'start_frame', 'end_frame', 'action', 'scale', 'layout', 'spatial_anchor', 'voice', 'state_reference'}
     event_last = {}
     def same_boundary(tail, head, event, prior_id, current_id):
         if (tail["state_id"] != head["state_id"]
@@ -987,7 +987,7 @@ def validate_submission(frozen: dict, project: Path, *, private_preview: bool = 
             if 'voice' in assigned:
                 if kind != 'audio':
                     raise ValueError('voice role requires audio')
-            if set(assigned) & {'start_frame', 'end_frame', 'scale', 'layout', 'state_reference'} and kind != 'image':
+            if set(assigned) & {'start_frame', 'end_frame', 'scale', 'layout', 'spatial_anchor', 'state_reference'} and kind != 'image':
                 raise ValueError('frame/identity/scale/layout roles require image')
             if 'state_reference' in assigned and not ref.get('state_id'):
                 scene_entities = {state['entity_id'] for state in scene_requirements

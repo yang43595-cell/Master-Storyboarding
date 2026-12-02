@@ -10,7 +10,7 @@ description: 视频提示词前必须核对本轮全部拟写镜号的视觉依�
 ## 一、看图减负与防卡死铁律
 
 1. **已确认母版不重复全量重看**：上游资产关已实看确认通过且本轮用途未变的常规人物/场景/道具母版（`AST-*`），直接按 `outline` 清单核对覆盖并登记 `reuse_existing`，**无需把十几张基础母版原图再挨个重新 `read_file` 一遍或另派看图孙子代理**！
-   同一房间的多人连续戏即使跨 S02→S03→S04，只要未换景、无时间省略，各段也要共用一张写实「多人全局空间站位锚定图（Master Blocking SUP-*）」。单人敷膜特写、空景和各段独立的 2×2 粗线稿板（SUP-SB*）都不足以锁住跨段站位。中间段挂齐仍在场的熟睡同事、隔断后人物等背景角色资产。
+   同一房间的多人连续戏即使跨 S02→S03→S04，只要未换景、无时间省略，各段也要共用一张场次位置关系约束图（`SUP-*`，`roles: ["layout", "spatial_anchor"]`）。单人敷膜特写、空景和各段独立的 2×2 粗线稿板（SUP-SB*）都不足以锁住跨段站位。中间段挂齐仍在场的熟睡同事、隔断后人物等背景角色资产。
 2. **新补图与关键状态图必实看（单个子代理累计 ≤6 张）**：凡本轮待采用的候选补图（`SUP-*` / `VS-*`）或存在空间/服饰穿帮疑点的图片，必须用 `read_file` 原尺寸实看（核对五官服饰、手物接触、无水印穿帮、产品上脸状态）；若待实看新图超过 6 张才分批派干净子代理。
 3. **粗线稿构图故事板与切镜解耦规范（可选构图辅助）**：复杂空间透视或多动作连续段需绘制竖版 `2×2` 构图故事板（`1024×1536` 整板直出）时，统一采用**纯白底粗黑外轮廓留空线稿**（人物头面与面膜区纯白留空，**不画五官、衣纹、刷毛细节，零箭头星芒**；过肩偷拍须锁死“前景后脑—双手举手机—前方背影三点一线”朝前瞄准透视，防画成自拍）。**故事板格数 ≠ 镜头切镜数**：以 `03_导演` 镜数为唯一切镜准绳；同一连续镜拆多格展示动作态时**严禁跳景别或写跳景别词**，格底标注 `镜1A(起幅)` / `镜1B(同镜不切)`；湿巾擦除镜起幅格须圈出待擦残余胶膜区域。登记补图时设 `roles: ["layout"]`（下游自动豁免红帧人脸认证，无需手动绕绑场景 ID）。
 
@@ -19,8 +19,8 @@ description: 视频提示词前必须核对本轮全部拟写镜号的视觉依�
 1. **查看各场镜号、已确认资产及既有补图全貌**：
    `PYTHONPATH=scripts .venv/bin/python scripts/visual_stage_cli.py outline --project "<项目路径>"`
    查看 `planned_segments` 的段号、镜号和切点，按 `recommended_seam_supplements` 核同场多人拆段。补图登记用 `room_chain_shot_ids` 覆盖全串；仅两段时用 `required_source_shot_ids` 覆盖上下两段。
-   写实锚定图用一人清晰正侧脸、另一人前景过肩背影，固定左右站坐、背景家具和主光色温。每人独立大头照是唯一面部来源，衣着与空间分别接无头服装三视图和场景母图。仅锁构图可用纯白底无五官粗线稿，登记 `roles: ["layout", "state_reference"]`，免人脸认证。
-   核对 `supplement_generation_readiness`；就绪后用 `visual_stage_cli.py build-create-request --project "<项目>" --target "SUP-01@站位" --output-image "05_分镜/补图/SUP-01.png" --sources "<已确认输出ID或相对路径,...>" --source-roles "职责一||职责二" --prompt "<本图提示词>" --out "05_分镜/补图/请求/SUP-01.json"` 构建请求，随后执行返回的 `next_command`。
+   场次位置关系约束图采用 45° 俯斜视或鸟瞰全屋，纯白底或极简空间结构。用无五官素体人偶标明站坐、左右前后、朝向与门窗桌椅隔断。仅传场景母图，也可纯文本生成；不传大头照或 1×4 人物板，不画五官表情、衣纹或平视电影景深。此图自动免红帧人脸认证，仅作方位约束，严禁作为成片分镜。
+   核对 `supplement_generation_readiness`；就绪后用 `visual_stage_cli.py build-create-request --project "<项目>" --target "SUP-01@站位" --output-image "05_分镜/补图/SUP-01.png" --sources "AST-LOC-01" --source-roles "全屋门窗与家具方位" --prompt "<本图提示词>" --out "05_分镜/补图/请求/SUP-01.json"` 构建请求。纯文本模式省略两个来源参数，随后执行返回的 `next_command`。
    （若存在真人敷造物者抛光面膜上脸缺口需补图，再按需读取 `on_demand_docs` 中的真人上脸半透明胶膜模板，并在对应请求设 `creator_mask_face_effect: true`。）
 2. **批量保存全部镜号的视觉检查请求**（覆盖全片所有镜号，`reuse_existing`（复用已确认图）、`no_supplement`（无需图）、`request_supplement`（确缺关键静态状态）、`return_upstream`（须改上游契约））：
    `PYTHONPATH=scripts .venv/bin/python scripts/visual_stage_cli.py batch-save-checks --project "<项目路径>" --input /tmp/vs_batch.json`

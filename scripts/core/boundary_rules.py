@@ -48,7 +48,7 @@ _BEFORE_CUT_SUFFIX = re.compile(r"[^，。！？；,\n]{0,18}?(?:之前|前)(?=[
 _PHYSICAL_DIMENSIONS = ("action", "positions", "props", "visibility")
 _PHYSICAL_ROLES = {
     "action": {"state_reference"},
-    "positions": {"layout", "state_reference"},
+    "positions": {"layout", "spatial_anchor", "state_reference"},
     "props": {"appearance", "state_reference"},
     "visibility": {"appearance", "state_reference"},
 }

@@ -187,18 +187,19 @@ def _preview_segments(ctx, current):
                          if asset_kind(a, categories) == "location"}
         locations = sorted(boundary_locs or (a for a in left_assets | right_assets if asset_kind(a, categories) == "location"))
         refs = {key: Path(out["path"]).relative_to(ctx["project"]).as_posix()
-                for key, out in ctx["confirmed_outputs"].items() if key.split("@")[0] in chars + locations}
+                for key, out in ctx["confirmed_outputs"].items() if key.split("@")[0] in locations}
         recommendations[i] = {
             "scene_id": left_scene, "seam": f"{left['segment_id']}->{right['segment_id']}",
             "boundary_shots": boundary, "required_source_shot_ids": required, "seam_warning": warning,
             "covering_supplements": covered_by, "character_assets": chars, "location_assets": locations,
             "confirmed_references": refs,
             "recommended_modes": [
-                {"mode": "realistic_over_shoulder_anchor", "roles": ["state_reference"],
-                 "composition": "一人清晰正侧脸，另一人前景过肩背影；固定左右站坐、背景家具和主光色温。"
-                                "各角色独立大头照为唯一面部来源，另接无头服装三视图与场景母图。"},
+                {"mode": "scene_position_map", "roles": ["layout", "spatial_anchor"],
+                 "composition": "45°俯斜视全屋空间位置关系示意图（非成片分镜画面）：仅输入场景母图（或纯文本）提取门窗桌椅隔断拓扑，"
+                                "用纯白无五官素体人偶/站坐点位标定各角色相对左右前后方位与朝向；不输入人物脸图、不画五官衣纹与戏剧镜头景深，"
+                                "免人脸认证，下游视频段仅作方位约束且严禁作为分镜画面出现。"},
                 {"mode": "featureless_layout_anchor", "roles": ["layout", "state_reference"],
-                 "composition": "纯白底无五官粗线稿，仅锁定双人和家具构图，免人脸认证。"},
+                 "composition": "纯白底无五官粗线稿构图示意，仅锁定人物与家具相对构图，免人脸认证，不借用线稿画风。"},
             ],
         }
     for chain in chains:
@@ -214,9 +215,13 @@ def _preview_segments(ctx, current):
 def cmd_build_create_request(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ctx = _ctx(project)
-    sources = [v.strip() for v in args.sources.split(",")]
-    roles = (json.loads(args.source_roles) if args.source_roles.lstrip().startswith("[")
-             else [v.strip() for v in args.source_roles.split("||")])
+    sources = [v.strip() for v in args.sources.split(",")] if args.sources.strip() else []
+    raw_roles = args.source_roles.strip()
+    roles = []
+    if raw_roles:
+        roles = json.loads(raw_roles) if raw_roles.startswith("[") else [r.strip() for r in raw_roles.split("||")]
+    elif len(sources) == 1 and asset_kind(sources[0].split("@")[0], ctx["asset_categories"]) == "location":
+        roles = ["全屋空间与家具方位"]
     if not isinstance(roles, list) or len(roles) != len(sources) or not all(isinstance(r, str) and r.strip() for r in roles):
         raise ValueError("source-roles 须与 sources 一一对应并说明每张图的职责")
     if not args.target.startswith("SUP-") or not args.prompt.strip():
@@ -263,7 +268,9 @@ def cmd_build_create_request(args: argparse.Namespace) -> int:
             request["source_node_ids"] = nodes
     write_json(project / out, request)
     command = [sys.executable, "-m", "scripts.redframe_image_revision", "create", "--project", str(project),
-               "--request", str(out), "--receipt", str(receipt), "--output", str(dest), "--apply"]
+               "--request", str(out), "--receipt", str(receipt), "--output", str(dest)]
+    if readiness["ready"]:
+        command.append("--apply")
     print(json.dumps({"request": str(out), "next_command": shlex.join(command),
                       "supplement_generation_readiness": readiness},
                      ensure_ascii=False, indent=2))
@@ -272,6 +279,11 @@ def cmd_build_create_request(args: argparse.Namespace) -> int:
 
 def cmd_outline(args: argparse.Namespace) -> int:
     ctx = _ctx(Path(args.project).resolve())
+    board_refs = set()
+    for ref, output in ctx["confirmed_outputs"].items():
+        descriptor = f"{ref} {output.get('output_kind', '')} {Path(output['path']).name}".lower().replace("×", "x")
+        if any(token in descriptor for token in ("1x4", "三视图", "四宫格")):
+            board_refs.add(ref)
     scenes = []
     for sc in ctx["storyboard"].get("scenes", []):
         shots = sc.get("shots", [])
@@ -285,14 +297,10 @@ def cmd_outline(args: argparse.Namespace) -> int:
                     "asset_id": a,
                     "category": ctx["asset_categories"].get(a, ""),
                     "ref_id": ctx["chosen_by_ast"].get(a),
-                    "layout": (
-                        "1x4_board"
-                        if any(tok in str(ctx["chosen_by_ast"].get(a) or "").lower() for tok in ("1x4", "三视图", "四宫格"))
-                        else "single"
-                    ),
+                    "layout": "1x4_board" if ctx["chosen_by_ast"].get(a) in board_refs else "single",
                     "needs_visual_check": bool(
                         any(sh.get("required_visuals") for sh in shots if a in (sh.get("source_asset_requirement_ids") or []))
-                        or any(tok in str(ctx["chosen_by_ast"].get(a) or "").lower() for tok in ("1x4", "三视图", "四宫格"))
+                        or ctx["chosen_by_ast"].get(a) in board_refs
                     ),
                     "path": (
                         Path(ctx["resolved_map"][ctx["chosen_by_ast"][a]]["path"]).resolve().relative_to(ctx["project"]).as_posix()
@@ -386,7 +394,7 @@ def _save_one_check(project: Path, ctx: dict[str, Any], inp: dict[str, Any], out
         "max_images": int(inp.get("max_images", 1 if decision == "request_supplement" else 0)),
         "return_upstream": upstream,
     }
-    for extra in ("gap", "creator_mask_face_effect", "source_paths", "relationship_reference"):
+    for extra in ("gap", "creator_mask_face_effect", "source_paths", "relationship_reference", "roles"):
         if extra in inp:
             doc[extra] = inp[extra]
     if decision == "request_supplement":
@@ -635,7 +643,7 @@ def _register_one_supplement(
         state_id = inp.get("state_id", decision_use.get("state_id"))
     else:
         entity_ids = inp.get("entity_ids", prev_use.get("entity_ids", ["AST-001"]))
-        roles = inp.get("roles", prev_use.get("roles", ["state_reference"]))
+        roles = inp.get("roles", request.get("roles", prev_use.get("roles", ["state_reference"])))
         state_id = inp.get("state_id", prev_use.get("state_id"))
     if any(not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values)
            or len(set(values)) != len(values) for values in (entity_ids, roles)):
@@ -864,8 +872,10 @@ def main(argv: list[str] | None = None) -> int:
     p1.set_defaults(func=cmd_outline)
 
     create = sub.add_parser("build-create-request", help="按确认参考构建红帧单张补图请求")
-    for name in ("project", "target", "output-image", "sources", "source-roles", "prompt", "out"):
+    for name in ("project", "target", "output-image", "prompt", "out"):
         create.add_argument("--" + name, required=True)
+    create.add_argument("--sources", default="")
+    create.add_argument("--source-roles", default="")
     create.add_argument("--ratio", default="9:16")
     create.add_argument("--size", default="2K")
     create.add_argument("--model")

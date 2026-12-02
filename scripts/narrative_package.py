@@ -14,6 +14,7 @@ from typing import Any
 from copy import deepcopy
 if __package__:
     from .core import revision_control as rc
+    from .core.character_assets import CATEGORY_KINDS
     from .core.io import project_lock, write_json
     from .core.manifest_store import load_manifest
     from .core.prompt_body import dialogue_comparison_text
@@ -25,6 +26,7 @@ if __package__:
     from .core.stage_guidance import build_stage_guidance
 else:
     from core import revision_control as rc
+    from core.character_assets import CATEGORY_KINDS
     from core.io import project_lock, write_json
     from core.manifest_store import load_manifest
     from core.prompt_body import dialogue_comparison_text
@@ -283,10 +285,22 @@ def _put_assets(project, args):
                 pack_paths.append(str(p))
     all_pids = [p["paragraph_id"] for p in pkg.get("story_paragraphs") or []] or ["STP-01"]
     built = list(pkg.get("asset_requirements") or [])
-    for a in items:
+    for index, a in enumerate(items, 1):
+        if not isinstance(a, dict):
+            raise ValueError(f"第 {index} 项资产须为 JSON 对象")
+        missing = [key for key in ("asset_id", "category", "name")
+                   if not isinstance(a.get(key), str) or not a[key].strip()]
+        if missing:
+            raise ValueError(f"第 {index} 项资产缺少必填字段：{', '.join(missing)}")
         aid = str(a["asset_id"])
         raw_cat = str(a["category"]).upper()
         cat = "LOCATION" if raw_cat in {"ENVIRONMENT", "SCENE"} else raw_cat
+        if cat not in CATEGORY_KINDS:
+            raise ValueError(f"{aid} 的 category 不合法，可用值：{', '.join(CATEGORY_KINDS)}")
+        decisions = ("无需独立图", "复用现有素材", "需要制作", "待定")
+        decision = a.get("image_decision", "复用现有素材")
+        if decision not in decisions:
+            raise ValueError(f"{aid} 的 image_decision 不合法，可用值：{'、'.join(decisions)}")
         entry: dict[str, Any] = {
             "asset_id": aid,
             "category": cat,
@@ -298,7 +312,7 @@ def _put_assets(project, args):
             "interactions": list(a.get("interactions") or []),
             "reference_paths": list(a.get("reference_paths") or (pack_paths[:5] if cat == "REAL_PRODUCT" else [])),
             "unknowns": list(a.get("unknowns") or []),
-            "image_decision": str(a.get("image_decision") or "复用现有素材"),
+            "image_decision": decision,
             "image_reason": str(a.get("image_reason") or "使用已核对的母版或实物参考锁定本轮外观"),
         }
         if a.get("entity_id"):

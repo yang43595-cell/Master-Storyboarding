@@ -804,6 +804,21 @@ def _layout_five_zones(
     return positions, managed_assets
 
 
+def _checkpoint_structured_readback(project, rb_dir, receipt, state, bindings, frozen, observed):
+    write_json(project / rb_dir / "frozen.json", frozen)
+    write_json(project / rb_dir / "observed.json", observed)
+    for row in frozen["drafts"]:
+        binding = bindings[row["source_segment_id"]]
+        prior = draft_record(receipt, binding)
+        if prior and prior["phase"] == "creation_unknown":
+            raise ValueError("创建结果未知，先按实采节点解决原记录再收口")
+        update_draft_record(project, receipt, binding, node_id=row["node_id"], phase="node_observed",
+                            structured_readback_verified=True, readback_path=rb_dir.as_posix())
+    state.update(phase="structured_readback_verified", readback_path=rb_dir.as_posix())
+    state.pop("screenshots", None)
+    write_json(project / DELIVERY_RECEIPT, receipt)
+
+
 def write_creative(project: Path, *, host_browser, capture_dir: Path | None = None) -> dict[str, Any]:
     project = project.resolve()
     with draft_delivery_lock(project), ExitStack() as session:
@@ -1118,6 +1133,8 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         if not formal_report["ok"]:
             raise ValueError(f"刷新后红帧草稿与写前计划不符：{formal_report['differences']}")
         rb_dir = DELIVERY_RECEIPT.parent / "草稿回读" / f"creative-{frozen_sha[:16]}"
+        _checkpoint_structured_readback(
+            project, rb_dir, receipt, state, bindings, frozen, observed_doc)
         shot_dir = Path(capture_dir) if capture_dir is not None else (project / rb_dir / "screenshots")
         managed_asset_set = set(managed_assets) | set(state["assets"].values()) | set(state["action_videos"].values())
         label_map = (
@@ -1127,7 +1144,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             | {v: k for k, v in state["nodes"].items()}
         )
         img_wait_ids = {
-            nid for nid in managed_asset_set
+            nid for nid in set(state["assets"].values())
             if (obs_nodes.get(nid) or {}).get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
             and _image_output_path(obs_nodes[nid])
         }
@@ -1146,7 +1163,7 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         formal_report.update(canvas_title=observed_canvas_title, draft_count=len(rows), layout_verification=layout_report)
         receipt["canvas_title"] = observed_canvas_title
         state.update(
-            phase="after_refresh",
+            phase="readback_complete",
             canvas_title=observed_canvas_title,
             rows=rows,
             managed_assets=managed_assets,
@@ -1205,7 +1222,7 @@ def verify_creative_canvas(project: Path, *, host_browser, capture_dir: Path | N
         if missing:
             raise ValueError(f"登记的素材卡已缺失：{sorted(missing)}")
         images = {
-            nid for nid in asset_ids
+            nid for nid in set((state.get("assets") or {}).values())
             if obs_nodes[nid].get("type") in {"remote-imageNode", "remote-imageGenerationNode"}
             and _image_output_path(obs_nodes[nid])
         }

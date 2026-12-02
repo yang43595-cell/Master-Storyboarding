@@ -466,7 +466,7 @@ def validate_scene_state_references(row, requirements, *, accepted_prompt_contro
     """Consumer-side declared state coverage, not image or native control proof."""
     shots = source_shot_ids(row)
     refs = row.get('reference_checks', [])
-    environment = any('layout' in r.get('roles', [r.get('role')]) for r in refs)
+    environment = any(bool({'layout', 'spatial_anchor'} & _material_roles(r)) for r in refs)
     assessment = row.get('quality_evidence', {}).get('checks', {}).get('persistent_objects', {})
     conclusion = assessment.get('scene_state_assessment')
     needed = [s for s in requirements if set(shots) & set(s['source_shot_ids'])]
@@ -505,7 +505,7 @@ def validate_scene_state_coverage(row, needed, *, accepted_prompt_control=False)
             roles = set(ref.get('roles', [ref.get('role')]))
             # A stale full scene remains a conflicting active reference even if
             # the author merely relabels it as layout/appearance.
-            if not roles & {'state_reference', 'layout', 'appearance', 'start_frame', 'end_frame'}:
+            if not roles & {'state_reference', 'layout', 'spatial_anchor', 'appearance', 'start_frame', 'end_frame'}:
                 continue
             used = set(reference_shot_ids(ref, row))
             if used & required_shots:
@@ -918,8 +918,8 @@ def scan_segment_pacing_issues(shots: list[dict], duration_seconds: float) -> di
     }
 
 
-_LAYOUT_ONLY_ROLES = frozenset({'layout', 'storyboard_layout', 'composition_layout'})
-_FEATURELESS_STORYBOARD_MARKERS = ('无头', '粗线稿', '线稿', '木偶')
+_LAYOUT_ONLY_ROLES = frozenset({'layout', 'storyboard_layout', 'composition_layout', 'spatial_anchor'})
+_FEATURELESS_STORYBOARD_MARKERS = ('无头', '粗线稿', '线稿', '木偶', '位置关系图', '位置关系约束图')
 _CREATOR_MASK_MISLEADING_FILM_RE = re.compile(r'泡沫薄膜|果冻贴片|透明贴膜|透明塑料膜|白色泡沫面具|剃须泡')
 _CREATOR_MASK_ON_SKIN_RE = re.compile(r'薄涂|刷涂|上脸|敷膜|脸颊|脸上|全脸')
 _WIPE_ACTION_RE = re.compile(
@@ -941,14 +941,10 @@ def is_featureless_layout_material(material: dict) -> bool:
     """Return True for featureless rough-line / layout-only storyboards that must skip face certification."""
     if not isinstance(material, dict):
         return False
-    raw_roles = material.get('roles')
-    if isinstance(raw_roles, list) and raw_roles:
-        roles = {str(r).strip() for r in raw_roles if str(r).strip()}
-    elif _text(material.get('role')):
-        roles = {str(material['role']).strip()}
-    else:
-        roles = set()
-    if roles & _LAYOUT_ONLY_ROLES and roles <= _LAYOUT_ONLY_ROLES | {'state_reference'}:
+    roles = _material_roles(material)
+    if roles & {'character_appearance', 'product_face_effect'}:
+        return False
+    if roles & _LAYOUT_ONLY_ROLES:
         return True
     artifact_id = str(material.get('artifact_id') or material.get('id') or '')
     if artifact_id.startswith('SUP-SB'):
@@ -1069,7 +1065,8 @@ def scan_cross_segment_seam_issues(storyboard: dict, segments: list[dict], *,
         if len(shared) >= 2 and not (_anchor_keys(materials[i], shared, asset_categories)
                                      & _anchor_keys(materials[i + 1], shared, asset_categories)):
             advice = (f"同空间连续拆段共享角色（{', '.join(sorted(shared))}），跨段易发生左右站位翻转或背景陈设漂移；"
-                      "建议在 05_分镜 补 1 张共用「双人站位关系+主光色温锚定图（SUP-*）」并挂入相邻段")
+                      "建议在 05_分镜 补 1 张非分镜画面的「场次位置关系约束图（SUP-*，"
+                      'roles: ["layout", "spatial_anchor"]）」同时挂入相邻段，仅约束人物与家具相对方位，不作为成片镜头出现')
             warning = f"{warning}；{advice}" if warning else advice
         if warning:
             warnings.append(f"{segments[i].get('segment_id')}→{segments[i + 1].get('segment_id')}（{left_id}→{right_id}）：{warning}")
@@ -1139,7 +1136,22 @@ def scan_segment_craft_warnings(
             '建议在 [声音] 显式写明「纯环境底声与动作拟音，严禁任何拨弦、钢琴等器乐旋律配乐」'
         )
 
-    if any(is_featureless_layout_material(m) for m in (materials or []) if isinstance(m, dict)):
+    layouts = [m for m in materials or [] if is_featureless_layout_material(m)]
+
+    def is_position_map(material):
+        name = str(material.get("path") or material.get("path_or_url") or material.get("abs_path") or "")
+        return ("spatial_anchor" in _material_roles(material)
+                or any(token in Path(name).name for token in ("位置关系图", "位置关系约束图")))
+
+    if any(is_position_map(m) for m in layouts):
+        position_only = re.search(r"(?:仅|只)[^。；\n]{0,32}(?:方位|位置|站位|构图|谁在左)", text)
+        off_camera = re.search(
+            r"(?:禁止|严禁|不得|不可|不能|不)(?:作为|用作)(?:成片)?(?:分镜|镜头)"
+            r"|(?:禁止|严禁|不得|不能|不要|不把|不将)[^。；，\n]{0,32}(?:图|素体|人偶)[^。；，\n]{0,24}(?:成片|镜头|分镜)"
+            r"|(?:图|素体|人偶)[^。；，\n]{0,6}(?:禁止|严禁|不得|不能|不可)[^。；，\n]{0,12}(?:入镜|成片|镜头|分镜)", text)
+        if not (position_only and off_camera):
+            warnings.append(f'{prefix}请在 [素材分工] 声明位置关系图仅作人物与家具方位约束，严禁将俯视示意图或素体人偶拍进成片镜头。')
+    if any(not is_position_map(m) for m in layouts):
         if not _ROUGH_LINE_EXCLUSION_RE.search(text):
             warnings.append(
                 f'{prefix}本段绑定了粗线稿/构图故事板，建议在 [素材分工] 显式声明'

@@ -86,7 +86,7 @@ def _carries_relationship(root, refs, path, checksum, identity):
     for ref in refs:
         roles = ref.get('roles', [ref.get('role', ref.get('primary_role'))])
         binding = ref.get('canvas_binding') or {}
-        if (isinstance(roles, list) and any(role in ('layout', 'state_reference') for role in roles)
+        if (isinstance(roles, list) and any(role in ('layout', 'spatial_anchor', 'state_reference') for role in roles)
                 and isinstance(binding, dict) and binding.get('prompt_reference') is not False
                 and all(ref.get(key) == value for key, value in identity.items())
                 and _carries(root, [ref], path, checksum)):

@@ -10,6 +10,7 @@
     "source_shot_ids", "decision", "max_images", "return_upstream"
   ],
   "properties": {
+    "roles": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/nonblankString"}, "description": "补图素材职责。场次位置关系约束图使用 layout 和 spatial_anchor。"},
     "source_paths": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/pathString"}},
     "creator_mask_face_effect": {"type": "boolean", "description": "仅本轮明确涉及造物者真人上脸时启用专项方法；不授予生成权限。"},
     "schema_version": {"const": "1.0"},

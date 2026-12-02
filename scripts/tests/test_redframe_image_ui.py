@@ -196,6 +196,35 @@ def test_supported_local_source_image_reaches_canvas_upload(tmp_path, monkeypatc
     assert ui.upload_source(path, 10, 20) == 'image-node'
 
 
+def test_image_upload_waits_for_persisted_output_path(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from PIL import Image
+
+    ui, page, workspace = adapter()
+    path = tmp_path / 'SUP-04-R03.png'
+    Image.new('RGB', (8, 8)).save(path)
+    menu = MagicMock()
+    menu.get_by_text.return_value.count.return_value = 1
+    chooser = MagicMock()
+    monkeypatch.setattr(page, 'locator', lambda _: menu)
+    monkeypatch.setattr(page, 'mouse', MagicMock(), raising=False)
+    monkeypatch.setattr(page, 'expect_file_chooser', lambda **_: chooser, raising=False)
+
+    def observe(created, operation, *, timeout):
+        assert operation == 'create image node' and timeout == 60
+        snapshot = workspace.read_canvas()
+        assert created(snapshot) is None
+        node = {'id': 'uploaded', 'type': 'remote-imageNode', 'data': {}}
+        snapshot['nodes'].append(node)
+        assert created(snapshot) is None
+        node['data']['outputs'] = {'image': {'value': {'url': 'assets/uploaded/source.png'}}}
+        return created(snapshot)
+
+    monkeypatch.setattr(ui, '_wait_canvas', observe)
+    assert ui.upload_source(path, 10, 20) == 'uploaded'
+    chooser.__enter__.return_value.value.set_files.assert_called_once_with(str(path.resolve()), timeout=ui.timeout)
+
+
 def test_preflight_reads_native_chip_edge_settings_and_original_bytes():
     ui, page, _ = adapter()
     result = ui.preflight('target', **kwargs())
@@ -549,7 +578,7 @@ def test_image_readiness_requires_mounted_decoded_images_and_visible_spinner_to_
         if (ready(['image'])) process.exit(1);
         images = [{complete:false, naturalWidth:0}];
         if (ready(['image'])) process.exit(2);
-        images = [{complete:true, naturalWidth:40}];
+        images = [{complete:true, naturalWidth:40}, {complete:true, naturalWidth:0}];
         spinners = [{getClientRects:() => [1]}];
         if (ready(['image'])) process.exit(3);
         spinners = [{getClientRects:() => []}];

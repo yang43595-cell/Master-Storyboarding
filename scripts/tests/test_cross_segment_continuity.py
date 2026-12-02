@@ -66,10 +66,10 @@ def test_shared_space_anchor(anchor):
     segs[0]["materials"].append(anchor)
     warning, = scan_cross_segment_seam_issues(storyboard, segs)
     assert "SEG-01→SEG-02（SH-1→SH-2）" in warning
-    assert "Jump Cut" in warning and "双人站位" in warning
+    assert "Jump Cut" in warning and "场次位置关系约束图" in warning
     segs[1]["candidate_upload_order"].append(anchor)
     warning, = scan_cross_segment_seam_issues(storyboard, segs)
-    assert "Jump Cut" in warning and "双人站位" not in warning
+    assert "Jump Cut" in warning and "场次位置关系约束图" not in warning
 
 
 @pytest.mark.parametrize("case", ["axis_change", "time_ellipsis", "state_change", "跨场", "围观", "空镜", "特写"])
@@ -88,7 +88,7 @@ def test_safe_boundaries(case):
     segments = pair()
     if case not in {"time_ellipsis", "state_change", "跨场"}:
         warning, = scan_cross_segment_seam_issues(board, segments)
-        assert "双人站位" in warning and "Jump Cut" not in warning
+        assert "场次位置关系约束图" in warning and "Jump Cut" not in warning
         anchor = {"artifact_id": "SUP-01", "entity_ids": ["AST-CH-A", "B"]}
         segments[0]["materials"].append(anchor)
         segments[1]["candidate_upload_order"].append(anchor)
@@ -134,10 +134,10 @@ def test_xiaoguan_v1_cross_scene_same_office_and_single_mask_sup(tmp_path):
         return scan_cross_segment_seam_issues(board, segments, asset_categories=categories)
 
     alerts = warnings()
-    assert len(alerts) == 2 and all("双人站位" in w and bowl not in w for w in alerts)
+    assert len(alerts) == 2 and all("场次位置关系约束图" in w and bowl not in w for w in alerts)
     for seg in segments:
         seg["materials"].append({"artifact_id": anchor_id, "entity_ids": [*chars, loc]})
-    assert all("双人站位" not in w for w in warnings())
+    assert all("场次位置关系约束图" not in w for w in warnings())
     segments[1]["materials"] = [m for m in segments[1]["materials"]
                                 if m.get("asset_id") != chars[-1] and chars[-1] not in m.get("entity_ids", [])]
     assert any("漏挂" in w and chars[-1] in w for w in warnings())
@@ -155,7 +155,7 @@ def test_xianqi_v1_axis_change_without_anchor_still_warns():
                 for i, s in enumerate([left, right])]
     assert evaluate_same_scene_seam(left, right)[1] is None
     warning, = scan_cross_segment_seam_issues(board, segments)
-    assert "双人站位" in warning and "Jump Cut" not in warning
+    assert "场次位置关系约束图" in warning and "Jump Cut" not in warning
     right["source_asset_requirement_ids"] = [*assets[:2], "AST-LOC-04"]
     assert scan_cross_segment_seam_issues(board, segments) == []
 
@@ -203,7 +203,7 @@ def test_package_seams_load_historical_asset_categories(tmp_path, source):
         assert not warnings
     else:
         warning, = warnings
-        assert "双人站位" in warning and "Jump Cut" in warning
+        assert "场次位置关系约束图" in warning and "Jump Cut" in warning
 
 
 @pytest.mark.parametrize("roles,valid", [(["spatial_anchor"], True), (["product_face_effect"], False),
@@ -214,7 +214,7 @@ def test_shared_sha_with_different_supplement_ids(roles, valid):
         segments[i][key].append({"artifact_id": f"SUP-{i}", "sha256": "a"*64, "roles": roles,
                                  "entity_ids": ["AST-CH-A", "B"]})
     warning, = scan_cross_segment_seam_issues(scene([shot(1), shot(2)]), segments)
-    assert ("双人站位" not in warning) == valid
+    assert ("场次位置关系约束图" not in warning) == valid
 
 
 def office_project(root):
@@ -303,6 +303,8 @@ def test_office_supplement_full_workflow(tmp_path, capsys):
     assert plan["supplement_generation_readiness"]["ready"]
     left, right = plan["planned_segments"]
     seam, = plan["recommended_seam_supplements"]
+    assert [(m["mode"], m["roles"]) for m in seam["recommended_modes"]] == [
+        ("scene_position_map", ["layout", "spatial_anchor"]), ("featureless_layout_anchor", ["layout", "state_reference"])]
     assert seam["boundary_shots"] == [left["shot_ids"][-1], right["shot_ids"][0]]
     assert seam["required_source_shot_ids"] == left["shot_ids"] + right["shot_ids"] == shots
 
@@ -325,16 +327,27 @@ def test_office_supplement_full_workflow(tmp_path, capsys):
     write_json(tmp_path / "default-model.json", spec)
     assert redframe_image_revision.create_cli([*args[:3], "default-model.json", *args[4:]])["settings"] == result["settings"]
 
+    for inputs, expected_files in [([], []), (["--sources", ""], []),
+            (["--sources", "AST-LOC-01"], ["AST-LOC-01.png"]),
+            (["--sources", "AST-LOC-01", "--source-roles", "家具方位"], ["AST-LOC-01.png"])]:
+        reply = run(visual, "build-create-request", "--target", "SUP-01@位置图", "--output-image", image,
+                    "--prompt", "俯斜视全屋位置关系图", "--out", request, *inputs)
+        spec = read_json(tmp_path / request)
+        assert spec["source_files"] == expected_files and spec["source_assets"] == [None] * len(expected_files)
+        expected_roles = ["家具方位" if "--source-roles" in inputs else "全屋空间与家具方位"] if expected_files else []
+        assert spec["source_roles"] == expected_roles
+        assert "--apply" in reply["next_command"] and redframe_image_revision.create_cli(args)["ok"]
+
     Image.new("RGB", (24, 32), "tan").save(tmp_path / image)
     check = {"request_id": "VS-01", "source_shot_ids": shots, "decision": "request_supplement", "assets": assets,
-             "target_state": "办公室双人站坐关系", "observation": "合成测试，两张头像与空景缺少双人站位。"}
+             "roles": ["layout", "spatial_anchor"], "target_state": "办公室双人站坐关系", "observation": "合成测试，两张头像与空景缺少双人站位。"}
     batch_file = tmp_path / "checks.json"
     write_json(batch_file, [check])
     run(visual, "batch-save-checks", "--input", str(batch_file))
     reg_file = tmp_path / "register.json"
     write_json(reg_file, {"artifact_id": "SUP-01", "image_path": image, "source_shot_ids": shots,
                           "request_path": "05_分镜/VS-01_视觉补充请求.json", "entity_ids": assets,
-                          "roles": ["state_reference"], "state_id": "OFFICE",
+                          "state_id": "OFFICE",
                           "observation": "Synthetic image observation only",
                           "checks": {k: {"result": "pass", "observation": "Synthetic assertion only",
                                          "locator": image} for k in IMAGE_ASPECTS}})
@@ -349,7 +362,7 @@ def test_office_supplement_full_workflow(tmp_path, capsys):
         src = run(cli, "segment-source", "--shots", ",".join(segment["shot_ids"]))
         sup, = src["available_supplements"]
         assert sup["artifact_id"] == "SUP-01" and sup["covers_all_requested_shots"]
-        prompt = "@图片1 主角在桌边坐定，@图片2 同事站在对面。沿用@图片3的双人站位与窗光。"
+        prompt = "@图片1 主角在桌边坐定，@图片2 同事站在对面。@图片3 仅约束人物与家具方位，禁止将俯视示意图或素体人偶拍进成片镜头。"
         if segment == left:
             prompt += "主角看向同事，说：“不。”"
         data = {"segment_id": segment["segment_id"], "source_shots": segment["shot_ids"],
@@ -364,9 +377,9 @@ def test_office_supplement_full_workflow(tmp_path, capsys):
         write_json(tmp_path / "segment.json", data)
         run(cli, "put-segment", "--package", package, "--input", str(tmp_path / "segment.json"))
     status = run(cli, "status", "--package", package)
-    assert status["validation_ok"] and not status["seam_warnings"]
+    assert status["validation_ok"] and not status["seam_warnings"] and not status["craft_warnings"]
     assert run(visual, "outline")["recommended_seam_supplements"] == []
-    assert all(s["materials"][-1]["requires_face_certification"] for s in read_json(tmp_path / package)["generation_segments"])
+    assert all(not s["materials"][-1]["requires_face_certification"] for s in read_json(tmp_path / package)["generation_segments"])
 
 
 def test_selected_video_registers_and_adopts_ready_ranges_with_exact_voice(tmp_path, capsys):
@@ -457,6 +470,8 @@ def test_selected_video_registers_and_adopts_ready_ranges_with_exact_voice(tmp_p
     (["scene_background"], ["AST-LOC-01"], False),
     (["prop", "state_reference"], ["AST-LOC-01", "AST-PR-01"], False),
     (["layout", "state_reference"], ["AST-CH-01"], False),
+    (["layout", "spatial_anchor"], ["AST-CH-01"], False),
+    (["spatial_anchor", "product_face_effect"], ["AST-CH-01"], True),
     (["state_reference"], ["AST-CH-01"], True),
     (["state_reference"], ["AST-001"], True),
     (["character_appearance"], ["AST-LOC-01"], True),
@@ -469,7 +484,7 @@ def test_supplement_face_defaults(tmp_path, roles, entities, expected):
            "real_product_asset_id": "AST-PR-01"}
     for options, wanted in [({}, expected), ({"requires_face_certification": not expected}, not expected)]:
         materials, _ = cli._resolve_materials(ctx, [{"ref": "SUP-01", **options}], use["source_shot_ids"])
-        assert materials[0]["requires_face_certification"] is wanted
+        assert materials[0]["requires_face_certification"] is (False if "layout" in roles else wanted)
 
 
 @pytest.mark.parametrize("alias,canonical,version", [
@@ -501,3 +516,66 @@ def test_supplement_readiness_preserves_explicit_restrictions(restricted):
     assert not readiness["ready"] and readiness["fix_hint"]
     assert set(readiness["missing_or_blocked"]) == {"canvas.target_url", "canvas.target_project_id", "image_generation.scope"}
     assert readiness["scope"] == restricted.get("scope")
+
+
+@pytest.mark.parametrize("framing", ["竖屏手部与礼盒近景特写", "双手捧礼盒微距特写", "手部与手机屏幕特写"])
+def test_hand_object_insert_breaks_closeup_seam(framing):
+    from scripts.core.segment_planner import is_cutaway_or_empty_shot
+    left, right = shot(1, framing="面部微特写"), shot(2, framing=framing)
+    assert is_cutaway_or_empty_shot(right)
+    assert evaluate_same_scene_seam(left, right)[1] is None
+    assert not is_cutaway_or_empty_shot(shot(2, framing="面部与肩部微特写"))
+
+
+def test_position_map_requires_both_prompt_constraints():
+    layout = {"roles": ["layout", "spatial_anchor"]}
+    scope = "@图片3 仅用于锁定人物与家具相对方位。"
+    exclude = "严禁将该俯视位置示意图或无五官素体人偶作为分镜镜头拍进成片。"
+    for prompt in ("参考@图片3。", scope, exclude, scope + "禁止路人出现在成片镜头。"):
+        warning, = scan_segment_craft_warnings(prompt, materials=[layout])
+        assert "方位约束" in warning
+    assert scan_segment_craft_warnings(scope + exclude, materials=[layout]) == []
+
+
+def test_outline_identifies_generic_board_and_unready_request(tmp_path, monkeypatch, capsys):
+    from scripts import visual_stage_cli as visual
+    office_project(tmp_path)
+    ctx = visual._ctx(tmp_path)
+    for index, aid in enumerate(["AST-CH-01", "AST-CH-02"]):
+        output = dict(ctx["confirmed_outputs"][ctx["chosen_by_ast"][aid]])
+        binding = aid + "@BOARD-01"
+        output["output_kind"] = "人物1×4" if index == 0 else ""
+        if index:
+            output["path"] = tmp_path / "人物四宫格.png"
+        ctx["chosen_by_ast"][aid] = binding
+        ctx["confirmed_outputs"][binding] = output
+    ctx["kickoff"]["image_generation"]["scope"] = "required_asset_outputs"
+    monkeypatch.setattr(visual, "_ctx", lambda _: ctx)
+    assert visual.main(["outline", "--project", str(tmp_path)]) == 0
+    outline = json.loads(capsys.readouterr().out)
+    boards = [a for a in outline["scenes"][0]["assets"] if a["category"] == "CHARACTER"]
+    assert len(boards) == 2 and all(a["layout"] == "1x4_board" and a["needs_visual_check"] for a in boards)
+    assert visual.main(["build-create-request", "--project", str(tmp_path), "--target", "SUP-01",
+                        "--output-image", "map.png", "--out", "request.json", "--prompt", "空间关系图"]) == 0
+    reply = json.loads(capsys.readouterr().out)
+    assert not reply["supplement_generation_readiness"]["ready"]
+    assert "--apply" not in reply["next_command"]
+
+
+@pytest.mark.parametrize("field,value", [("category", None), ("asset_id", None), ("name", None),
+                                         ("category", "无效"), ("image_decision", "无效")])
+def test_put_assets_explains_invalid_fields(tmp_path, field, value):
+    from scripts import narrative_package as narrative
+    from scripts.core.io import write_json
+    office_project(tmp_path)
+    item = {"asset_id": "AST-PR-01", "name": "礼盒", "category": "PROP"}
+    if value is None:
+        del item[field]
+    else:
+        item[field] = value
+    write_json(tmp_path / "assets.json", [item])
+    write_json(tmp_path / "draft.json", {"status": "draft"})
+    with pytest.raises(ValueError, match=field):
+        narrative.main(["put-assets", "--project", str(tmp_path), "--package", "draft.json",
+                        "--input", str(tmp_path / "assets.json")])
+    assert json.loads((tmp_path / "draft.json").read_text()) == {"status": "draft"}

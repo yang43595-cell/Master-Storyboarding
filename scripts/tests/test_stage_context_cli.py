@@ -284,3 +284,22 @@ def test_doctor_and_recover_tx_handle_interrupted_and_corrupt_journals(tmp_path,
     assert read_json(project / "b.json") == targets[project / "b.json"]
     assert cli.main(shlex.split(fix)[2:]) == 0
     assert json.loads(capsys.readouterr().out)["transactions"] == []
+
+
+def test_creative_canvas_summary_selects_adopted_revision(tmp_path):
+    from scripts.core.stage_handoff import _canvas_delivery_summary
+    from scripts.core.io import write_json
+    states = {
+        "phase": "legacy", "video_draft_preparation": {"status": "prepared", "written_video_nodes": 1},
+        "creative_R05_aaaaaaaa": {"nodes": {"SEG-01": "n1", "SEG-02": "n2"}, "prompt_sha256": "a"*64,
+                                  "phase": "structured_readback_verified"},
+        "creative_R06_bbbbbbbb": {"nodes": {"SEG-01": "n1"}, "phase": "readback_complete"},
+        "draft_receipts": {
+            "verified": {"node_id": "n1", "phase": "readback_complete",
+                         "binding": {"source": {"revision": "R05", "sha256": "a"*64}}},
+            "other": {"node_id": "n2", "phase": "readback_complete",
+                      "binding": {"source": {"revision": "R04", "sha256": "b"*64}}}}}
+    write_json(tmp_path / "06_视频/画布交付回执.json", states)
+    selected = _canvas_delivery_summary(tmp_path, {"revision": "R05", "checksum": "a"*64})
+    assert selected["written_video_nodes"] == 2 and selected["readback_complete_nodes"] == 1
+    assert _canvas_delivery_summary(tmp_path)["readback_complete_nodes"] == 1

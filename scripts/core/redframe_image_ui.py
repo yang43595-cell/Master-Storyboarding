@@ -314,8 +314,10 @@ class RedframeImageUI:
                     return None
                 if is_video_upload and _video_output_path(found[0]) is None:
                     return None
+                if path and not is_video_upload and _image_output_path(found[0]) is None:
+                    return None
                 return found[0]['id']
-            return self._wait_canvas(created, 'create image node', timeout=60 if (save_baseline or is_video_upload) else 10)
+            return self._wait_canvas(created, 'create image node', timeout=60 if path is not None or save_baseline else 25)
         except ImageUIError as exc:
             exc.previous_node_ids = sorted(before)
             raise

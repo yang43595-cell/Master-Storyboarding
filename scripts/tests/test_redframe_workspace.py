@@ -437,3 +437,67 @@ def test_native_canvas_write_lock_is_shared_by_workspaces(tmp_path, monkeypatch)
             release.set()
         first_write.result(timeout=3)
         second_write.result(timeout=3)
+
+
+def test_layout_decodes_in_batches_before_fit_and_captures(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from scripts.core import redframe_draft_ui as ui
+
+    events = []
+    page = Mock()
+    def button(_, *, name, exact):
+        btn = Mock()
+        btn.count.return_value = int(name != "关闭对话")
+        btn.click.side_effect = lambda: events.append(name)
+        return btn
+    page.get_by_role.side_effect = button
+    monkeypatch.setattr(ui, "_frame_target_nodes", lambda _, ids: events.append(("frame", ids)))
+    monkeypatch.setattr(ui, "wait_for_images_loaded", lambda _, ids: events.append(("wait", ids)))
+    def dom_state(_, ids):
+        return {"nodes": [{"id": nid, "rect": {"left": i*2, "right": i*2+1, "top": 0, "bottom": 1}}
+                          for i, nid in enumerate(sorted(ids))]}
+    monkeypatch.setattr(ui, "_dom_node_state", dom_state)
+    active = {f"img{i:02}" for i in range(25)}
+    assets, drafts = active | {"historical"}, {"draft"}
+    report = ui.verify_and_capture_layout(page, asset_ids=assets, image_ids=active, draft_ids=drafts, capture_dir=tmp_path)
+    expected = ["切换抓手/移动工具"]
+    for i in range(0, 25, 12):
+        batch = set(sorted(active)[i:i+12])
+        expected.extend([("frame", batch), ("wait", batch)])
+    assert events == [*expected, "适应视图", ("frame", assets), ("wait", active), ("frame", drafts)]
+    assert len(report["screenshots"]) == page.screenshot.call_count == 3
+
+
+def test_image_timeout_reports_pending_card_details():
+    from unittest.mock import Mock
+    from scripts.core.redframe_draft_ui import wait_for_images_loaded
+    page = Mock()
+    page.wait_for_function.side_effect = TimeoutError("timeout")
+    page.evaluate.return_value = [{"id": "img01", "scale": 0.08, "imgCount": 1, "naturalWidths": [0]}]
+    with pytest.raises(TimeoutError, match=r"img01.*scale.*imgCount.*naturalWidths"):
+        wait_for_images_loaded(page, ["img01"])
+
+
+def test_structured_checkpoint_can_resume_without_formal_screenshots(tmp_path):
+    from pathlib import Path
+    from scripts.core.redframe_creative import _checkpoint_structured_readback
+    from scripts.core.draft_delivery import _binding, load_draft_receipt, read_draft_delivery
+    from scripts.core.io import read_json, sha256_json
+    source = {"artifact_id": "VID-05", "revision": "R05", "checksum": "a"*64}
+    canvas = {"target_url": "https://example.org/", "target_project_id": "fixture"}
+    rows = [{"node_id": f"node-{i}", "source_segment_id": f"SEG-{i:02}"} for i in range(1, 20)]
+    frozen = {"drafts": rows}
+    observed = {"phase": "after_refresh", "drafts": rows, "frozen_sha256": sha256_json(frozen)}
+    directory = Path("06_视频/草稿回读/test")
+    state = {"nodes": {r["source_segment_id"]: r["node_id"] for r in rows}}
+    receipt = {"creative_R05_aaaaaaaa": state, "draft_receipts": {}}
+    bindings = {segment: _binding(canvas, source, segment) for segment in state["nodes"]}
+    _checkpoint_structured_readback(tmp_path, directory, receipt, state, bindings, frozen, observed)
+    saved = load_draft_receipt(tmp_path)
+    assert len(saved["draft_receipts"]) == 19
+    assert all(r["structured_readback_verified"] for r in saved["draft_receipts"].values())
+    assert read_json(tmp_path / directory / "frozen.json") == frozen
+    assert read_json(tmp_path / directory / "observed.json") == observed
+    assert not (tmp_path / directory / "formal_readback.json").exists()
+    status = read_draft_delivery(tmp_path, canvas, source, list(state["nodes"]))
+    assert len(status) == 19 and all(r["status"] == "resume" for r in status.values())
