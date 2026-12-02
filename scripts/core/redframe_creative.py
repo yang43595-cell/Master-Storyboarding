@@ -488,6 +488,10 @@ def _observed_creative_row(intent, expected, graph, slots, image_outputs, state,
     }
 
 
+# Includes the title and certification bars of a decoded 401.6 px image card.
+_IMAGE_CARD_HEIGHT = 412.0
+
+
 def _image_card_sizes(images: dict[str, dict[str, Any]], asset_id_map: dict[str, str]) -> dict[str, tuple[float, float]]:
     from PIL import Image
 
@@ -503,7 +507,7 @@ def _image_card_sizes(images: dict[str, dict[str, Any]], asset_id_map: dict[str,
             iw, ih = 3, 4
         ratio = (iw / ih) if ih else 1.0
         est_w = max(198.0, round(240.0 * ratio + 18.0, 1))
-        sizes[ident] = (est_w, 360.0)
+        sizes[ident] = (est_w, _IMAGE_CARD_HEIGHT)
     return sizes
 
 
@@ -543,11 +547,12 @@ def _fallback_node_size(node: dict[str, Any]) -> tuple[float, float]:
         if ratio_s == "9:16" or label.startswith("sup-"):
             return (220.0, 450.0)
         return (220.0, 410.0)
+    height = _IMAGE_CARD_HEIGHT if ntype == "remote-imageNode" else 360.0
     if "outfit" in label:
-        return (338.0, 360.0)
+        return (338.0, height)
     if "head" in label:
-        return (198.0, 360.0)
-    return (240.0, 360.0)
+        return (198.0, height)
+    return (240.0, height)
 
 
 def _layout_module_rows(
@@ -596,7 +601,11 @@ def _asset_bucket(key: str, mat: dict[str, Any]) -> str:
         or ("FILM-LOOK" in key)
     ):
         return "character"
-    if key.startswith("AST-ENV-") or ("SCENE" in key) or bool(roles & {"environment", "scene", "layout"}):
+    if (
+        key.startswith(("AST-ENV-", "AST-LOC-"))
+        or "SCENE" in key
+        or bool(roles & {"environment", "scene", "layout", "scene_background"})
+    ):
         return "scene"
     if "state_reference" in roles:
         return "storyboard"
@@ -734,7 +743,7 @@ def _layout_five_zones(
             cur_y += row_h + gy
         return max_r, cur_y - gy
 
-    INTRA_X, INTRA_Y = 36.0, 40.0
+    INTRA_X, INTRA_Y = 36.0, 48.0
     SUB_X, ZONE_X = 64.0, 140.0
     band_left = -1200.0 if (tpl_ids or gen_set) else start_x
     cur_x = band_left

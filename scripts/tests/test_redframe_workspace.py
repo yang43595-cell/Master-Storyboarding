@@ -449,6 +449,40 @@ def test_native_canvas_write_lock_is_shared_by_workspaces(tmp_path, monkeypatch)
         second_write.result(timeout=3)
 
 
+def test_decoded_scene_image_rows_have_clearance(tmp_path):
+    from PIL import Image
+    from scripts.core import redframe_creative as creative
+
+    path = tmp_path / "scene.png"
+    Image.new("RGB", (3, 4)).save(path)
+    hints = creative._image_card_sizes({"scene": {"abs_path": path}}, {"scene": "first"})
+    assert hints["first"][1] == 412.0
+
+    ids = ["first", "second", "third"]
+    graph = {"nodes": [{"id": nid, "type": "remote-imageNode"} for nid in ids]}
+    positions, _ = creative._layout_five_zones(
+        graph, char_ids=[], scene_ids=ids, prop_image_ids=[], action_video_ids=[],
+        storyboard_ids=[], draft_ids=[],
+    )
+    x1, y1 = positions["first"]
+    x2, y2 = positions["third"]
+    assert x1 == x2
+    assert y2 - y1 == 460.0
+    assert y2 - (y1 + 401.6) > 40.0
+
+
+@pytest.mark.parametrize(("key", "mat"), [
+    ("AST-LOC-01", {}),
+    ("BG-01", {"role": "scene_background"}),
+    ("BG-02", {"roles": ["scene_background"]}),
+])
+def test_scene_assets_use_scene_bucket_and_title(key, mat):
+    from scripts.core import redframe_creative as creative
+
+    assert creative._asset_bucket(key, mat) == "scene"
+    assert creative._card_display_name(key, mat) == f"场景·{key}"
+
+
 def test_layout_decodes_in_batches_before_fit_and_captures(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from scripts.core import redframe_draft_ui as ui
