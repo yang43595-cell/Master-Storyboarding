@@ -358,10 +358,11 @@ class RedframeWorkspace:
             raise RedframeWorkspaceError(operation, [_attempt({'error': 'invalid_page_result'})])
         return results
 
-    def _read(self, operation, payload, slots=None, *, budget_ms=None):
+    def _read(self, operation, payload, slots=None, *, budget_ms=None, max_budget_ms=None):
         budget = self.read_budget if budget_ms is None else budget_ms
-        if not isinstance(budget, int) or not 0 < budget <= self.read_budget:
-            raise ValueError(f"invalid Redframe read budget: budget_ms must be an integer in 1..{self.read_budget}")
+        limit = self.read_budget if max_budget_ms is None else max_budget_ms
+        if not isinstance(budget, int) or not 0 < budget <= limit:
+            raise ValueError(f"invalid Redframe read budget: budget_ms must be an integer in 1..{limit}")
         deadline = time.monotonic() + budget / 1000
         count = len(slots) if slots is not None else 1
         if not count:
@@ -582,7 +583,7 @@ class RedframeWorkspace:
             self.write_canvas(current, desired)
         return desired
 
-    def digest_image_outputs(self, nodes):
+    def digest_image_outputs(self, nodes, *, budget_ms=None):
         """Read exact source-card image bytes through the existing bounded transport."""
         records, slots, seen = [], [], set()
         for node in nodes:
@@ -596,7 +597,8 @@ class RedframeWorkspace:
             seen.add(node_id)
             records.append({'node_id': node_id, 'path': path})
             slots.append({'path': path, 'family': 'image'})
-        results = self._read('attachments', {'slots': slots}, slots=slots)
+        results = self._read('attachments', {'slots': slots}, slots=slots, budget_ms=budget_ms,
+                             max_budget_ms=60_000 if len(slots) == 1 else self.read_budget)
         return [{**record, **result} for record, result in zip(records, results)]
 
     def digest_video_outputs(self, nodes):

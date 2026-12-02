@@ -4,10 +4,11 @@ Native field/chip shapes are sanitized from the airport run's persisted node
 readback (2026-11-17 17:06 UTC). Page objects below are explicit test doubles;
 they do not claim that current production DOM or provider submission was tested.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
@@ -52,7 +53,7 @@ class Workspace:
     def read_canvas(self, **_kwargs):
         return deepcopy(self.graph)
 
-    def digest_image_outputs(self, nodes):
+    def digest_image_outputs(self, nodes, *, budget_ms=None):
         if self.on_digest:
             self.on_digest()
         return [{'node_id': n['id'], 'status': 200, 'error': None, 'sha256': self.hash} for n in nodes]
@@ -531,11 +532,95 @@ def test_supplemental_image_finishes_on_its_own_card(tmp_path, monkeypatch):
     assert not requires_face_certification({'category': 'LOCATION'}, '环境')
 
 
+def test_write_creative_certifies_from_active_image_check_before_layout(tmp_path, monkeypatch):
+    from scripts.core import redframe_creative as creative
+
+    ui, _, ws = adapter()
+    source = ws.graph['nodes'][0]
+    ws.graph['nodes'] = [source]
+    url = source['data']['outputs']['image']['value']['url']
+    source['data']['faceCertification'] = dict(assetId='asset', sourceUrl=url, imageDigest=SOURCE_HASH)
+    material = dict(reference='@hero', path='hero.png', abs_path=tmp_path / 'hero.png', sha256=SOURCE_HASH)
+    packet = dict(artifact_id='prompt', revision=1, prompt_path='prompt.json', prompt_sha256='abc',
+                  groups=[dict(id='g', materials=[material])])
+    canvas = dict(target_url=URL, target_project_id='project', canvas_title='test')
+    plan = dict(canvas_file='canvas.json', drafts=[dict(references=[
+        dict(key='hero', requires_face_certification=True)])])
+    receipt = {creative._creative_state_key(packet): dict(assets={'hero': 'source'}, nodes={})}
+    ws.page = Mock()
+    events = []
+    ws.on_digest = lambda: events.append('digest')
+    draft_ui = Mock(workspace=ws)
+
+    def certify(*args, **kwargs):
+        assert kwargs['verified_source'] == (url, SOURCE_HASH)
+        result = ui.ensure_face_certification(*args, **kwargs)
+        events.append('certified')
+        return result
+
+    class LayoutReached(Exception):
+        pass
+
+    def fit(_ui):
+        events.append('fit')
+        raise LayoutReached
+
+    draft_ui.ensure_face_certification.side_effect = certify
+    monkeypatch.setattr(creative, 'draft_delivery_lock', lambda _: nullcontext())
+    monkeypatch.setattr(creative, 'creative_packet', lambda _: (packet, canvas, {}))
+    monkeypatch.setattr(creative, 'creative_creation_plan', lambda *_: plan)
+    monkeypatch.setattr(creative, 'plan_bindings', lambda *_: {})
+    monkeypatch.setattr(creative, 'load_draft_receipt', lambda _: receipt)
+    monkeypatch.setattr(creative, 'read_draft_delivery', lambda *_: {})
+    monkeypatch.setattr(creative, 'open_workspace', lambda *a, **kw: nullcontext(ws))
+    monkeypatch.setattr(creative, 'RedframeVideoDraftUI', lambda *a, **kw: draft_ui)
+    monkeypatch.setattr(creative, '_layout_five_zones', lambda *a, **kw: ({'source': (0, 0)}, {}))
+    monkeypatch.setattr(creative, '_position', lambda *_: events.append('position'))
+    monkeypatch.setattr(creative, '_fit', fit)
+    with pytest.raises(LayoutReached):
+        creative.write_creative(tmp_path, host_browser=None)
+    assert events == ['digest', 'digest', 'certified', 'position', 'fit']
+
+
+@pytest.mark.parametrize('cached', [
+    ('assets/source/previous.png', SOURCE_HASH),
+    ('assets/source/original.png', 'b' * 64),
+    ('assets/source/original.png', 'invalid'),
+    ('', SOURCE_HASH),
+])
+def test_face_certification_checks_bytes_when_verified_source_does_not_match(cached):
+    ui, page, ws = adapter()
+    ws.hash = 'c' * 64
+    ws.digest_image_outputs = Mock(wraps=ws.digest_image_outputs)
+    with pytest.raises(ImageUIError, match='bytes differ'):
+        ui.ensure_face_certification('source', SOURCE_HASH, {}, lambda: pytest.fail('unexpected save'),
+                                     verified_source=cached)
+    ws.digest_image_outputs.assert_called_once_with([ws.graph['nodes'][0]], budget_ms=60_000)
+    assert page.clicks == []
+
+
+def test_face_digest_retries_transient_budget_before_accepting_existing_certificate():
+    ui, page, ws = adapter()
+    source = ws.graph['nodes'][0]
+    url = source['data']['outputs']['image']['value']['url']
+    cert = dict(assetId='asset', sourceUrl=url, imageDigest=SOURCE_HASH)
+    source['data']['faceCertification'] = cert
+    ws.digest_image_outputs = Mock(side_effect=[
+        [{'status': 200, 'error': 'budget'}],
+        [{'status': 200, 'sha256': SOURCE_HASH}],
+    ])
+    result = ui.ensure_face_certification('source', SOURCE_HASH, {}, lambda: pytest.fail('unexpected save'))
+    assert result['faceCertification'] == cert
+    assert [args.kwargs['budget_ms'] for args in ws.digest_image_outputs.call_args_list] == [60_000, 60_000]
+    assert page.clicks == []
+
+
 def test_face_digest_timeout_preserves_unknown_without_certification_click():
     ui, page, ws = adapter()
-    ws.digest_image_outputs = lambda _: [{'status': 200, 'error': 'budget'}]
+    ws.digest_image_outputs = Mock(return_value=[{'status': 200, 'error': 'budget'}])
     with pytest.raises(ImageUIError, match='source digest unavailable.*budget'):
         ui.ensure_face_certification('source', SOURCE_HASH, {}, lambda: pytest.fail('unexpected save'))
+    assert ws.digest_image_outputs.call_count == 2
     assert page.clicks == []
 
 

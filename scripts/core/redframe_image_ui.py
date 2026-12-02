@@ -368,20 +368,28 @@ class RedframeImageUI:
             raise ValueError('expected an existing local reference video')
         return self._new_node(x, y, path=path)
 
-    def ensure_face_certification(self, node_id, sha256, attempts, save, *, expected_url=None):
+    def ensure_face_certification(self, node_id, sha256, attempts, save, *, expected_url=None,
+                                  verified_source: tuple[str, str] | None = None):
         """Bind provider certification to the exact card and original bytes."""
         self.assert_target()
         node = _one(self.workspace.read_canvas()['nodes'], _ident(node_id))
-        actual, = self.workspace.digest_image_outputs([node])
-        if expected_url is not None:
-            if _image_output_path(node) != expected_url:
-                raise ImageUIError('face certification', 'original output changed', node_id=node_id)
-            if sha256 is None:
-                sha256 = actual.get('sha256')
-        if actual.get('status') != 200 or not _SHA.fullmatch(actual.get('sha256') or ''):
-            raise ImageUIError('face certification', f"source digest unavailable (status={actual.get('status')}, "
-                               f"error={actual.get('error')}); query original card", node_id=node_id)
-        if not _SHA.fullmatch(sha256 or '') or actual['sha256'] != sha256:
+        url = _image_output_path(node)
+        if expected_url is not None and url != expected_url:
+            raise ImageUIError('face certification', 'original output changed', node_id=node_id)
+        if (url and verified_source == (url, sha256) and _SHA.fullmatch(sha256 or '')):
+            actual_sha = sha256
+        else:
+            budget_ms = max(self.workspace.read_budget, 60_000)
+            actual, = self.workspace.digest_image_outputs([node], budget_ms=budget_ms)
+            if actual.get('error') == 'budget':
+                actual, = self.workspace.digest_image_outputs([node], budget_ms=budget_ms)
+            actual_sha = actual.get('sha256')
+            if actual.get('error') or actual.get('status') != 200 or not _SHA.fullmatch(actual_sha or ''):
+                raise ImageUIError('face certification', f"source digest unavailable (status={actual.get('status')}, "
+                                   f"error={actual.get('error')}); query original card", node_id=node_id)
+            if expected_url is not None and sha256 is None:
+                sha256 = actual_sha
+        if not _SHA.fullmatch(sha256 or '') or actual_sha != sha256:
             raise ImageUIError('face certification', 'source bytes differ', node_id=node_id)
 
         def verified(current):

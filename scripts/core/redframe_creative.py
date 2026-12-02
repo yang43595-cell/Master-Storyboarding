@@ -999,6 +999,15 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
             if any(video_checks.get(state["action_videos"][k]) != m["sha256"] for k, m in action_videos.items()):
                 raise ValueError("动作视频卡的实际字节与视频提示词不符")
 
+        attempts = receipt.setdefault("face_certification_attempts", {})
+        for key in sorted(required_faces):
+            aid = state["assets"][key]
+            print("人脸认证", key, aid, flush=True)
+            ui.ensure_face_certification(
+                aid, images[key]["sha256"], attempts, save,
+                verified_source=(_image_output_path(nodes[aid]), image_checks[aid]),
+            )
+
         char_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "character"]
         scene_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "scene"]
         prop_image_ids = [state["assets"][k] for k, m in images.items() if _asset_bucket(k, m) == "prop"]
@@ -1019,11 +1028,6 @@ def write_creative(project: Path, *, host_browser, capture_dir: Path | None = No
         if pre_positions:
             _position(ui, pre_positions)
             _fit(ui)
-
-        attempts = receipt.setdefault("face_certification_attempts", {})
-        for key in sorted(required_faces):
-            print("人脸认证", key, state["assets"][key], flush=True)
-            ui.ensure_face_certification(state["assets"][key], images[key]["sha256"], attempts, save)
 
         created_node_labels: dict[str, str] = {}
         for group in groups:

@@ -257,11 +257,13 @@ def test_canvas_read_requires_persisted_graph_and_exact_origin():
         workspace.read_canvas()
 
 
-def test_image_source_card_download_uses_native_output_path_and_bounded_transport():
+@pytest.mark.parametrize(('budget_ms', 'expected_budget'), [(None, 30_000), (60_000, 60_000)])
+def test_image_source_card_download_uses_native_output_path_and_bounded_transport(budget_ms, expected_budget):
     page = PageReplies({'results': [{'status': 200, 'error': None, 'bytes': 42, 'sha256': 'a' * 64}]})
     source = {'id': 'source', 'type': 'remote-imageNode',
               'data': {'outputs': {'image': {'value': {'url': 'assets/source/original.png'}}}}}
-    result, = RedframeWorkspace(page, 'project').digest_image_outputs([source])
+    result, = RedframeWorkspace(page, 'project').digest_image_outputs([source], budget_ms=budget_ms)
+    assert page.calls[0]['budget'] == expected_budget
     assert (result['node_id'], result['path'], result['sha256']) == ('source', 'assets/source/original.png', 'a' * 64)
     assert page.calls[0]['payload'] == {'slots': [{'path': 'assets/source/original.png', 'family': 'image'}]}
 
